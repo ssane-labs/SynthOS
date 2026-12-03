@@ -798,7 +798,19 @@ static void pane_sound(struct page *p)
     toggle_setting(p, "Mute", NULL, "mute");
     const char *dev = hal_audio_name();
     info(p, "Output device", dev && *dev ? dev : "Built-in sound");
-    end(p, "Music, Video and the built-in songs play through Intel HD Audio or AC'97.");
+    end(p, "Sound plays through a USB headset or speaker while one is plugged in, else through Intel HD Audio or "
+           "AC'97.");
+    section(p, "Input");
+    static const char *const in_labels[] = {"Automatic", "Built-in", "USB"};
+    static const char *const in_values[] = {"auto", "builtin", "usb"};
+    choice(p, "Microphone", NULL, "micinput", in_labels, in_values, 3, 260);
+    const char *builtin = NULL, *usb = NULL;
+    bool has_builtin = hal_audio_input_present(HAL_INPUT_BUILTIN, &builtin);
+    bool has_usb = hal_audio_input_present(HAL_INPUT_USB, &usb);
+    info(p, "Built-in microphone", has_builtin ? (builtin && *builtin ? builtin : "Ready") : "None found");
+    info(p, "USB microphone", has_usb ? (usb && *usb ? usb : "Ready") : "None plugged in");
+    end(p, "Automatic records from a USB microphone or headset while one is plugged in, else from the built-in one. "
+           "Hey Synth and the assistant record from the microphone chosen here.");
     section(p, "Focus");
     toggle_setting(p, "Do Not Disturb", "Banners stay hidden; they still land in Notification Center", "dnd");
     end(p, "Control Center and the moon in the menu bar turn it on and off too.");
@@ -1859,12 +1871,12 @@ static void pane_devices(struct page *p)
     const char *dev = hal_audio_name();
     info(p, "Speakers and headphones", dev && *dev ? dev : "None found");
     bool recording = false, mic = hal_audio_record_present(&recording);
-    info(p, "Microphone", !mic ? "None found (recording works with Intel HD Audio)"
+    info(p, "Microphone", !mic ? "None found (recording works with Intel HD Audio and USB microphones)"
                           : recording ? "In use now" : "Ready");
     if (link(p, panes[P_SOUND].sym, panes[P_SOUND].color, "Volume and alerts", "Sound & Notifications"))
         go(s, P_SOUND);
-    end(p, "Sound plays through Intel HD Audio (Realtek and other codecs) and AC'97; the microphone records "
-           "through Intel HD Audio.");
+    end(p, "Sound plays through Intel HD Audio (Realtek and other codecs), AC'97 and USB audio; the microphone "
+           "records through Intel HD Audio or USB.");
     section(p, "Displays");
     for (int i = 0; i < wm_screen_count(); i++) {
         struct rect a = wm_screen_rect(i);

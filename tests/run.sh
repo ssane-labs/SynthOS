@@ -350,6 +350,12 @@ config volume 40; config mute on; config volume; config mute
 volume = 40
 config mute; config mute off; config volume 100
 mute = on
+config micinput; config micinput usb; config micinput; config micinput builtin; config micinput
+micinput = auto
+config micinput usb; config micinput | tr a-z A-Z; config micinput auto
+MICINPUT = USB
+config micinput loud
+invalid value 'loud' (expected auto|builtin|usb)
 config brightness 60; config nightshift auto; config nightwarmth 80; config brightness; config nightshift
 brightness = 60
 config nightshift; config nightshift off; config brightness 100; config nightwarmth 50; config brightness

@@ -168,7 +168,12 @@ const char *hal_audio_name(void);
 #define HAL_SIMD_AVX512 0x100u /* F, BW */
 #define HAL_SIMD_AVX512VNNI 0x200u
 uint32_t hal_simd(void);
-/* whether a microphone input can be recorded from (HD Audio); recording: in use now */
+/* microphone inputs: the built-in one (HD Audio) or a USB one; automatic takes USB while one is plugged in */
+enum { HAL_INPUT_AUTO = -1, HAL_INPUT_BUILTIN = 0, HAL_INPUT_USB = 1 };
+bool hal_audio_input_present(int input, const char **name);
+void hal_audio_input_select(int input);
+int hal_audio_input_selected(void);
+/* whether a microphone input can be recorded from (the one selected); recording: in use now */
 bool hal_audio_record_present(bool *recording);
 int hal_audio_record_open(void);
 int hal_audio_record_read(int16_t *frames, int max);

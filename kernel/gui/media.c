@@ -615,10 +615,32 @@ static int set_mute(struct shell *sh, const char *value)
     return setting_flag(value, &muted);
 }
 
+static const char *const input_names[] = {"auto", "builtin", "usb"};
+
+static void get_input(char *buf, size_t cap)
+{
+    str_copy(buf, input_names[hal_audio_input_selected() + 1], cap);
+}
+
+static int set_input(struct shell *sh, const char *value)
+{
+    UNUSED(sh);
+    for (int i = 0; i < 3; i++)
+        if (!strcmp(value, input_names[i])) {
+            hal_audio_input_select(i - 1);
+            return 0;
+        }
+    return E_INVAL;
+}
+
 static const struct setting s_volume = {"volume", "0..100", "output volume", get_volume, set_volume};
 static const struct setting s_mute = {"mute", "on|off", "silence all sound", get_mute, set_mute};
+static const struct setting s_input = {"micinput", "auto|builtin|usb",
+                                       "the microphone to record from (auto: a USB one while plugged in)", get_input,
+                                       set_input};
 SETTING(s_volume);
 SETTING(s_mute);
+SETTING(s_input);
 
 bool media_tick(void)
 {

@@ -22,7 +22,12 @@ static volatile bool pending;
 static volatile uint32_t now_ms;
 static bool servicing;
 
-static const struct usb_driver *const drivers[] = {&usb_hub_driver, &usb_hid_driver, &usb_storage_driver};
+static const struct usb_driver *const drivers[] = {
+    &usb_hub_driver, &usb_hid_driver, &usb_storage_driver,
+#ifdef __x86_64__
+    &usb_audio_driver,
+#endif
+};
 
 static void tick(void)
 {
@@ -143,6 +148,8 @@ static const char *class_name(const struct usb_device *dev)
             return "USB storage";
         if (f->cls == 9)
             return "USB hub";
+        if (f->cls == 1)
+            return "USB audio";
     }
     return "USB device";
 }

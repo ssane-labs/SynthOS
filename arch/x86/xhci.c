@@ -20,6 +20,7 @@ enum {
     TRB_SETUP = 2,
     TRB_DATA = 3,
     TRB_STATUS = 4,
+    TRB_ISOCH = 5,
     TRB_LINK = 6,
     TRB_ENABLE_SLOT = 9,
     TRB_DISABLE_SLOT = 10,
@@ -85,6 +86,14 @@ struct endpoint {
     usb_complete complete;
     void *ctx;
     bool periodic;
+    /* an isochronous stream: its packets' buffers, completed in order from `head` */
+    usb_iso iso;
+    void *iso_ctx;
+    uint8_t *slot[32];
+    uint8_t *pages[8];
+    uint16_t slot_size;
+    uint8_t head;
+    bool iso_in;
 };
 
 struct xdev {
@@ -202,6 +211,34 @@ static void endpoint_done(struct xhci *x, struct endpoint *ep, struct xdev *d, i
     x->doorbell[d->slot] = (uint32_t)dci;
 }
 
+#ifdef __x86_64__
+#define ISO_SLOTS 32
+#define TRB_SIA (1u << 31) /* as soon as possible */
+
+static void iso_queue(struct endpoint *ep, int i)
+{
+    int fill = ep->iso_in ? ep->slot_size : ep->iso(ep->iso_ctx, ep->slot[i], ep->slot_size); /* once: MAX repeats */
+    uint32_t len = (uint32_t)MAX(fill, 0);
+    ring_push(&ep->ring, vmm_phys(ep->slot[i]), 0, MIN(len, (uint32_t)ep->slot_size),
+              TRB_ISOCH << 10 | TRB_IOC | TRB_SIA | (ep->iso_in ? TRB_ISP : 0));
+}
+
+/* a packet went (or came): hand it over and queue its buffer again; a missed one is just sent again */
+static void iso_done(struct xhci *x, struct endpoint *ep, struct xdev *d, int dci, uint8_t code, uint32_t residue)
+{
+    if (code == 14 || code == 15) { /* ring underrun or overrun: no packet behind it */
+        x->doorbell[d->slot] = (uint32_t)dci;
+        return;
+    }
+    int i = ep->head;
+    if (ep->iso_in && (code == CC_SUCCESS || code == CC_SHORT))
+        ep->iso(ep->iso_ctx, ep->slot[i], (int)ep->slot_size - (int)MIN(residue, ep->slot_size));
+    iso_queue(ep, i);
+    ep->head = (uint8_t)((i + 1) % ISO_SLOTS);
+    x->doorbell[d->slot] = (uint32_t)dci;
+}
+#endif
+
 static void handle_event(struct xhci *x, volatile uint32_t *e)
 {
     uint32_t type = (e[3] >> 10) & 0x3f;
@@ -216,6 +253,12 @@ static void handle_event(struct xhci *x, volatile uint32_t *e)
         int slot = (int)(e[3] >> 24), dci = (int)(e[3] >> 16) & 0x1f;
         struct xdev *d = x->devs[slot];
         struct endpoint *ep = d ? d->ep[dci] : NULL;
+#ifdef __x86_64__
+        if (ep && ep->iso) {
+            iso_done(x, ep, d, dci, code, e[2] & 0xffffff);
+            return;
+        }
+#endif
         if (ep && (e[0] == ep->wait || (code != CC_SUCCESS)))
             endpoint_done(x, ep, d, dci, code, e[2] & 0xffffff);
     } else if (type == TRB_PORT_EVENT) {
@@ -311,6 +354,9 @@ static void endpoint_free(struct endpoint *ep)
     ring_free(&ep->ring);
     if (ep->buffer)
         kfree_pages(ep->buffer);
+    for (size_t i = 0; i < ARRAY_SIZE(ep->pages); i++)
+        if (ep->pages[i])
+            kfree_pages(ep->pages[i]);
     kfree(ep);
 }
 
@@ -594,6 +640,97 @@ static int xhci_clear_halt(struct usb_device *dev, uint8_t endpoint)
     return xhci_control(dev, USB_REQ_ENDPOINT, USB_CLEAR_FEATURE, 0, endpoint, NULL, 0);
 }
 
+#ifdef __x86_64__
+/* adds an isochronous endpoint to the slot (or drops it): a Configure Endpoint command for it alone */
+static int iso_configure(struct xhci *x, struct usb_device *dev, struct xdev *d, const struct usb_endpoint *e,
+                         int dci, bool drop)
+{
+    memset(d->in, 0, PAGE);
+    volatile uint32_t *ctl = context(x, d->in, 0), *sc = context(x, d->in, 1), *out = context(x, d->out, 0);
+    ctl[0] = drop ? 1u << dci : 0;
+    ctl[1] = 1u | (drop ? 0 : 1u << dci);
+    for (int i = 0; i < 4; i++)
+        sc[i] = out[i];
+    sc[3] = 0;
+    uint32_t last = MAX((sc[0] >> 27) & 0x1f, drop ? 1u : (uint32_t)dci);
+    sc[0] = (sc[0] & ~(0x1fu << 27)) | last << 27;
+    if (!drop) {
+        bool in = e->address & USB_DIR_IN;
+        uint32_t packet = e->max_packet & 0x7ff, extra = (e->max_packet >> 11) & 3;
+        uint32_t interval = dev->speed == USB_HIGH || dev->speed == USB_SUPER
+                                ? (uint32_t)MAX(e->interval, 1) - 1
+                                : (uint32_t)MIN(MAX(e->interval, 1), 16) - 1 + 3;
+        uint32_t burst = dev->speed == USB_HIGH ? extra : e->burst;
+        volatile uint32_t *c = context(x, d->in, dci + 1);
+        c[0] = interval << 16;
+        c[1] = (in ? 5u : 1u) << 3 | burst << 8 | packet << 16; /* no error retries for isochronous */
+        c[2] = d->ep[dci]->ring.phys | 1;
+        c[4] = packet | packet * (burst + 1) << 16;
+    }
+    return command(x, vmm_phys(d->in), TRB_CONFIGURE << 10 | (uint32_t)d->slot << 24, NULL);
+}
+
+static void xhci_iso_stop(struct usb_device *dev, const struct usb_endpoint *e)
+{
+    struct xhci *x = dev->host->priv;
+    struct xdev *d = dev->hc;
+    int dci = endpoint_index(e->address);
+    if (!d || !d->ep[dci] || !d->ep[dci]->iso)
+        return;
+    uint32_t flags = cpu_irq_save();
+    d->ep[dci]->iso = NULL; /* events still on their way are dropped */
+    cpu_irq_restore(flags);
+    if (!dev->gone) {
+        command(x, 0, TRB_STOP_EP << 10 | (uint32_t)dci << 16 | (uint32_t)d->slot << 24, NULL);
+        iso_configure(x, dev, d, e, dci, true);
+    }
+    endpoint_free(d->ep[dci]);
+    d->ep[dci] = NULL;
+}
+
+static int xhci_iso_start(struct usb_device *dev, const struct usb_endpoint *e, usb_iso packet, void *ctx)
+{
+    struct xhci *x = dev->host->priv;
+    struct xdev *d = dev->hc;
+    int dci = endpoint_index(e->address);
+    uint32_t size = (e->max_packet & 0x7ffu) * (((e->max_packet >> 11) & 3u) + 1u);
+    if (!d || dev->gone || dci < 2 || !size || size > PAGE)
+        return E_INVAL;
+    if (d->ep[dci])
+        xhci_iso_stop(dev, e);
+    struct endpoint *ep = d->ep[dci] = endpoint_new();
+    if (!ep)
+        return E_NOMEM;
+    uint32_t per_page = PAGE / size;
+    for (int i = 0; i < ISO_SLOTS; i++) {
+        uint32_t page = (uint32_t)i / per_page;
+        if (page >= ARRAY_SIZE(ep->pages) || (!ep->pages[page] && !(ep->pages[page] = dma_page()))) {
+            endpoint_free(ep);
+            d->ep[dci] = NULL;
+            return E_NOMEM;
+        }
+        ep->slot[i] = ep->pages[page] + (i % per_page) * size;
+    }
+    ep->slot_size = (uint16_t)size;
+    ep->iso_in = e->address & USB_DIR_IN;
+    ep->iso_ctx = ctx;
+    int err = iso_configure(x, dev, d, e, dci, false);
+    if (err) {
+        endpoint_free(ep);
+        d->ep[dci] = NULL;
+        return err;
+    }
+    uint32_t flags = cpu_irq_save();
+    ep->iso = packet;
+    ep->head = 0;
+    for (int i = 0; i < ISO_SLOTS; i++)
+        iso_queue(ep, i);
+    x->doorbell[d->slot] = (uint32_t)dci;
+    cpu_irq_restore(flags);
+    return 0;
+}
+#endif
+
 static void xhci_release(struct usb_device *dev)
 {
     struct xhci *x = dev->host->priv;
@@ -679,6 +816,10 @@ static const struct usb_host_ops xhci_ops = {
     .clear_halt = xhci_clear_halt,
     .release = xhci_release,
     .service = xhci_service,
+#ifdef __x86_64__
+    .iso_start = xhci_iso_start,
+    .iso_stop = xhci_iso_stop,
+#endif
 };
 
 static void take_ownership(struct xhci *x)
