@@ -1606,8 +1606,34 @@ echo one > /mnt/hdcp1/frag.txt; echo two > /mnt/hdcp1/blocker.txt; cat /mnt/hdcp
 ceea5241b6e9677d08498dc13060f689c188dbe5b5f4a48f158510924abf6a7a  /mnt/hdcp1/frag.txt
 echo small > /mnt/hdcp1/copy.bin; rm /mnt/hdcp1/blocker.txt; mkdir /mnt/hdcp1/full; echo z > /mnt/hdcp1/full/z; rmdir /mnt/hdcp1/full
 directory not empty
-echo x > /mnt/hdcp2/new.txt
-permission denied
+echo ntfs-write-ok | tr a-z A-Z > /mnt/hdcp2/new.txt; cat /mnt/hdcp2/new.txt
+NTFS-WRITE-OK
+cp /mnt/hdcp2/big.bin /mnt/hdcp2/copy.bin; sha256sum /mnt/hdcp2/copy.bin
+c0ee3d75b5c48bca2bad6910a1425b61759d186b275a800729e9a4e0a1988228  /mnt/hdcp2/copy.bin
+mkdir '/mnt/hdcp2/Holiday Photos'; echo x > '/mnt/hdcp2/Holiday Photos/a.txt'; ls '/mnt/hdcp2/holiday photos'
+a.txt
+mv /mnt/hdcp2/new.txt '/mnt/hdcp2/Docs/A much longer name.txt'; cat '/mnt/hdcp2/Docs/A much longer name.txt' | tr -d -
+NTFSWRITEOK
+mv '/mnt/hdcp2/Long Windows Name.txt' /mnt/hdcp2/short.txt; ls /mnt/hdcp2 | grep -c -i long
+0
+echo one > /mnt/hdcp2/frag.txt; echo two > /mnt/hdcp2/blocker.txt; cat /mnt/hdcp2/big.bin >> /mnt/hdcp2/frag.txt; sha256sum /mnt/hdcp2/frag.txt
+ceea5241b6e9677d08498dc13060f689c188dbe5b5f4a48f158510924abf6a7a  /mnt/hdcp2/frag.txt
+echo small > /mnt/hdcp2/copy.bin; rm /mnt/hdcp2/blocker.txt; mkdir /mnt/hdcp2/full; echo z > /mnt/hdcp2/full/z; rmdir /mnt/hdcp2/full
+directory not empty
+mkdir /mnt/hdcp2/many; cd /mnt/hdcp2/many; echo 1 > 'a file with a long name number 1.txt'; echo 2 > 'a file with a long name number 2.txt'; echo 3 > 'a file with a long name number 3.txt'; echo 4 > 'a file with a long name number 4.txt'; echo 5 > 'a file with a long name number 5.txt'; echo 6 > 'a file with a long name number 6.txt'; echo 7 > 'a file with a long name number 7.txt'; echo 8 > 'a file with a long name number 8.txt'; cd /; ls /mnt/hdcp2/many | wc -l
+       8
+cd /mnt/hdcp2/many; echo 9 > 'a file with a long name number 9.txt'; echo 10 > 'a file with a long name number 10.txt'; echo 11 > 'a file with a long name number 11.txt'; echo 12 > 'a file with a long name number 12.txt'; echo 13 > 'a file with a long name number 13.txt'; echo 14 > 'a file with a long name number 14.txt'; echo 15 > 'a file with a long name number 15.txt'; echo 16 > 'a file with a long name number 16.txt'; cd /; ls /mnt/hdcp2/many | wc -l
+      16
+cd /mnt/hdcp2/many; echo 17 > 'a file with a long name number 17.txt'; echo 18 > 'a file with a long name number 18.txt'; echo 19 > 'a file with a long name number 19.txt'; echo 20 > 'a file with a long name number 20.txt'; echo 21 > 'a file with a long name number 21.txt'; echo 22 > 'a file with a long name number 22.txt'; echo 23 > 'a file with a long name number 23.txt'; echo 24 > 'a file with a long name number 24.txt'; cd /; ls /mnt/hdcp2/many | wc -l
+      24
+cd /mnt/hdcp2/many; echo 25 > 'a file with a long name number 25.txt'; echo 26 > 'a file with a long name number 26.txt'; echo 27 > 'a file with a long name number 27.txt'; echo 28 > 'a file with a long name number 28.txt'; echo 29 > 'a file with a long name number 29.txt'; echo 30 > 'a file with a long name number 30.txt'; echo 31 > 'a file with a long name number 31.txt'; echo 32 > 'a file with a long name number 32.txt'; cd /; ls /mnt/hdcp2/many | wc -l
+      32
+cd /mnt/hdcp2/many; echo 33 > 'a file with a long name number 33.txt'; echo 34 > 'a file with a long name number 34.txt'; echo 35 > 'a file with a long name number 35.txt'; echo 36 > 'a file with a long name number 36.txt'; echo 37 > 'a file with a long name number 37.txt'; echo 38 > 'a file with a long name number 38.txt'; echo 39 > 'a file with a long name number 39.txt'; echo 40 > 'a file with a long name number 40.txt'; cd /; ls /mnt/hdcp2/many | wc -l
+      40
+rm '/mnt/hdcp2/many/a file with a long name number 1.txt' '/mnt/hdcp2/many/a file with a long name number 33.txt'; ls /mnt/hdcp2/many | wc -l
+      38
+rm -r /mnt/hdcp2/many; dmesg | grep 'is written' | tr a-z A-Z; ls /mnt/hdcp2 | grep many
+HDCP2 IS WRITTEN TO (ITS JOURNAL WAS RESET)
 d3d64
 d3d11 level=b000 adapter=SynthOS Graphics modes=1 shaders=1 map=1 samples=2048 left=ff8040 right=0000ff present=-1 get=1 deferred=1 drawn=40ff00 so=1 newer=1 dynamic=1
 audio64
@@ -1801,11 +1827,16 @@ if command -v mdir >/dev/null && ! mdir -i "$work/fat.img" "::/My Folder" | grep
     echo "  FAIL  FAT image written by SynthOS is not readable on the host"
 fi
 
-# what SynthOS wrote to the exFAT volume must pass a check as careful as fsck's
+# what SynthOS wrote to the exFAT and NTFS volumes must pass checks as careful as fsck's and chkdsk's
 if [ -n "$foreign" ] && ! python3 -I tests/exfatcheck.py "$work/foreign.img" > "$work/exfat.txt"; then
     fail=$((fail + 1))
     echo "  FAIL  the exFAT volume after writing:"
     cat "$work/exfat.txt"
+fi
+if [ -n "$foreign" ] && ! python3 -I tests/ntfscheck.py "$work/foreign.img" > "$work/ntfs.txt"; then
+    fail=$((fail + 1))
+    echo "  FAIL  the NTFS volume after writing:"
+    cat "$work/ntfs.txt"
 fi
 
 if [ "$fail" -ne 0 ]; then
