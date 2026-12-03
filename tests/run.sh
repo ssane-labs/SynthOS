@@ -1594,6 +1594,18 @@ sha256sum /mnt/hdcp2/big.bin
 c0ee3d75b5c48bca2bad6910a1425b61759d186b275a800729e9a4e0a1988228
 df | grep hdcp
 /mnt/hdcp2 ntfs
+echo exfat-write-ok | tr a-z A-Z > /mnt/hdcp1/new.txt; cat /mnt/hdcp1/new.txt
+EXFAT-WRITE-OK
+cp /mnt/hdcp1/big.bin /mnt/hdcp1/copy.bin; sha256sum /mnt/hdcp1/copy.bin
+c0ee3d75b5c48bca2bad6910a1425b61759d186b275a800729e9a4e0a1988228  /mnt/hdcp1/copy.bin
+mkdir '/mnt/hdcp1/Holiday Photos From The Summer'; echo x > '/mnt/hdcp1/Holiday Photos From The Summer/a.txt'; ls '/mnt/hdcp1/holiday photos from the summer'
+a.txt
+mv /mnt/hdcp1/new.txt '/mnt/hdcp1/Docs/A much longer name after moving.txt'; cat '/mnt/hdcp1/Docs/A much longer name after moving.txt' | tr -d -
+EXFATWRITEOK
+echo one > /mnt/hdcp1/frag.txt; echo two > /mnt/hdcp1/blocker.txt; cat /mnt/hdcp1/big.bin >> /mnt/hdcp1/frag.txt; sha256sum /mnt/hdcp1/frag.txt
+ceea5241b6e9677d08498dc13060f689c188dbe5b5f4a48f158510924abf6a7a  /mnt/hdcp1/frag.txt
+echo small > /mnt/hdcp1/copy.bin; rm /mnt/hdcp1/blocker.txt; mkdir /mnt/hdcp1/full; echo z > /mnt/hdcp1/full/z; rmdir /mnt/hdcp1/full
+directory not empty
 echo x > /mnt/hdcp2/new.txt
 permission denied
 d3d64
@@ -1787,6 +1799,13 @@ done < "$work/cases"
 if command -v mdir >/dev/null && ! mdir -i "$work/fat.img" "::/My Folder" | grep -q "Mixed Case.txt"; then
     fail=$((fail + 1))
     echo "  FAIL  FAT image written by SynthOS is not readable on the host"
+fi
+
+# what SynthOS wrote to the exFAT volume must pass a check as careful as fsck's
+if [ -n "$foreign" ] && ! python3 -I tests/exfatcheck.py "$work/foreign.img" > "$work/exfat.txt"; then
+    fail=$((fail + 1))
+    echo "  FAIL  the exFAT volume after writing:"
+    cat "$work/exfat.txt"
 fi
 
 if [ "$fail" -ne 0 ]; then

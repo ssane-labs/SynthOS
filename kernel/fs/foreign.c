@@ -1,5 +1,5 @@
-/* Read-only exFAT (USB drives, SD cards) and NTFS (Windows disks). Files can be opened, listed and copied; nothing
-   is ever written to these volumes, so a Windows disk is never put at risk. 64-bit kernel only (size). */
+/* exFAT (USB drives, SD cards), read and written, and NTFS (Windows disks), read only: nothing is ever written to an
+   NTFS volume, so a Windows disk is never put at risk. 64-bit kernel only (size). */
 #ifdef __x86_64__
 #include <synth/block.h>
 #include <synth/codepage.h>
@@ -89,6 +89,7 @@ struct item {
     uint8_t type, flags;
     uint32_t mtime;
     uint64_t key, size, valid;
+    uint64_t entry; /* exFAT: where the entry set starts in the directory */
 };
 
 struct listing {
@@ -155,6 +156,12 @@ struct fs_impl {
     int (*open)(struct fnode *f);
     long (*read)(struct fnode *f, uint64_t off, uint8_t *buf, size_t n);
     void (*drop)(struct fnode *f);
+    /* writing (exFAT only) */
+    int (*create)(struct fnode *dir, const char *name, int type, struct fnode **out);
+    int (*unlink)(struct fnode *dir, const char *name);
+    int (*rename)(struct fnode *odir, const char *oname, struct fnode *ndir, const char *nname);
+    long (*write)(struct fnode *f, uint64_t off, const uint8_t *buf, size_t n);
+    int (*truncate)(struct fnode *f, uint64_t size);
 };
 
 struct fvol {
@@ -171,6 +178,14 @@ struct fvol {
     uint64_t fat_lba;
     uint8_t fat_cache[SS];
     bool fat_valid;
+    uint32_t upcase_first;
+    uint64_t upcase_len;
+    uint8_t fats, percent_in_use;
+    uint32_t sector_size;
+    uint8_t *bitmap;   /* the allocation bitmap, once something is written */
+    uint16_t *upcase;  /* 65536 entries, for the name hashes */
+    uint32_t hint;     /* where to look for a free cluster */
+    uint32_t gen;      /* changes with every write to a directory */
     /* NTFS */
     uint32_t record, index, sector;
     struct run *mft;
@@ -185,6 +200,12 @@ struct fnode {
     uint8_t flags;
     bool opened;
     struct listing *list;
+    uint32_t list_gen;
+    /* exFAT: the entry set (none for the root) and the directory it is in */
+    bool has_entry;
+    uint64_t entry;
+    uint64_t dir_key, dir_size;
+    uint8_t dir_flags;
     uint64_t walk_i, walk_c; /* exFAT: the last cluster reached in a chain */
     void *data;              /* NTFS: resident bytes or runs */
     uint32_t runs;
@@ -219,8 +240,10 @@ static struct fnode *node_make(struct fvol *v, struct mount *m, const struct ite
 
 static int listed(struct fnode *d)
 {
-    if (d->list)
+    if (d->list && d->list_gen == d->v->gen)
         return 0;
+    listing_free(d->list);
+    d->list = NULL;
     struct listing *l = kzalloc(sizeof(*l));
     if (!l)
         return E_NOMEM;
@@ -230,6 +253,7 @@ static int listed(struct fnode *d)
         return err;
     }
     d->list = l;
+    d->list_gen = d->v->gen;
     return 0;
 }
 
@@ -255,6 +279,11 @@ static int f_lookup(struct vnode *dir, const char *name, struct vnode **out)
     struct fnode *n = node_make(d->v, dir->mount, it);
     if (!n)
         return E_NOMEM;
+    n->has_entry = true;
+    n->entry = it->entry;
+    n->dir_key = d->key;
+    n->dir_size = d->size;
+    n->dir_flags = d->flags;
     *out = &n->vn;
     return 0;
 }
@@ -336,11 +365,55 @@ static void f_release(struct vnode *vn)
     kfree(f);
 }
 
+static int f_create(struct vnode *dir, const char *name, int type, struct vnode **out)
+{
+    struct fnode *d = fnode(dir), *n;
+    if (!d->v->impl->create)
+        return E_PERM;
+    int err = d->v->impl->create(d, name, type, &n);
+    if (err)
+        return err;
+    n->vn.mount = dir->mount;
+    *out = &n->vn;
+    return 0;
+}
+
+static int f_unlink(struct vnode *dir, const char *name)
+{
+    struct fnode *d = fnode(dir);
+    return d->v->impl->unlink ? d->v->impl->unlink(d, name) : E_PERM;
+}
+
+static int f_rename(struct vnode *odir, const char *oname, struct vnode *ndir, const char *nname)
+{
+    struct fnode *o = fnode(odir);
+    return o->v->impl->rename ? o->v->impl->rename(o, oname, fnode(ndir), nname) : E_PERM;
+}
+
+static long f_write(struct vnode *vn, uint32_t off, const void *buf, size_t n)
+{
+    struct fnode *f = fnode(vn);
+    if (vn->type != VN_FILE)
+        return E_ISDIR;
+    return f->v->impl->write ? f->v->impl->write(f, off, buf, n) : E_PERM;
+}
+
+static int f_truncate(struct vnode *vn, uint32_t size)
+{
+    struct fnode *f = fnode(vn);
+    return f->v->impl->truncate ? f->v->impl->truncate(f, size) : E_PERM;
+}
+
 static const struct vnode_ops fops = {
     .lookup = f_lookup,
+    .create = f_create,
+    .unlink = f_unlink,
+    .rename = f_rename,
     .readdir = f_readdir,
     .lookup_nocase = f_lookup_nocase,
     .read = f_read,
+    .write = f_write,
+    .truncate = f_truncate,
     .stat = f_stat,
     .release = f_release,
 };
@@ -363,7 +436,8 @@ static int mount_with(const char *source, struct vnode **root, struct fvol *(*op
         return E_NOMEM;
     }
     *root = &n->vn;
-    klog("%s: %s, clusters of %u bytes, read-only", what, dev->name, (unsigned)v->cluster);
+    klog("%s: %s, clusters of %u bytes, %s", what, dev->name, (unsigned)v->cluster,
+         v->impl->write ? "read-write" : "read-only");
     return 0;
 }
 
@@ -549,6 +623,7 @@ static int ex_list(struct fnode *d, struct listing *l)
             .key = le32(s + 20),
             .size = le64(s + 24),
             .valid = le64(s + 8),
+            .entry = i,
         };
         if (!add(l, name, &it)) {
             kfree(b);
@@ -560,7 +635,636 @@ static int ex_list(struct fnode *d, struct listing *l)
     return 0;
 }
 
-static const struct fs_impl exfat_impl = {.list = ex_list, .read = ex_read};
+/* ---- exFAT writing: clusters from the allocation bitmap, files contiguous while they can be (NoFatChain) and
+   chained in the FAT once they cannot, entry sets with their checksum and the name hash of the up-case table ---- */
+
+#define EX_EOF 0xffffffffu
+#define EX_ALLOC 1u     /* stream flags: AllocationPossible */
+#define EX_NO_CHAIN 2u  /* NoFatChain */
+
+static void put16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void put32(uint8_t *p, uint32_t v)
+{
+    put16(p, (uint16_t)v);
+    put16(p + 2, (uint16_t)(v >> 16));
+}
+
+static void put64(uint8_t *p, uint64_t v)
+{
+    put32(p, (uint32_t)v);
+    put32(p + 4, (uint32_t)(v >> 32));
+}
+
+static int vwrite(struct blockdev *dev, uint64_t off, const void *buf, size_t n)
+{
+    const uint8_t *in = buf;
+    uint8_t tmp[SS];
+    while (n) {
+        uint64_t lba = off / SS;
+        uint32_t at = (uint32_t)(off % SS);
+        if (lba >= dev->sectors)
+            return E_IO;
+        if (!at && n >= SS) {
+            uint32_t cnt = (uint32_t)MIN((uint64_t)MIN(n / SS, (size_t)256), dev->sectors - lba);
+            int err = block_write(dev, (uint32_t)lba, cnt, in);
+            if (err)
+                return err;
+            in += cnt * SS;
+            off += cnt * SS;
+            n -= cnt * SS;
+            continue;
+        }
+        size_t k = MIN(n, (size_t)(SS - at));
+        int err = block_read(dev, (uint32_t)lba, 1, tmp);
+        if (err)
+            return err;
+        memcpy(tmp + at, in, k);
+        if ((err = block_write(dev, (uint32_t)lba, 1, tmp)))
+            return err;
+        in += k;
+        off += k;
+        n -= k;
+    }
+    return 0;
+}
+
+static long ex_write_stream(struct fnode *f, uint64_t first, bool contiguous, uint64_t off, const uint8_t *buf,
+                            size_t n)
+{
+    struct fvol *v = f->v;
+    size_t done = 0;
+    while (done < n) {
+        uint64_t pos = off + done, in = pos % v->cluster, c, run;
+        uint64_t want = (in + (n - done) + v->cluster - 1) / v->cluster;
+        int err = ex_map(f, first, contiguous, pos, want, &c, &run);
+        if (err)
+            return err;
+        size_t k = (size_t)MIN((uint64_t)(n - done), run * v->cluster - in);
+        if ((err = vwrite(v->dev, cluster_at(v, c) + in, buf + done, k)))
+            return err;
+        done += k;
+    }
+    return (long)done;
+}
+
+static int fat_set(struct fvol *v, uint64_t c, uint32_t value)
+{
+    uint8_t b[4];
+    put32(b, value);
+    uint64_t off = v->fat_off + c * 4;
+    if (v->fat_valid && v->fat_lba == off / SS)
+        memcpy(v->fat_cache + off % SS, b, 4);
+    return vwrite(v->dev, off, b, 4);
+}
+
+/* the up-case table, unpacked (a run of identities is 0xffff and its length); ASCII rules without one */
+static uint16_t upcase(struct fvol *v, uint16_t c)
+{
+    if (v->upcase)
+        return v->upcase[c];
+    return c >= 'a' && c <= 'z' ? (uint16_t)(c - 32) : c;
+}
+
+static void upcase_load(struct fvol *v)
+{
+    if (v->upcase || !v->upcase_first || v->upcase_len < 2 || v->upcase_len > 0x40000)
+        return;
+    uint8_t *raw = kmalloc((size_t)v->upcase_len);
+    uint16_t *t = kmalloc(65536 * sizeof(*t));
+    struct fnode tmp = {.v = v};
+    if (raw && t && ex_read_stream(&tmp, v->upcase_first, false, 0, raw, (size_t)v->upcase_len) ==
+                        (long)v->upcase_len) {
+        uint32_t c = 0;
+        for (size_t i = 0; i + 1 < v->upcase_len && c < 65536; i += 2) {
+            uint16_t u = le16(raw + i);
+            if (u == 0xffff && i + 3 < v->upcase_len) {
+                for (uint32_t k = le16(raw + i + 2); k-- && c < 65536; c++)
+                    t[c] = (uint16_t)c;
+                i += 2;
+            } else {
+                t[c++] = u;
+            }
+        }
+        for (; c < 65536; c++)
+            t[c] = (uint16_t)c;
+        v->upcase = t;
+        t = NULL;
+    }
+    kfree(t);
+    kfree(raw);
+}
+
+/* the bitmap in memory; false when the volume cannot be written (no bitmap, or TexFAT's two FATs) */
+static bool ex_writable(struct fvol *v)
+{
+    if (v->bitmap)
+        return true;
+    if (v->fats != 1 || !v->bitmap_first || v->bitmap_len < (v->clusters + 7u) / 8 || v->bitmap_len > LIST_LIMIT)
+        return false;
+    uint8_t *b = kmalloc((size_t)v->bitmap_len);
+    struct fnode tmp = {.v = v};
+    if (!b || ex_read_stream(&tmp, v->bitmap_first, false, 0, b, (size_t)v->bitmap_len) != (long)v->bitmap_len) {
+        kfree(b);
+        return false;
+    }
+    v->bitmap = b;
+    uint32_t used = 0;
+    for (uint32_t c = 0; c < v->clusters; c++)
+        used += b[c / 8] >> (c % 8) & 1;
+    v->free = (uint64_t)(v->clusters - used) * v->cluster;
+    v->free_known = true;
+    upcase_load(v);
+    if (v->percent_in_use != 0xff) { /* "not known": the count would have to follow every change */
+        uint8_t ff = 0xff;
+        vwrite(v->dev, 112, &ff, 1);
+        vwrite(v->dev, 12ull * v->sector_size + 112, &ff, 1);
+        v->percent_in_use = 0xff;
+    }
+    return true;
+}
+
+static int bitmap_put(struct fvol *v, uint64_t c, bool used)
+{
+    uint32_t bit = (uint32_t)(c - 2);
+    uint8_t *byte = &v->bitmap[bit / 8], mask = (uint8_t)(1u << (bit % 8));
+    if (!!(*byte & mask) == used)
+        return 0;
+    *byte = used ? (uint8_t)(*byte | mask) : (uint8_t)(*byte & ~mask);
+    v->free = used ? v->free - v->cluster : v->free + v->cluster;
+    struct fnode tmp = {.v = v};
+    long put = ex_write_stream(&tmp, v->bitmap_first, false, bit / 8, byte, 1);
+    return put < 0 ? (int)put : 0;
+}
+
+/* a free cluster, near `near` when it can be; 0 when the volume is full */
+static uint64_t cluster_alloc(struct fvol *v, uint64_t near)
+{
+    uint32_t start = good(v, near) ? (uint32_t)(near - 2) : v->hint;
+    for (uint32_t k = 0; k < v->clusters; k++) {
+        uint32_t bit = (start + k) % v->clusters;
+        if (!(v->bitmap[bit / 8] >> (bit % 8) & 1)) {
+            if (bitmap_put(v, bit + 2u, true))
+                return 0;
+            v->hint = bit + 1;
+            return bit + 2u;
+        }
+    }
+    return 0;
+}
+
+/* the last cluster of a stream of `count` clusters */
+static int last_cluster(struct fnode *f, uint64_t first, bool contiguous, uint64_t count, uint64_t *out)
+{
+    uint64_t run;
+    return ex_map(f, first, contiguous, (count - 1) * f->v->cluster, 1, out, &run);
+}
+
+/* grows a stream (first, flags) of `have` clusters to `need`; new clusters are zeroed when `zero` */
+static int stream_grow(struct fnode *f, uint64_t *first, uint8_t *flags, uint64_t have, uint64_t need, bool zero)
+{
+    struct fvol *v = f->v;
+    static const uint8_t zeros[SS];
+    uint64_t last = 0;
+    if (have) {
+        int err = last_cluster(f, *first, *flags & EX_NO_CHAIN, have, &last);
+        if (err)
+            return err;
+    }
+    for (; have < need; have++) {
+        uint64_t c = cluster_alloc(v, last ? last + 1 : 0);
+        if (!c)
+            return E_NOSPC;
+        if (!have) {
+            *first = c;
+            *flags = EX_ALLOC | EX_NO_CHAIN;
+        } else if ((*flags & EX_NO_CHAIN) && c != last + 1) {
+            /* no longer contiguous: the clusters so far go into the FAT as a chain */
+            for (uint64_t k = *first; k < last; k++)
+                if (fat_set(v, k, (uint32_t)(k + 1)))
+                    return E_IO;
+            *flags = EX_ALLOC;
+        }
+        if (!(*flags & EX_NO_CHAIN)) {
+            if ((have && fat_set(v, last, (uint32_t)c)) || fat_set(v, c, EX_EOF))
+                return E_IO;
+        }
+        for (uint32_t k = 0; zero && k < v->cluster; k += SS)
+            if (vwrite(v->dev, cluster_at(v, c) + k, zeros, SS))
+                return E_IO;
+        last = c;
+    }
+    return 0;
+}
+
+/* frees the clusters of a stream from cluster index `keep` on */
+static int stream_free(struct fnode *f, uint64_t first, bool contiguous, uint64_t count, uint64_t keep)
+{
+    struct fvol *v = f->v;
+    uint64_t c = first;
+    for (uint64_t i = 0; i < count && good(v, c); i++) {
+        uint64_t next = c + 1;
+        if (!contiguous && fat_next(v, c, &next))
+            return E_IO;
+        if (i >= keep && bitmap_put(v, c, false))
+            return E_IO;
+        if (i + 1 == keep && !contiguous && fat_set(v, c, EX_EOF))
+            return E_IO;
+        c = next;
+    }
+    f->walk_c = f->walk_i = 0;
+    return 0;
+}
+
+static uint16_t set_checksum(const uint8_t *set, int bytes)
+{
+    uint16_t sum = 0;
+    for (int i = 0; i < bytes; i++)
+        if (i != 2 && i != 3)
+            sum = (uint16_t)(((sum & 1) ? 0x8000 : 0) + (sum >> 1) + set[i]);
+    return sum;
+}
+
+static uint32_t ex_now(void)
+{
+    struct rtc_time t;
+    time_local(&t);
+    return (uint32_t)(t.year - 1980) << 25 | (uint32_t)t.month << 21 | (uint32_t)t.day << 16 |
+           (uint32_t)t.hour << 11 | (uint32_t)t.minute << 5 | (uint32_t)t.second / 2;
+}
+
+/* UTF-8 to UTF-16; the number of units, or -1 for a name exFAT does not take */
+static int name_units(const char *name, uint16_t *out)
+{
+    int n = 0;
+    for (const uint8_t *p = (const uint8_t *)name; *p;) {
+        uint32_t c = *p++;
+        int more = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0;
+        if (more)
+            c &= 0x3fu >> more;
+        for (; more; more--) {
+            if ((*p & 0xc0) != 0x80)
+                return -1;
+            c = c << 6 | (*p++ & 0x3fu);
+        }
+        if (c < 0x20 || strchr("\"*/:<>?\\|", (int)c) || c > 0x10ffff)
+            return -1;
+        if (c >= 0x10000) {
+            if (n + 2 > 255)
+                return -1;
+            out[n++] = (uint16_t)(0xd800 + ((c - 0x10000) >> 10));
+            out[n++] = (uint16_t)(0xdc00 + ((c - 0x10000) & 0x3ff));
+        } else {
+            if (n + 1 > 255)
+                return -1;
+            out[n++] = (uint16_t)c;
+        }
+    }
+    return n && !(n == 1 && out[0] == '.') && !(n == 2 && out[0] == '.' && out[1] == '.') ? n : -1;
+}
+
+/* a whole entry set: file entry (attributes, times), stream extension, names; `stream` gives the allocation */
+static int make_set(struct fvol *v, uint8_t *set, const uint16_t *units, int n, uint16_t attr, const uint8_t *file,
+                    const uint8_t *stream)
+{
+    int names = (n + 14) / 15, count = 2 + names;
+    memset(set, 0, (size_t)count * 32);
+    if (file)
+        memcpy(set, file, 32);
+    set[0] = 0x85;
+    set[1] = (uint8_t)(count - 1);
+    if (!file) {
+        uint32_t now = ex_now();
+        put16(set + 4, attr);
+        put32(set + 8, now);
+        put32(set + 12, now);
+        put32(set + 16, now);
+    }
+    uint8_t *s = set + 32;
+    if (stream)
+        memcpy(s, stream, 32);
+    s[0] = 0xc0;
+    s[3] = (uint8_t)n;
+    uint16_t hash = 0;
+    for (int i = 0; i < n; i++) {
+        uint16_t u = upcase(v, units[i]);
+        hash = (uint16_t)(((hash & 1) ? 0x8000 : 0) + (hash >> 1) + (u & 0xff));
+        hash = (uint16_t)(((hash & 1) ? 0x8000 : 0) + (hash >> 1) + (u >> 8));
+    }
+    put16(s + 4, hash);
+    for (int k = 0; k < names; k++) {
+        uint8_t *e = set + 64 + 32 * k;
+        e[0] = 0xc1;
+        for (int i = 0; i < 15 && k * 15 + i < n; i++)
+            put16(e + 2 + 2 * i, units[k * 15 + i]);
+    }
+    put16(set + 2, set_checksum(set, count * 32));
+    return count;
+}
+
+/* the directory a node is in, as a node of its own for reading and writing its entries */
+static void dir_of(const struct fnode *f, struct fnode *d)
+{
+    memset(d, 0, sizeof(*d));
+    d->v = f->v;
+    d->key = f->dir_key;
+    d->size = f->dir_size;
+    d->flags = f->dir_flags;
+}
+
+static long dir_rw(struct fnode *d, uint64_t off, void *buf, size_t n, bool write)
+{
+    bool contiguous = d->size && (d->flags & EX_NO_CHAIN);
+    return write ? ex_write_stream(d, d->key, contiguous, off, buf, n)
+                 : ex_read_stream(d, d->key, contiguous, off, buf, n);
+}
+
+/* the stream extension of a node written back: size, allocation, modification time */
+static int ex_update(struct fnode *f, bool touch)
+{
+    if (!f->has_entry)
+        return 0;
+    struct fnode d;
+    dir_of(f, &d);
+    uint8_t set[19 * 32];
+    if (dir_rw(&d, f->entry, set, 64, false) != 64 || set[0] != 0x85 || set[1] < 2 || set[1] > 18)
+        return E_IO;
+    int bytes = (set[1] + 1) * 32;
+    if (dir_rw(&d, f->entry, set, (size_t)bytes, false) != bytes)
+        return E_IO;
+    uint8_t *s = set + 32;
+    s[1] = f->flags;
+    put64(s + 8, f->valid);
+    put32(s + 20, (uint32_t)f->key);
+    put64(s + 24, f->size);
+    if (touch) {
+        put32(set + 12, ex_now());
+        put32(set + 16, ex_now());
+        set[21] = 0;
+        f->mtime = ex_time(le32(set + 12));
+    }
+    put16(set + 2, set_checksum(set, bytes));
+    return dir_rw(&d, f->entry, set, (size_t)bytes, true) == bytes ? 0 : E_IO;
+}
+
+/* a place for `count` entries in a directory, growing it by a cluster when it is full */
+static int dir_slot(struct fnode *dir, int count, uint64_t *where)
+{
+    struct fvol *v = dir->v;
+    uint8_t *b;
+    size_t len;
+    int err = ex_dir_bytes(dir, &b, &len);
+    if (err)
+        return err;
+    size_t run = 0;
+    for (size_t i = 0; i + 32 <= len; i += 32) {
+        run = b[i] & 0x80 ? 0 : run + 1;
+        if (run == (size_t)count) {
+            *where = i + 32 - run * 32;
+            kfree(b);
+            return 0;
+        }
+    }
+    kfree(b);
+    /* the free entries at the end, if any, go on into the new cluster */
+    uint64_t have = len / v->cluster, first = dir->key;
+    uint8_t flags = dir->has_entry ? dir->flags : EX_ALLOC;
+    if ((err = stream_grow(dir, &first, &flags, have, have + 1, true)))
+        return err;
+    *where = len - run * 32;
+    if (dir->has_entry) {
+        dir->key = first;
+        dir->flags = flags;
+        dir->size = dir->valid = len + v->cluster;
+        if ((err = ex_update(dir, false)))
+            return err;
+    }
+    return 0;
+}
+
+static int ex_create(struct fnode *dir, const char *name, int type, struct fnode **out)
+{
+    struct fvol *v = dir->v;
+    uint16_t units[255];
+    int n = name_units(name, units);
+    if (n < 0)
+        return E_INVAL;
+    if (!ex_writable(v))
+        return E_PERM;
+    int err;
+    if (find(dir, name, &err))
+        return E_EXIST;
+    if (err != E_NOENT)
+        return err;
+    err = 0;
+    struct item it = {.type = (uint8_t)type, .flags = EX_ALLOC};
+    struct fnode tmp = {.v = v};
+    if (type == VN_DIR) {
+        uint64_t first = 0;
+        uint8_t flags = 0;
+        if ((err = stream_grow(&tmp, &first, &flags, 0, 1, true)))
+            return err;
+        it.key = first;
+        it.flags = flags;
+        it.size = it.valid = v->cluster;
+    }
+    uint8_t set[19 * 32], stream[32] = {0};
+    stream[1] = it.flags;
+    put64(stream + 8, it.valid);
+    put32(stream + 20, (uint32_t)it.key);
+    put64(stream + 24, it.size);
+    int count = make_set(v, set, units, n, type == VN_DIR ? 0x10 : 0x20, NULL, stream);
+    uint64_t where;
+    if (!err)
+        err = dir_slot(dir, count, &where);
+    if (!err && dir_rw(dir, where, set, (size_t)count * 32, true) != count * 32)
+        err = E_IO;
+    if (err) {
+        if (it.key)
+            stream_free(&tmp, it.key, true, 1, 0);
+        return err;
+    }
+    v->gen++;
+    it.entry = where;
+    it.mtime = ex_time(le32(set + 12));
+    struct fnode *f = node_make(v, NULL, &it);
+    if (!f)
+        return E_NOMEM;
+    f->has_entry = true;
+    f->entry = where;
+    f->dir_key = dir->key;
+    f->dir_size = dir->size;
+    f->dir_flags = dir->flags;
+    *out = f;
+    return 0;
+}
+
+static long ex_write(struct fnode *f, uint64_t off, const uint8_t *buf, size_t n)
+{
+    struct fvol *v = f->v;
+    if (!ex_writable(v))
+        return E_PERM;
+    if (!n)
+        return 0;
+    uint64_t end = off + n, have = (f->size + v->cluster - 1) / v->cluster;
+    uint64_t need = (end + v->cluster - 1) / v->cluster, first = f->key;
+    int err = 0;
+    if (need > have) {
+        if ((need - have) * v->cluster > v->free)
+            return E_NOSPC;
+        err = stream_grow(f, &first, &f->flags, have, need, false);
+        f->key = first;
+        if (err)
+            return err;
+    }
+    /* bytes between the valid length and the write read as zeros: they are written so */
+    static const uint8_t zeros[4096];
+    while (f->valid < off) {
+        size_t k = (size_t)MIN(off - f->valid, (uint64_t)sizeof(zeros));
+        long put = ex_write_stream(f, f->key, f->flags & EX_NO_CHAIN, f->valid, zeros, k);
+        if (put < 0)
+            return put;
+        f->valid += k;
+    }
+    long put = ex_write_stream(f, f->key, f->flags & EX_NO_CHAIN, off, buf, n);
+    if (put < 0)
+        return put;
+    f->size = MAX(f->size, end);
+    f->valid = MAX(f->valid, end);
+    if ((err = ex_update(f, true)))
+        return err;
+    v->gen++;
+    return put;
+}
+
+static int ex_truncate(struct fnode *f, uint64_t size)
+{
+    struct fvol *v = f->v;
+    if (!ex_writable(v))
+        return E_PERM;
+    uint64_t have = (f->size + v->cluster - 1) / v->cluster, need = (size + v->cluster - 1) / v->cluster;
+    int err = 0;
+    if (need < have) {
+        err = stream_free(f, f->key, f->flags & EX_NO_CHAIN, have, need);
+        if (!need) {
+            f->key = 0;
+            f->flags = EX_ALLOC;
+        }
+    } else if (need > have) {
+        if ((need - have) * v->cluster > v->free)
+            return E_NOSPC;
+        uint64_t first = f->key;
+        err = stream_grow(f, &first, &f->flags, have, need, false);
+        f->key = first;
+    }
+    if (err)
+        return err;
+    f->size = size;
+    f->valid = MIN(f->valid, size);
+    if ((err = ex_update(f, true)))
+        return err;
+    v->gen++;
+    return 0;
+}
+
+/* marks the entry set at `where` unused; its clusters stay as they are */
+static int set_drop(struct fnode *dir, uint64_t where)
+{
+    uint8_t set[19 * 32];
+    if (dir_rw(dir, where, set, 32, false) != 32 || set[0] != 0x85 || set[1] > 18)
+        return E_IO;
+    int bytes = (set[1] + 1) * 32;
+    if (dir_rw(dir, where, set, (size_t)bytes, false) != bytes)
+        return E_IO;
+    for (int i = 0; i < bytes; i += 32)
+        set[i] &= 0x7f;
+    return dir_rw(dir, where, set, (size_t)bytes, true) == bytes ? 0 : E_IO;
+}
+
+static int ex_unlink(struct fnode *dir, const char *name)
+{
+    struct fvol *v = dir->v;
+    if (!ex_writable(v))
+        return E_PERM;
+    int err;
+    const struct item *it = find(dir, name, &err);
+    if (!it)
+        return err;
+    struct item gone = *it;
+    struct fnode tmp = {.v = v, .key = gone.key, .size = gone.size, .flags = gone.flags};
+    if (gone.type == VN_DIR) {
+        struct listing l = {0};
+        err = ex_list(&tmp, &l);
+        uint32_t entries = l.count;
+        kfree(l.items);
+        kfree(l.pool);
+        if (err)
+            return err;
+        if (entries)
+            return E_NOTEMPTY;
+    }
+    if ((err = set_drop(dir, gone.entry)))
+        return err;
+    uint64_t clusters = (gone.size + v->cluster - 1) / v->cluster;
+    if (gone.key && clusters)
+        err = stream_free(&tmp, gone.key, gone.flags & EX_NO_CHAIN, clusters, 0);
+    v->gen++;
+    return err;
+}
+
+static int ex_rename(struct fnode *odir, const char *oname, struct fnode *ndir, const char *nname)
+{
+    struct fvol *v = odir->v;
+    uint16_t units[255];
+    int n = name_units(nname, units);
+    if (n < 0)
+        return E_INVAL;
+    if (!ex_writable(v))
+        return E_PERM;
+    int err;
+    const struct item *it = find(odir, oname, &err);
+    if (!it)
+        return err;
+    uint64_t from = it->entry;
+    const struct item *there = find(ndir, nname, &err);
+    if (there) {
+        if (odir->key == ndir->key && there->entry == from) {
+            if (!strcmp(oname, nname))
+                return 0;
+        } else {
+            if (there->type == VN_DIR)
+                return E_ISDIR;
+            if ((err = ex_unlink(ndir, nname)))
+                return err;
+        }
+    }
+    uint8_t old[19 * 32], set[19 * 32];
+    if (dir_rw(odir, from, old, 64, false) != 64 || old[0] != 0x85 || old[32] != 0xc0)
+        return E_IO;
+    int count = make_set(v, set, units, n, 0, old, old + 32), where_err;
+    uint64_t where;
+    if ((where_err = dir_slot(ndir, count, &where)))
+        return where_err;
+    if (dir_rw(ndir, where, set, (size_t)count * 32, true) != count * 32)
+        return E_IO;
+    err = set_drop(odir, from); /* (the new set never lands on the old one: that is still in use) */
+    v->gen++;
+    return err;
+}
+
+static const struct fs_impl exfat_impl = {
+    .list = ex_list,
+    .read = ex_read,
+    .create = ex_create,
+    .unlink = ex_unlink,
+    .rename = ex_rename,
+    .write = ex_write,
+    .truncate = ex_truncate,
+};
 
 static bool ex_boot(struct blockdev *dev, uint8_t *b)
 {
@@ -592,6 +1296,9 @@ static struct fvol *ex_open(struct blockdev *dev)
     v->clusters = le32(b + 92);
     v->root = le32(b + 96);
     v->total = (uint64_t)v->clusters * v->cluster;
+    v->fats = b[110];
+    v->percent_in_use = b[112];
+    v->sector_size = ss;
     /* the label and the allocation bitmap are entries of the root */
     struct fnode tmp = {.v = v, .key = v->root};
     uint8_t *raw;
@@ -603,6 +1310,9 @@ static struct fvol *ex_open(struct blockdev *dev)
             else if (raw[i] == 0x81 && !(raw[i + 1] & 1)) {
                 v->bitmap_first = le32(raw + i + 20);
                 v->bitmap_len = le64(raw + i + 24);
+            } else if (raw[i] == 0x82) {
+                v->upcase_first = le32(raw + i + 20);
+                v->upcase_len = le64(raw + i + 24);
             }
         }
         kfree(raw);
@@ -619,7 +1329,7 @@ static int exfat_mount(const char *source, struct vnode **root)
 static int exfat_statfs(struct vnode *root, uint64_t *total, uint64_t *free)
 {
     struct fvol *v = fnode(root)->v;
-    if (!v->free_known && v->bitmap_first && v->bitmap_len <= LIST_LIMIT) {
+    if (!v->free_known && !v->bitmap && v->bitmap_first && v->bitmap_len <= LIST_LIMIT) {
         uint8_t *b = kmalloc((size_t)v->bitmap_len);
         struct fnode tmp = {.v = v};
         if (b && ex_read_stream(&tmp, v->bitmap_first, false, 0, b, (size_t)v->bitmap_len) ==
@@ -639,7 +1349,7 @@ static int exfat_statfs(struct vnode *root, uint64_t *total, uint64_t *free)
 
 static const struct fs_type exfat_type = {
     .name = "exfat",
-    .description = "exFAT, read-only (USB drives, SD cards)",
+    .description = "exFAT (USB drives, SD cards)",
     .mount = exfat_mount,
     .statfs = exfat_statfs,
     .label = label_of,

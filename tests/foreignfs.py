@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Writes a test disk with an MBR and two partitions: exFAT (p1) and NTFS (p2), each with the files below.
-Only what SynthOS's read-only drivers read is filled in (no upcase table, no $LogFile...), so these volumes are
-for the tests, not for Windows. usage: foreignfs.py OUT.img"""
+The exFAT volume follows the specification (up-case table, name hashes, set and boot checksums), since SynthOS
+writes to it and tests/exfatcheck.py checks the result; the NTFS one has only what SynthOS's read-only driver reads
+(no $LogFile...). usage: foreignfs.py OUT.img"""
 import struct
 import sys
 
@@ -20,6 +21,52 @@ def u64(v): return struct.pack("<Q", v)
 
 
 # ---------------- exFAT ----------------
+def upcase_table():
+    """the up-case table, compressed: a run of identities is 0xffff and its length"""
+    table = []
+    for c in range(0x10000):
+        u = chr(c).upper() if not 0xd800 <= c < 0xe000 else chr(c)
+        table.append(ord(u) if len(u) == 1 and ord(u) < 0x10000 else c)
+    out, c = [], 0
+    while c < 0x10000:
+        run = 0
+        while c + run < 0x10000 and table[c + run] == c + run:
+            run += 1
+        if run > 2:
+            out += [0xffff, run]
+            c += run
+        else:
+            out.append(table[c])
+            c += 1
+    return table, b"".join(u16(v) for v in out)
+
+
+def checksum32(data, skip=()):
+    c = 0
+    for i, b in enumerate(data):
+        if i not in skip:
+            c = (((c >> 1) | (c << 31)) + b) & 0xffffffff
+    return c
+
+
+def name_hash(name, table):
+    h = 0
+    raw = name.encode("utf-16-le")
+    for ch in struct.unpack("<%dH" % (len(raw) // 2), raw):
+        u = table[ch]
+        for b in (u & 0xff, u >> 8):
+            h = (((h >> 1) | (h << 15)) + b) & 0xffff
+    return h
+
+
+def set_checksum(data):
+    c = 0
+    for i, b in enumerate(data):
+        if i not in (2, 3):
+            c = (((c >> 1) | (c << 15)) + b) & 0xffff
+    return c
+
+
 def exfat(size):
     spc_shift = 3                         # 4 KB clusters
     cb = SECTOR << spc_shift
@@ -29,12 +76,14 @@ def exfat(size):
     img = bytearray(size)
     fat = {}
     nxt = [2]
+    taken = []
 
     def alloc(n, chain_gap=False):
         """n clusters; chain_gap leaves a hole between them so the file needs its FAT chain"""
         out = []
         for _ in range(n):
             out.append(nxt[0])
+            taken.append(nxt[0])
             nxt[0] += 2 if chain_gap else 1
         for a, b in zip(out, out[1:]):
             fat[a] = b
@@ -61,6 +110,7 @@ def exfat(size):
         s[0] = 0xc0
         s[1] = 1 | (2 if nofat else 0)
         s[3] = chars
+        s[4:6] = u16(name_hash(name, table))
         s[8:16] = u64(length)
         s[20:24] = u32(first)
         s[24:32] = u64(length)
@@ -71,9 +121,12 @@ def exfat(size):
             part = name16[k * 30:(k + 1) * 30]
             e[2:2 + len(part)] = part
             out += e
+        out[2:4] = u16(set_checksum(out))
         return out
 
+    table, packed = upcase_table()
     bitmap_cl = alloc(1)
+    upcase_cl = alloc((len(packed) + cb - 1) // cb)
     root_cl = alloc(1)
     docs_cl = alloc(1)
     readme_cl = alloc(1)
@@ -86,15 +139,16 @@ def exfat(size):
     put(readme_cl, FILES["readme.txt"])
     put(report_cl, FILES["Docs/Report Ünïcode.txt"])
     put(big_cl, BIG)
-    used = nxt[0]
     bitmap = bytearray((clusters + 7) // 8)
-    for c in range(2, used):
+    for c in taken:
         bitmap[(c - 2) // 8] |= 1 << ((c - 2) % 8)
     put(bitmap_cl, bytes(bitmap))
+    put(upcase_cl, packed)
     root = bytearray()
     label = "EXTEST".encode("utf-16-le")
     root += bytes([0x83, 6]) + label + bytes(32 - 2 - len(label))
     root += bytes([0x81, 0]) + bytes(18) + u32(bitmap_cl[0]) + u64(len(bitmap))
+    root += bytes([0x82]) + bytes(3) + u32(checksum32(packed)) + bytes(12) + u32(upcase_cl[0]) + u64(len(packed))
     root += entry_set("readme.txt", 0x20, readme_cl[0], len(FILES["readme.txt"]), True)
     root += entry_set("Docs", 0x10, docs_cl[0], cb, True)
     root += entry_set("big.bin", 0x20, big_cl[0], len(BIG), False)
@@ -115,8 +169,15 @@ def exfat(size):
     b[108] = 9
     b[109] = spc_shift
     b[110] = 1
+    b[112] = 0xff
     b[510:512] = b"\x55\xaa"
     img[0:SECTOR] = b
+    # the boot region: eight extended boot sectors, OEM parameters, a reserved sector, then its checksum; and a copy
+    for k in range(1, 9):
+        img[k * SECTOR + 510:k * SECTOR + 512] = b"\x55\xaa"
+    total = checksum32(img[0:11 * SECTOR], skip=(106, 107, 112))
+    img[11 * SECTOR:12 * SECTOR] = u32(total) * (SECTOR // 4)
+    img[12 * SECTOR:24 * SECTOR] = img[0:12 * SECTOR]
     return bytes(img)
 
 
