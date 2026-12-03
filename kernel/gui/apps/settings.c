@@ -23,6 +23,7 @@
 #include <synth/module.h>
 
 #include <synth/vpn.h>
+#include <synth/wifi.h>
 
 #include "../internal.h"
 
@@ -709,6 +710,88 @@ static void vpn_section(struct page *p)
            "IPv6 outside it stops when it takes all traffic.");
 }
 
+#ifdef __x86_64__
+/* Wi-Fi: on and off, the networks around, joining one (a password asked for in a dialog), the remembered ones */
+static char wifi_target[33];
+static bool wifi_looked;
+
+static void wifi_password(struct window *owner, const char *value)
+{
+    UNUSED(owner);
+    if (!value || !wifi_target[0])
+        return;
+    int err = wifi_connect(wifi_target, value);
+    if (err == E_RANGE)
+        gui_notify("Wi-Fi", "A WPA2 password has 8 to 63 characters.");
+    else if (err)
+        gui_notify("Wi-Fi", "Wi-Fi cannot join networks right now.");
+}
+
+static void wifi_section(struct page *p)
+{
+    struct wifi_status st;
+    wifi_get_status(&st);
+    if (st.state == WIFI_NONE)
+        return;
+    section(p, "Wi-Fi");
+    toggle_setting(p, "Wi-Fi", NULL, "wifi");
+    if (st.state == WIFI_OFF) {
+        end(p, "Wi-Fi is off; Ethernet and the VPN still work.");
+        return;
+    }
+    char text[128];
+    if (st.state == WIFI_CONNECTED)
+        ksnprintf(text, sizeof(text), "Connected to %s", st.ssid);
+    else if (st.state == WIFI_JOINING || st.state == WIFI_HANDSHAKE)
+        ksnprintf(text, sizeof(text), "Joining %s...", st.ssid);
+    else if (st.state == WIFI_SCANNING)
+        ksnprintf(text, sizeof(text), "Looking for networks...");
+    else
+        ksnprintf(text, sizeof(text), "%s", st.error[0] ? st.error : "Not connected");
+    info(p, "Status", text);
+    if (st.state == WIFI_CONNECTED && button(p, "Leave this network", "It is not joined again by itself until you "
+                                                                        "join it here", "Disconnect"))
+        wifi_disconnect();
+    struct wifi_network nets[16];
+    int n = wifi_results(nets, 16);
+    if (!n && !wifi_looked && st.state == WIFI_IDLE && !p->measure) {
+        wifi_looked = true;
+        wifi_scan_start();
+    }
+    for (int i = 0; i < n; i++) {
+        const struct wifi_network *w = &nets[i];
+        static const char *const kinds[] = {"Open", "WPA2", "WPA3 only (not supported yet)",
+                                            "WEP, WPA or Enterprise (not supported)"};
+        char desc[96];
+        ksnprintf(desc, sizeof(desc), "%s · %d dBm · channel %d%s", kinds[w->security], w->rssi, w->channel,
+                  w->known ? " · remembered" : "");
+        bool here = st.state >= WIFI_JOINING && !strcmp(st.ssid, w->ssid);
+        if (here || (w->security != WIFI_OPEN && w->security != WIFI_WPA2)) {
+            info(p, w->ssid, here ? (st.state == WIFI_CONNECTED ? "Connected" : "Joining...") : desc);
+            continue;
+        }
+        if (!button(p, w->ssid, desc, "Join"))
+            continue;
+        if (w->security == WIFI_OPEN || w->known) {
+            wifi_connect(w->ssid, NULL);
+        } else {
+            static char label[96];
+            str_copy(wifi_target, w->ssid, sizeof(wifi_target));
+            ksnprintf(label, sizeof(label), "The password of %s:", w->ssid);
+            ui_prompt_secret(p->ui->win, "Join Wi-Fi Network", label, wifi_password);
+        }
+    }
+    if (button(p, "Look for networks again", NULL, "Scan"))
+        wifi_scan_start();
+    char known[8][33];
+    int k = wifi_known(known, 8);
+    for (int i = 0; i < k; i++)
+        if (button(p, known[i], "Remembered: joined by itself when in range", "Forget"))
+            wifi_forget(known[i]);
+    end(p, "Joins WPA2-Personal and open networks; WPA3-only, WEP, WPA and Enterprise networks are not supported yet.");
+}
+#endif
+
 static void pane_network(struct page *p)
 {
     if (!net_interface_count()) {
@@ -732,8 +815,10 @@ static void pane_network(struct page *p)
         struct netdev *d = ifc->dev;
         bool link_up = !d->link || d->link(d);
         char title[48];
-        ksnprintf(title, sizeof(title), "Ethernet %d", i + 1);
-        const char *status = !link_up ? "Cable unplugged" : ifc->configured ? "Connected" : "Getting an address";
+        ksnprintf(title, sizeof(title), d->wireless ? "Wi-Fi" : "Ethernet %d", i + 1);
+        const char *status = !link_up            ? (d->wireless ? "Not connected" : "Cable unplugged")
+                             : ifc->configured ? "Connected"
+                                               : "Getting an address";
         struct rect r = row(p, title, status, 60, 0);
         if (!p->measure && p->ui->c) {
             uint32_t dot = ifc->configured && link_up ? RGB(52, 199, 89)
@@ -747,12 +832,16 @@ static void pane_network(struct page *p)
         }
     }
     end(p, NULL);
+#ifdef __x86_64__
+    wifi_section(p);
+#endif
     vpn_section(p);
     for (int i = 0; i < net_interface_count(); i++) {
         struct net_iface *ifc = net_interface(i);
         struct netdev *d = ifc->dev;
         char title[48], ip[16], mask[16], gw[16], dns[16], mac[24];
-        ksnprintf(title, sizeof(title), net_interface_count() > 1 ? "Ethernet %d" : "TCP/IP", i + 1);
+        const char *kind = d->wireless ? "Wi-Fi TCP/IP" : net_interface_count() > 1 ? "Ethernet %d" : "TCP/IP";
+        ksnprintf(title, sizeof(title), kind, i + 1);
         net_format_ip(ifc->ip, ip, sizeof(ip));
         net_format_ip(ifc->mask, mask, sizeof(mask));
         net_format_ip(ifc->gateway, gw, sizeof(gw));

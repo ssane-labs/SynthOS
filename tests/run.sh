@@ -1640,6 +1640,38 @@ rm '/mnt/hdcp2/many/a file with a long name number 1.txt' '/mnt/hdcp2/many/a fil
       38
 rm -r /mnt/hdcp2/many; dmesg | grep 'is written' | tr a-z A-Z; ls /mnt/hdcp2 | grep many
 HDCP2 IS WRITTEN TO (ITS JOURNAL WAS RESET)
+wifi
+wifi: no Wi-Fi adapter SynthOS has a driver for
+wifi simulate; wifi scan | grep Cafe
+channel  11   -63 dBm  open
+wifi scan | grep SynthNet
+channel   6   -42 dBm  WPA2
+wifi connect "Neighbour 5G" whatever123
+does not support yet (WPA3 only
+wifi connect SynthNet short
+a WPA2 password has 8 to 63 characters
+wifi connect SynthNet wrongpassword
+the password for SynthNet is wrong
+wifi connect SynthNet "correct horse"
+connected to SynthNet, channel 6, -42 dBm, WPA2, address 192.168.77.50, group key 1
+ping -c 1 192.168.77.1
+1 received
+wifi simulate rekey; ping -c 1 192.168.77.1 | grep -c '1 received'
+group key 2 (1 new)
+dmesg | grep -c 'answered a broadcast'
+2
+wifi connect "Cafe Guest"; ping -c 1 10.9.0.1 | grep -c '1 received'
+open, address 10.9.0.50
+grep -c 53796e74684e6574 /home/etc/wifi.conf
+1
+grep -c horse /home/etc/wifi.conf | tr 0 N
+N
+wifi disconnect; wifi connect SynthNet
+connected to SynthNet, channel 6
+wifi disconnect; wifi forget SynthNet; wifi connect SynthNet
+SynthNet needs a password
+wifi off; wifi scan; wifi on
+scan: Wi-Fi is off
 d3d64
 d3d11 level=b000 adapter=SynthOS Graphics modes=1 shaders=1 map=1 samples=2048 left=ff8040 right=0000ff present=-1 get=1 deferred=1 drawn=40ff00 so=1 newer=1 dynamic=1
 audio64
@@ -1804,7 +1836,7 @@ python3 -I tests/v6peer.py "$v6port" "$((v6port + 1))" >/dev/null 2>&1 &
 v6peer=$!
 python3 -I tests/wgpeer.py "$wgport" >/dev/null 2>&1 &
 v6peer="$v6peer $!"
-timeout 240 "$qemu" -drive format=raw,file="$work/disk.img" -drive format=raw,file="$work/fat.img" $foreign -m 64 \
+timeout 300 "$qemu" -drive format=raw,file="$work/disk.img" -drive format=raw,file="$work/fat.img" $foreign -m 64 \
     -device qemu-xhci,id=usb -device usb-kbd,bus=usb.0 -nic user,model=e1000 -display none -serial stdio \
     -netdev socket,id=v6,udp=127.0.0.1:$v6port,localaddr=127.0.0.1:$((v6port + 1)) \
     -device e1000,netdev=v6,mac=52:54:00:12:34:57 < "$work/input" > "$work/output" 2>&1

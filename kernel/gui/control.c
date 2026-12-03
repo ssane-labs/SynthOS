@@ -6,6 +6,7 @@
 #include <synth/net.h>
 #include <synth/shell.h>
 #include <synth/string.h>
+#include <synth/wifi.h>
 
 #include "internal.h"
 
@@ -108,12 +109,24 @@ static const char *network_state(char *buf, size_t cap)
         return "Off";
     if (!net_interface_count())
         return "No hardware";
-    struct net_iface *ifc = net_interface(0);
-    struct netdev *d = ifc->dev;
-    if (d->link && !d->link(d))
-        return "Cable unplugged";
-    if (!ifc->configured)
+    struct net_iface *ifc = NULL;
+    for (int i = 0; i < net_interface_count() && !ifc; i++)
+        if (net_interface(i)->configured)
+            ifc = net_interface(i);
+    if (!ifc) {
+        struct netdev *d = net_interface(0)->dev;
+        if (d->link && !d->link(d))
+            return d->wireless ? "Not connected" : "Cable unplugged";
         return "Connecting…";
+    }
+#ifdef __x86_64__
+    if (ifc->dev->wireless) {
+        struct wifi_status st;
+        wifi_get_status(&st);
+        ksnprintf(buf, cap, "Wi-Fi · %s", st.ssid);
+        return buf;
+    }
+#endif
     char ip[16];
     net_format_ip(ifc->ip, ip, sizeof(ip));
     ksnprintf(buf, cap, "Ethernet · %s", ip);

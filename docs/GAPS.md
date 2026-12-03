@@ -15,7 +15,7 @@
 
 | # | Чего нет | Где есть | Что сейчас в SynthOS |
 |---|----------|----------|----------------------|
-| 1 | Драйверы Wi‑Fi (Intel iwlwifi/AX2xx, Realtek, MediaTek, Broadcom), WPA2/WPA3 | W M | только проводная сеть (e1000, Realtek), значок Wi‑Fi без драйвера |
+| 1 | Драйверы Wi‑Fi (Intel iwlwifi/AX2xx, Realtek, MediaTek, Broadcom), WPA2/WPA3 | W M | стек Wi‑Fi **есть** (64‑битная система): поиск сетей, открытые сети и WPA2‑Personal (CCMP), запоминание сетей, Настройки → Network → Wi‑Fi; проверен на симуляторе `wifi simulate`. **Драйверов карт нет** (в QEMU нет Wi‑Fi‑карт, чипам нужна прошивка); WPA3, 802.11n/ac нет |
 | 2 | Аппаратное ускорение графики: драйверы Intel/AMD/NVIDIA, смена режимов без VBE/GOP | W M | кадровый буфер прошивки, рисование процессором (на всех ядрах); свои драйверы смены режимов: QEMU/VirtualBox (Bochs DISPI) и **virtio‑gpu** (QEMU/KVM/облака: любое разрешение, несколько экранов, отправка изменённых областей) — 64‑бит; Intel/AMD/NVIDIA — нет, план в [GPU.md](GPU.md) |
 | 3 | Direct3D 9/10/11/12, OpenGL, Vulkan для программ и игр | W (M: Metal) | Direct3D 11 есть: программный конвейер на всех ядрах и видеокарта хоста через virtio‑gpu 3D (virgl), см. [GPU.md](GPU.md); `D3DCompile` (HLSL во время работы) нет; Direct3D 9/10/12, OpenGL, Vulkan — нет |
 | 3а | ИИ на видеокарте и NPU (CUDA, ROCm, Vulkan compute, Metal, DirectML, Intel/AMD/Qualcomm NPU) | W M | нет: нет драйверов; языковая модель считает на процессоре — 8‑битными целыми (AVX‑512 VNNI, AVX‑512, AVX‑VNNI, AVX2 по CPUID), на всех ядрах. Интерфейс для будущего драйвера готов: модуль отдаёт службу `ai-backend` (`include/synth/aibackend.h`), и ассистент умножает его матрицы на нём |

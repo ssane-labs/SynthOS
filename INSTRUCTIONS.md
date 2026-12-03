@@ -305,6 +305,18 @@ SynthOS 1.2 «Nebula» — рабочая система:
 * **IPv6** рядом с IPv4: адрес берётся у роутера сам (SLAAC), DNS — из его объявлений; `ifconfig` показывает
   адреса `inet6`, работают `ping 2001:db8::1`, `wget http://[адрес]/`, имена с AAAA-записями и Winsock
   (`AF_INET6`); `config ipv6 off` — выключить, `config dnsserver 1.1.1.1` — свой DNS-сервер (`auto` — от сети);
+* **Wi‑Fi** (`kernel/net/wifi.c`, 64-битная система): поиск сетей на всех каналах 2,4 и 5 ГГц, вход в открытые
+  сети и в сети **WPA2-Personal** (рукопожатия 4-way и group key, шифрование CCMP; ключи — `kernel/crypto/wpa.c`,
+  `make test-crypto` сверяет их с эталоном). Для остального стека это карта `wlan0`: DHCP, IPv6, TCP работают
+  как по проводу. Настройки → Network → Wi‑Fi: список сетей, «Join» (пароль спрашивается в окне), «Forget»;
+  в оболочке `wifi scan`, `wifi connect имя [пароль]`, `wifi disconnect`, `wifi known`, `wifi forget имя`,
+  `config wifi on|off`. Сеть, в которую вошли, запоминается в `/home/etc/wifi.conf` (имя и ключ, полученный из
+  пароля, но не сам пароль) и подключается сама, когда она рядом; при потере сигнала — переподключение.
+  WPA3-only, WEP, WPA (TKIP) и Enterprise пока не поддерживаются, 802.11n/ac — тоже (скорость до 54 Мбит/с).
+  **Драйверов настоящих Wi‑Fi-карт (Intel, Realtek) ещё нет**: в QEMU нет эмулированных Wi‑Fi-карт, а этим
+  чипам нужна прошивка производителя. Для проверки — симулятор: `wifi simulate` добавляет радио с точками
+  доступа (SynthNet — WPA2, пароль `correct horse`; Cafe Guest — открытая; Neighbour 5G — WPA3), а за ними —
+  роутер с ARP, ping и DHCP; `wifi simulate rekey` присылает новый групповой ключ;
 * **VPN WireGuard**: файл `.conf`, который даёт VPN-сервис, добавляется в Настройках → Network → VPN (или
   `vpn import файл.conf`) и включается переключателем (`vpn up имя`, `vpn down`, `vpn status`); включённый
   VPN остаётся включённым после перезагрузки (`config vpn имя|off`). Через туннель идёт трафик для `AllowedIPs`
@@ -1117,6 +1129,12 @@ BINFMT(fmt);
 `hal_net_init()` (см. `arch/x86/e1000.c`, `realtek.c`). Стек сам получит адрес по DHCP; приём —
 опросом из `net_poll()`, который вызывается в цикле ожидания ядра. Программы ядра работают через
 `net_socket`, `net_connect`, `net_send`/`net_recv` (TCP) и `net_sendto`/`net_recvfrom` (UDP) из `synth/net.h`, HTTPS — через `http_fetch()` из `synth/http.h`.
+
+### Новый драйвер Wi‑Fi
+
+Драйвер только передаёт кадры 802.11 (без FCS): заполнить `struct wifi_radio` из `synth/wifi.h` (`tx`, `rx`
+с RSSI, `tune` на канал, MAC-адрес) и вызвать `wifi_register()`. Поиск сетей, вход, WPA2 и CCMP делает
+`kernel/net/wifi.c`; образец — симулятор `kernel/net/wifisim.c`.
 
 ### Новая функция Windows API
 
