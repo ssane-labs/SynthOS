@@ -317,6 +317,16 @@ SynthOS 1.2 «Nebula» — рабочая система:
   чипам нужна прошивка производителя. Для проверки — симулятор: `wifi simulate` добавляет радио с точками
   доступа (SynthNet — WPA2, пароль `correct horse`; Cafe Guest — открытая; Neighbour 5G — WPA3), а за ними —
   роутер с ARP, ping и DHCP; `wifi simulate rekey` присылает новый групповой ключ;
+* **Шифрование** (`kernel/fs/crypt.c`, 64-битная система): **сейф-папка** `/home/Vault` — `vault create 64`
+  (пароль спрашивается, если не указан), `vault lock`, `vault unlock`, `vault password`; в Настройках → Privacy &
+  Security → Vault — «Create...», «Unlock...», «Lock». Пока сейф заперт, папки нет, а её файлы лежат
+  зашифрованными в `/home/.vault`. **Диски и разделы с данными**: `crypt format hdd --yes` (стирает всё),
+  `crypt open hdd` — расшифрованный том `crypt0` в `/mnt/crypt0`, `crypt close crypt0`, `crypt password hdd`,
+  `crypt` — список; зашифрованный диск при загрузке пишет в журнал `automount: hdd is encrypted`. Внутри —
+  обычная SFS, сектора шифруются AES-256-XTS случайным ключом; в заголовке он хранится дважды — под паролем
+  (PBKDF2-SHA256, 100000 итераций) и под **ключом восстановления**, который показывается один раз при создании
+  (`vault unlock --recovery КЛЮЧ`, `crypt open hdd --recovery КЛЮЧ`; дефисы и регистр не важны). Смена пароля
+  перезаписывает только заголовок. Системный диск целиком не шифруется;
 * **VPN WireGuard**: файл `.conf`, который даёт VPN-сервис, добавляется в Настройках → Network → VPN (или
   `vpn import файл.conf`) и включается переключателем (`vpn up имя`, `vpn down`, `vpn status`); включённый
   VPN остаётся включённым после перезагрузки (`config vpn имя|off`). Через туннель идёт трафик для `AllowedIPs`

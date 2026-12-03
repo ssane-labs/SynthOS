@@ -83,6 +83,15 @@ void ccm_seal(const struct aes *a, const uint8_t nonce[13], const uint8_t *aad, 
 bool ccm_open(const struct aes *a, const uint8_t nonce[13], const uint8_t *aad, size_t aad_len, const uint8_t *in,
               size_t n, uint8_t *out, const uint8_t tag[8]);
 
+/* AES-XTS for disks (kernel/crypto/xts.c, 64-bit kernel): 512-byte sectors, the sector number as the tweak */
+#define BLOCK_BYTES 512
+struct xts {
+    struct aes data, tweak;
+};
+void xts_init(struct xts *x, const uint8_t *key, size_t key_len);
+void xts_encrypt(const struct xts *x, uint64_t sector, uint32_t count, const void *in, void *out);
+void xts_decrypt(const struct xts *x, uint64_t sector, uint32_t count, const void *in, void *out);
+
 struct gcm {
     struct aes aes;
     uint32_t m[256][4];

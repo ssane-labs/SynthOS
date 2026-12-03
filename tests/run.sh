@@ -34,6 +34,9 @@ mcopy -i "$work/fat.img" tests/fonts/InterSubset.otf ::/inter.otf
 foreign=""
 [ "$KERNEL64" = 1 ] && python3 -I tests/foreignfs.py "$work/foreign.img" &&
     foreign="-drive format=raw,file=$work/foreign.img,index=2"
+# an empty fourth drive for an encrypted volume
+[ -n "$foreign" ] && truncate -s 8M "$work/spare.img" &&
+    foreign="$foreign -drive format=raw,file=$work/spare.img,index=3"
 python3 -I tests/photos.py "$work" &&
     for f in face face2 red tall; do mcopy -i "$work/fat.img" "$work/$f.png" ::/$f.png; done
 
@@ -1672,6 +1675,38 @@ wifi disconnect; wifi forget SynthNet; wifi connect SynthNet
 SynthNet needs a password
 wifi off; wifi scan; wifi on
 scan: Wi-Fi is off
+vault
+no vault yet: vault create MB
+vault create 4 secretpass > /tmp/v.txt; echo hello vault > /home/Vault/a.txt; cat /home/Vault/a.txt | tr a-z A-Z
+HELLO VAULT
+vault lock; ls /home/Vault
+ls: /home/Vault: no such file or directory
+grep -c 'hello vault' /home/.vault | tr 0 N
+N
+vault unlock wrongpass
+vault: wrong password or recovery key
+vault unlock secretpass; cat /home/Vault/a.txt | tr a-z A-Z
+HELLO VAULT
+vault password secretpass newpass12; vault lock; vault unlock newpass12; vault
+vault: 4 MB, unlocked at /home/Vault
+vault lock; vault unlock --recovery $(grep recovery /tmp/v.txt | cut -d ' ' -f 3 | tr a-f A-F | tr -d -); ls /home/Vault
+a.txt
+vault lock; vault unlock --recovery 00000-11111
+vault: wrong password or recovery key
+crypt format hdd secret12
+this erases everything on hdd; add --yes
+crypt format hdd secret12 --yes > /tmp/c.txt; crypt
+hdd: encrypted, closed (crypt open hdd)
+crypt open hdd secret12; echo inside > /mnt/crypt0/x.txt
+hdd is open as crypt0, mounted at /mnt/crypt0
+crypt close crypt0; ls /mnt | grep -c crypt | tr 0 N
+N
+crypt open hdd --recovery $(grep recovery /tmp/c.txt | cut -d ' ' -f 3); cat /mnt/crypt0/x.txt | tr a-z A-Z
+INSIDE
+crypt password hdd secret12 other123; crypt close hdd; crypt open hdd secret12
+crypt: hdd: wrong password or recovery key
+crypt open hdd other123; cat /mnt/crypt0/x.txt | tr a-z A-Z; crypt close hdd
+INSIDE
 d3d64
 d3d11 level=b000 adapter=SynthOS Graphics modes=1 shaders=1 map=1 samples=2048 left=ff8040 right=0000ff present=-1 get=1 deferred=1 drawn=40ff00 so=1 newer=1 dynamic=1
 audio64
@@ -1875,6 +1910,12 @@ if [ -n "$foreign" ] && ! python3 -I tests/ntfscheck.py "$work/foreign.img" > "$
     fail=$((fail + 1))
     echo "  FAIL  the NTFS volume after writing:"
     cat "$work/ntfs.txt"
+fi
+
+# what was written into the encrypted volume must not be on the disk as it is
+if [ -n "$foreign" ] && grep -q inside "$work/spare.img"; then
+    fail=$((fail + 1))
+    echo "  FAIL  plain text on the encrypted drive"
 fi
 
 if [ "$fail" -ne 0 ]; then

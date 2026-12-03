@@ -157,10 +157,19 @@ int main(int argc, char **argv)
         if (!rsa_sign_pkcs1(a, b, 256, &hash_sha256, c, d))
             return 1;
         hex(d, 256);
+    } else if (!strcmp(cmd, "xts")) {
+        size_t kl = unhex(argv[2], a), n = unhex(argv[4], b);
+        struct xts x;
+        xts_init(&x, a, kl);
+        uint64_t sector = strtoull(argv[3], NULL, 10);
+        xts_encrypt(&x, sector, (uint32_t)(n / 512), b, o);
+        hex(o, n);
+        xts_decrypt(&x, sector, (uint32_t)(n / 512), o, c);
+        printf("%s\n", !memcmp(c, b, n) ? "back-ok" : "back-bad");
     } else if (!strcmp(cmd, "pbkdf2")) {
         size_t pl = unhex(argv[2], a), sl = unhex(argv[3], b);
         int len = atoi(argv[5]);
-        pbkdf2(&hash_sha1, a, pl, b, sl, (uint32_t)atoi(argv[4]), o, (size_t)len);
+        pbkdf2(argc > 6 ? alg(argv[6]) : &hash_sha1, a, pl, b, sl, (uint32_t)atoi(argv[4]), o, (size_t)len);
         hex(o, (size_t)len);
     } else if (!strcmp(cmd, "prf")) {
         size_t kl = unhex(argv[2], a), dl = unhex(argv[4], b);

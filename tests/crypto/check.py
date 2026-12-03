@@ -112,5 +112,15 @@ for pl in [0, 1, 15, 16, 17, 100, 1500]:
         want = AESCCM(k, tag_length=8).encrypt(nonce, d, aad).hex()
         check('ccm%d-%d' % (pl, al), run('ccm', k.hex(), nonce.hex(), aad.hex(), d.hex() if pl else ''),
               [want, 'open-ok', 'tamper-refused'])
+# AES-XTS of disks: the sector number as a little-endian 16-byte tweak
+for kl in [32, 64]:
+    for sector, count in [(0, 1), (1, 2), (123456789, 3), (2**40 + 5, 1)]:
+        k, d = os.urandom(kl), os.urandom(512 * count)
+        want = b''.join(Cipher(algorithms.AES(k), modes.XTS((sector + i).to_bytes(16, 'little'))).encryptor()
+                        .update(d[512 * i:512 * (i + 1)]) for i in range(count)).hex()
+        check('xts%d-%d' % (kl, sector), run('xts', k.hex(), str(sector), d.hex()), [want, 'back-ok'])
+pw, salt = os.urandom(12), os.urandom(32)
+check('pbkdf2-sha256', run('pbkdf2', pw.hex(), salt.hex(), '1000', '32', 'sha256')[0],
+      hashlib.pbkdf2_hmac('sha256', pw, salt, 1000, 32).hex())
 print("crypto tests: %d failures" % fails)
 sys.exit(1 if fails else 0)

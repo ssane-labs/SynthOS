@@ -24,6 +24,7 @@
 
 #include <synth/vpn.h>
 #include <synth/wifi.h>
+#include <synth/block.h>
 
 #include "../internal.h"
 
@@ -1783,6 +1784,10 @@ static void pane_battery(struct page *p)
     end(p, NULL);
 }
 
+#ifdef __x86_64__
+static void vault_section(struct page *p);
+#endif
+
 static void pane_privacy(struct page *p)
 {
     struct settings *s = p->s;
@@ -1808,12 +1813,69 @@ static void pane_privacy(struct page *p)
     if (link(p, panes[P_USERS].sym, panes[P_USERS].color, "Passwords", NULL))
         go(s, P_USERS);
     end(p, NULL);
+#ifdef __x86_64__
+    vault_section(p);
+#endif
 }
 
 static struct settings *dialog_settings(struct window *w)
 {
     return wm_window_alive(w) ? w->data : NULL;
 }
+
+#ifdef __x86_64__
+#define VAULT_MB 64
+
+static void done_vault_unlock(struct window *w, const char *value)
+{
+    if (!dialog_settings(w) || !*value)
+        return;
+    int err = vault_open(value);
+    if (err)
+        gui_message("The vault stays locked", err == E_PERM ? "The password is wrong." : err_str(err));
+    wm_invalidate(w);
+}
+
+static void done_vault_create(struct window *w, const char *value)
+{
+    if (!dialog_settings(w) || !*value)
+        return;
+    char recovery[48], text[256];
+    int err = vault_make(VAULT_MB, value, recovery);
+    if (err) {
+        gui_message("The vault was not created", err == E_RANGE ? "The password needs at least 4 characters."
+                                                 : err == E_NOSPC ? "There is not enough room in your home folder."
+                                                                  : err_str(err));
+    } else {
+        ksnprintf(text, sizeof(text), "Write this recovery key down and keep it apart from the computer. It opens "
+                  "the vault when the password is forgotten (vault unlock --recovery KEY):\n\n%s", recovery);
+        gui_message("Vault created", text);
+    }
+    wm_invalidate(w);
+}
+
+/* the encrypted folder /home/Vault (kernel/fs/crypt.c) */
+static void vault_section(struct page *p)
+{
+    section(p, "Vault");
+    int state = vault_state();
+    if (state < 0) {
+        if (button(p, "Encrypted folder", "A 64 MB folder at /home/Vault that opens only with its password",
+                   "Create..."))
+            ui_prompt_secret(p->ui->win, "Create Vault", "Choose a password for the vault (at least 4 characters):",
+                             done_vault_create);
+    } else if (state == 0) {
+        if (button(p, "Vault", "Locked: its files are encrypted", "Unlock..."))
+            ui_prompt_secret(p->ui->win, "Unlock Vault", "The password of the vault:", done_vault_unlock);
+    } else if (button(p, "Vault", "Unlocked at /home/Vault", "Lock")) {
+        int err = vault_close();
+        if (err)
+            gui_message("The vault stays unlocked",
+                        err == E_BUSY ? "A file in it is still open; close it first." : err_str(err));
+    }
+    end(p, "Files in the vault are encrypted with AES-256-XTS. Disks and partitions: crypt in the terminal.");
+}
+#endif
 
 static void done_password(struct window *w, const char *value)
 {
