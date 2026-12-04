@@ -829,6 +829,12 @@ echo ocr-right-$(ocr --test "Read me: 42 cats, (quick) brown-fox!" | grep -c "re
 ocr-right-12
 config stickykeys on; config stickykeys; config stickykeys off
 stickykeys = on
+speak --sounds Close button
+K L OW Z | B AH T AX N
+config zoom 300; config zoom; config zoom off
+zoom = 300
+config highcontrast on; config highcontrast; config highcontrast off
+highcontrast = on
 w32ps
 no Windows programs are running
 winhello one 7 > /tmp/w.txt; schedstat | grep -c "switches.*waits"

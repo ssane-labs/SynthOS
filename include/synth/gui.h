@@ -522,6 +522,7 @@ struct ui_state {
     int active;
     int focus;
     int drag_value;
+    bool keyboard; /* the focus came with Tab: its ring shows */
 };
 
 struct ui {
@@ -533,6 +534,10 @@ struct ui {
     int hot;
     bool changed;
     bool consumed;
+    /* Tab (1) or Shift+Tab (-1) moving the keyboard focus during this pass */
+    int tab;
+    bool tab_seen, tab_done;
+    int first_stop, last_stop;
 };
 
 struct ui_text {

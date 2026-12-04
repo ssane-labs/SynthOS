@@ -21,20 +21,29 @@ static void ax(struct ui *ui, int kind, struct rect r, const char *name, const c
         gui_ax->note(gui_ax, kind, r, name ? name : "", name ? strlen(name) : 0, value, flags);
 }
 
-static void ax_range(struct ui *ui, struct rect r, int value, int min, int max)
+static void ax_range(struct ui *ui, struct rect r, int value, int min, int max, unsigned flags)
 {
     char v[40];
     if (!gui_ax_on(ui->c))
         return;
     ksnprintf(v, sizeof(v), "%d (%d..%d)", value, min, max);
-    ax(ui, AX_SLIDER, r, NULL, v, 0);
+    ax(ui, AX_SLIDER, r, NULL, v, flags);
 }
 
 void ui_run(struct window *w, struct ui_state *st, struct canvas *c, struct gui_event *e, ui_frame_fn frame,
             void *data)
 {
     struct ui ui = {.win = w, .c = c, .e = e, .st = st, .id = 0, .hot = 0};
+    if (e && e->type == EV_KEY && KEY_BASE(e->key) == KEY_TAB && !(e->key & (KEY_MOD_CTRL | KEY_MOD_ALT))) {
+        ui.tab = e->key & KEY_MOD_SHIFT ? -1 : 1;
+        ui.tab_seen = !st->focus;
+    }
     frame(&ui, data);
+    if (ui.tab && !ui.tab_done && !ui.consumed && ui.first_stop) { /* past the last control: round to the first */
+        st->focus = ui.tab > 0 ? ui.first_stop : ui.last_stop;
+        st->keyboard = true;
+        ui.consumed = ui.changed = true;
+    }
     if (e && ui.consumed)
         e->handled = true;
     if (!e || !ui.win)
@@ -52,6 +61,10 @@ void ui_run(struct window *w, struct ui_state *st, struct canvas *c, struct gui_
     }
     if (e->type == EV_MOUSE_DOWN && !ui.consumed && st->focus) {
         st->focus = 0;
+        ui.changed = true;
+    }
+    if (e->type == EV_MOUSE_DOWN && st->keyboard) { /* the mouse is in use: no ring until Tab again */
+        st->keyboard = false;
         ui.changed = true;
     }
     if (ui.changed || e->type == EV_KEY || e->type == EV_MOUSE_DOWN || e->type == EV_MOUSE_UP ||
@@ -112,6 +125,49 @@ static bool window_active(struct ui *ui)
     return ui->win && (ui->win == wm_focused() || (ui->win->flags & (WIN_POPUP | WIN_OVERLAY)));
 }
 
+static void focus_ring(struct canvas *c, struct rect r, int radius);
+
+/* A control the keyboard can reach: Tab and Shift+Tab go from one to the next in the order they are drawn (Full
+   Keyboard Access). True when it has the focus; Space or Enter then works it (see pressed). */
+static bool focusable(struct ui *ui, int id)
+{
+    struct ui_state *st = ui->st;
+    if (!ui->first_stop)
+        ui->first_stop = id;
+    if (ui->tab > 0 && !ui->tab_done && !ui->consumed) {
+        if (ui->tab_seen) {
+            st->focus = id;
+            st->keyboard = true;
+            ui->tab_done = ui->consumed = ui->changed = true;
+        } else if (st->focus == id) {
+            ui->tab_seen = true;
+        }
+    } else if (ui->tab < 0 && !ui->tab_done && !ui->consumed && st->focus == id && ui->last_stop) {
+        st->focus = ui->last_stop;
+        st->keyboard = true;
+        ui->tab_done = ui->consumed = ui->changed = true;
+    }
+    ui->last_stop = id;
+    return st->focus == id;
+}
+
+/* Space or Enter on the focused control */
+static bool pressed(struct ui *ui, bool focused)
+{
+    int key = focused ? ui_key(ui) : KEY_NONE;
+    if (key == ' ' || key == KEY_ENTER || key == '\r') {
+        ui->consumed = ui->changed = true;
+        return true;
+    }
+    return false;
+}
+
+static void ring(struct ui *ui, bool focused, struct rect r, int radius)
+{
+    if (ui->c && focused && ui->st->keyboard && window_active(ui))
+        focus_ring(ui->c, r, radius);
+}
+
 void ui_panel(struct ui *ui, struct rect r, uint32_t color)
 {
     if (ui->c)
@@ -155,10 +211,13 @@ bool ui_button(struct ui *ui, struct rect r, const char *label)
 {
     bool clicked;
     int id = track(ui, r, &clicked);
-    ax(ui, AX_BUTTON, r, label, NULL, 0);
+    bool focused = focusable(ui, id);
+    clicked |= pressed(ui, focused);
+    ax(ui, AX_BUTTON, r, label, NULL, focused ? AX_FOCUS : 0);
     if (ui->c) {
         ui_glass_face(ui->c, r, 0, is_hot(ui, id), is_active(ui, id) && is_hot(ui, id));
         gfx_text_box(ui->c, glass_label(r), &font_sans, label, style.text, ALIGN_CENTER);
+        ring(ui, focused, r, MIN(r.h / 2, r.w / 2));
     }
     return clicked;
 }
@@ -167,12 +226,15 @@ bool ui_button_primary(struct ui *ui, struct rect r, const char *label)
 {
     bool clicked;
     int id = track(ui, r, &clicked);
-    ax(ui, AX_BUTTON, r, label, NULL, 0);
+    bool focused = focusable(ui, id);
+    clicked |= pressed(ui, focused);
+    ax(ui, AX_BUTTON, r, label, NULL, focused ? AX_FOCUS : 0);
     if (ui->c) {
-        bool pressed = is_active(ui, id) && is_hot(ui, id);
-        ui_glass_face(ui->c, r, window_active(ui) ? style.accent : 0, is_hot(ui, id), pressed);
+        bool down = is_active(ui, id) && is_hot(ui, id);
+        ui_glass_face(ui->c, r, window_active(ui) ? style.accent : 0, is_hot(ui, id), down);
         gfx_text_box(ui->c, glass_label(r), &font_sans, label,
                      window_active(ui) ? RGB(255, 255, 255) : style.text, ALIGN_CENTER);
+        ring(ui, focused, r, MIN(r.h / 2, r.w / 2));
     }
     return clicked;
 }
@@ -188,9 +250,12 @@ bool ui_tool(struct ui *ui, struct rect r, enum icon_id icon, const char *label,
 {
     bool clicked;
     int id = track(ui, r, &clicked);
-    ax(ui, AX_BUTTON, r, label, NULL, toggled ? AX_ON : 0);
+    bool focused = focusable(ui, id);
+    clicked |= pressed(ui, focused);
+    ax(ui, AX_BUTTON, r, label, NULL, (toggled ? AX_ON : 0) | (focused ? AX_FOCUS : 0));
     if (ui->c) {
         tool_back(ui, id, r, toggled);
+        ring(ui, focused, r, MIN(r.h / 2, 10));
         if (label && *label) {
             gfx_icon(ui->c, r.x + 8, r.y + (r.h - 16) / 2, icon, 16);
             gfx_text_box(ui->c, (struct rect){r.x + 30, r.y, r.w - 36, r.h}, &font_sans, label, style.text, ALIGN_LEFT);
@@ -205,9 +270,12 @@ bool ui_symbol_button(struct ui *ui, struct rect r, enum symbol_id sym, bool tog
 {
     bool clicked;
     int id = track(ui, r, &clicked);
-    ax(ui, AX_BUTTON, r, NULL, NULL, toggled ? AX_ON : 0);
+    bool focused = focusable(ui, id);
+    clicked |= pressed(ui, focused);
+    ax(ui, AX_BUTTON, r, NULL, NULL, (toggled ? AX_ON : 0) | (focused ? AX_FOCUS : 0));
     if (ui->c) {
         tool_back(ui, id, r, toggled);
+        ring(ui, focused, r, MIN(r.h / 2, 10));
         gfx_symbol(ui->c, r.x + (r.w - 16) / 2, r.y + (r.h - 16) / 2, sym, 16,
                    toggled ? RGB(255, 255, 255) : ALPHA(style.text, 210));
     }
@@ -218,11 +286,14 @@ bool ui_checkbox(struct ui *ui, struct rect r, const char *label, bool *value)
 {
     bool clicked;
     int id = track(ui, r, &clicked);
+    bool focused = focusable(ui, id);
+    clicked |= pressed(ui, focused);
     if (clicked)
         *value = !*value;
-    ax(ui, AX_CHECK, r, label, NULL, *value ? AX_ON : 0);
+    ax(ui, AX_CHECK, r, label, NULL, (*value ? AX_ON : 0) | (focused ? AX_FOCUS : 0));
     if (ui->c) {
         struct rect box = {r.x, r.y + (r.h - 16) / 2, 16, 16};
+        ring(ui, focused, box, 5);
         ui_glass(ui->c, box, 5, *value ? style.accent : 0, is_active(ui, id) ? -22 : is_hot(ui, id) ? 12 : 0);
         if (*value)
             gfx_symbol(ui->c, box.x + 2, box.y + 2, SYM_CHECK, 12, RGB(255, 255, 255));
@@ -235,11 +306,14 @@ bool ui_switch(struct ui *ui, struct rect r, bool *value)
 {
     bool clicked;
     int id = track(ui, r, &clicked);
+    bool focused = focusable(ui, id);
+    clicked |= pressed(ui, focused);
     if (clicked)
         *value = !*value;
-    ax(ui, AX_SWITCH, r, NULL, NULL, *value ? AX_ON : 0);
+    ax(ui, AX_SWITCH, r, NULL, NULL, (*value ? AX_ON : 0) | (focused ? AX_FOCUS : 0));
     if (ui->c) {
         int h = r.h, radius = h / 2;
+        ring(ui, focused, r, radius);
         ui_glass(ui->c, r, radius, *value ? style.accent : 0, *value ? 26 : -10); /* the groove, lit when on */
         int knob = h - 4, kw = knob * 3 / 2, kx = *value ? r.x + r.w - kw - 2 : r.x + 2;
         struct rect k = {kx, r.y + 2, kw, knob}; /* a drop of clear glass sliding in it */
@@ -253,9 +327,12 @@ bool ui_radio(struct ui *ui, struct rect r, const char *label, bool selected)
 {
     bool clicked;
     int id = track(ui, r, &clicked);
-    ax(ui, AX_RADIO, r, label, NULL, selected ? AX_ON : 0);
+    bool focused = focusable(ui, id);
+    clicked |= pressed(ui, focused);
+    ax(ui, AX_RADIO, r, label, NULL, (selected ? AX_ON : 0) | (focused ? AX_FOCUS : 0));
     if (ui->c) {
         int cx = r.x + 8, cy = r.y + r.h / 2;
+        ring(ui, focused, (struct rect){cx - 8, cy - 8, 16, 16}, 8);
         ui_glass(ui->c, (struct rect){cx - 8, cy - 8, 16, 16}, 8, selected ? style.accent : 0,
                  is_active(ui, id) ? -22 : is_hot(ui, id) ? 12 : 0);
         if (selected)
@@ -265,11 +342,34 @@ bool ui_radio(struct ui *ui, struct rect r, const char *label, bool selected)
     return clicked;
 }
 
+/* the arrow keys on a focused slider: a twentieth of its range a press */
+static bool arrows(struct ui *ui, bool focused, int *value, int min, int max)
+{
+    int key = focused ? KEY_BASE(ui_key(ui)) : KEY_NONE, step = MAX(1, (max - min) / 20), v = *value;
+    if (key == KEY_LEFT || key == KEY_DOWN)
+        v -= step;
+    else if (key == KEY_RIGHT || key == KEY_UP)
+        v += step;
+    else if (key == KEY_HOME)
+        v = min;
+    else if (key == KEY_END)
+        v = max;
+    else
+        return false;
+    ui->consumed = ui->changed = true;
+    v = CLAMP(v, min, max);
+    if (v == *value)
+        return false;
+    *value = v;
+    return true;
+}
+
 bool ui_slider(struct ui *ui, struct rect r, int *value, int min, int max)
 {
     bool clicked;
     int id = track(ui, r, &clicked);
-    bool changed = false;
+    bool focused = focusable(ui, id);
+    bool changed = arrows(ui, focused, value, min, max);
     if (ui->e && is_active(ui, id) && (ui->e->type == EV_MOUSE_DOWN || ui->e->type == EV_MOUSE_MOVE)) {
         int v = min + (ui->e->x - r.x) * (max - min) / MAX(r.w, 1);
         v = CLAMP(v, min, max);
@@ -279,9 +379,10 @@ bool ui_slider(struct ui *ui, struct rect r, int *value, int min, int max)
             ui->changed = true;
         }
     }
-    ax_range(ui, r, *value, min, max);
+    ax_range(ui, r, *value, min, max, focused ? AX_FOCUS : 0);
     if (ui->c) {
         int cy = r.y + r.h / 2;
+        ring(ui, focused, (struct rect){r.x, cy - 9, r.w, 18}, 9);
         int pos = r.x + (*value - min) * r.w / MAX(max - min, 1);
         ui_glass(ui->c, (struct rect){r.x, cy - 4, r.w, 8}, 4, 0, -6); /* a glass groove */
         if (pos - r.x > 2)
@@ -298,7 +399,8 @@ bool ui_capsule_slider(struct ui *ui, struct rect r, enum symbol_id sym, int *va
 {
     bool clicked;
     int id = track(ui, r, &clicked);
-    bool changed = false;
+    bool focused = focusable(ui, id);
+    bool changed = arrows(ui, focused, value, min, max);
     int rad = r.h / 2, span = MAX(r.w - r.h, 1);
     if (ui->e && is_active(ui, id) && (ui->e->type == EV_MOUSE_DOWN || ui->e->type == EV_MOUSE_MOVE)) {
         int v = min + ((ui->e->x - r.x - rad) * (max - min) + span / 2) / span;
@@ -309,9 +411,10 @@ bool ui_capsule_slider(struct ui *ui, struct rect r, enum symbol_id sym, int *va
             ui->changed = true;
         }
     }
-    ax_range(ui, r, *value, min, max);
+    ax_range(ui, r, *value, min, max, focused ? AX_FOCUS : 0);
     if (ui->c) {
         int fill = r.h + (*value - min) * span / MAX(max - min, 1);
+        ring(ui, focused, r, rad);
         ui_glass(ui->c, r, rad, 0, -6);
         uint32_t knob = style.dark ? RGB(236, 236, 240) : RGB(255, 255, 255);
         gfx_round(ui->c, (struct rect){r.x, r.y, fill, r.h}, rad, ALPHA(knob, 220));
@@ -333,13 +436,16 @@ bool ui_segmented(struct ui *ui, struct rect r, const char *const *labels, int c
         struct rect s = {r.x + i * sw, r.y, i == count - 1 ? r.w - i * sw : sw, r.h};
         bool clicked;
         int id = track(ui, s, &clicked);
+        bool focused = focusable(ui, id);
+        clicked |= pressed(ui, focused);
         if (clicked && *selected != i) {
             *selected = i;
             changed = true;
         }
-        ax(ui, AX_TAB, s, labels[i], NULL, i == *selected ? AX_ON : 0);
+        ax(ui, AX_TAB, s, labels[i], NULL, (i == *selected ? AX_ON : 0) | (focused ? AX_FOCUS : 0));
         if (!ui->c)
             continue;
+        ring(ui, focused, rect_inset(s, 2), (s.h - 4) / 2);
         if (i == *selected) {
             ui_glass(ui->c, rect_inset(s, 2), (s.h - 4) / 2, 0, 20);
         } else if (is_active(ui, id)) {
@@ -501,6 +607,8 @@ static bool text_field(struct ui *ui, struct rect r, struct ui_text *t, const ch
 {
     bool clicked;
     int id = track(ui, r, &clicked);
+    if (!(gui_hint.owner == t && ui->st->focus == id)) /* Tab takes a hint first */
+        focusable(ui, id);
     bool enter = false;
     const struct ui_font *f = &font_sans;
     char shown[sizeof(t->buf) * 3];
@@ -624,6 +732,7 @@ int ui_list(struct ui *ui, struct rect r, struct ui_list *l, ui_list_draw_fn dra
     struct rect area = r;
     int result = LIST_NONE;
     int id = ui_next_id(ui);
+    bool focused = focusable(ui, id);
     if (ui->e) {
         bool in = mouse_in(ui, area) && ui->e->x < r.x + r.w - SCROLL_W;
         if (in)
@@ -685,7 +794,8 @@ int ui_list(struct ui *ui, struct rect r, struct ui_list *l, ui_list_draw_fn dra
             if (row.y >= area.y + area.h)
                 break;
             bool sel = i == l->selected;
-            ax(ui, AX_ITEM, rect_intersect(row, area), NULL, NULL, sel ? AX_ON : 0);
+            ax(ui, AX_ITEM, rect_intersect(row, area), NULL, NULL,
+               (sel ? AX_ON : 0) | (sel && focused ? AX_FOCUS : 0));
             if (sel)
                 gfx_round(&inner, (struct rect){row.x + 6, row.y, row.w - 12, row.h}, 6,
                           list_focused ? style.selection : style.selection_inactive);
@@ -703,8 +813,11 @@ bool ui_sidebar_item(struct ui *ui, struct rect r, enum symbol_id sym, const cha
 {
     bool clicked;
     int id = track(ui, r, &clicked);
-    ax(ui, AX_ITEM, r, label, NULL, selected ? AX_ON : 0);
+    bool focused = focusable(ui, id);
+    clicked |= pressed(ui, focused);
+    ax(ui, AX_ITEM, r, label, NULL, (selected ? AX_ON : 0) | (focused ? AX_FOCUS : 0));
     if (ui->c) {
+        ring(ui, focused, r, MIN(10, r.h / 2));
         if (selected || is_active(ui, id))
             ui_glass(ui->c, r, MIN(10, r.h / 2), 0, selected ? 14 : -10);
         gfx_symbol(ui->c, r.x + 8, r.y + (r.h - 16) / 2, sym, 16, style.accent);

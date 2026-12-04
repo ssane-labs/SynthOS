@@ -280,6 +280,42 @@ static volatile int hw_x, hw_y;
 static volatile bool fb_busy, hw_dirty, hw_live;
 static struct rect hw_drawn;
 
+/* Zoom (Accessibility), as Windows' Magnifier and macOS's Zoom: the main display shows part of the picture made
+   bigger, in percent (100: off). The part follows the pointer so that the spot it points at stays under it: at the
+   edges of the screen it shows the edges. */
+static int zoom = 100;
+
+static bool zoomed(const struct screen *s)
+{
+    return zoom > 100 && s == &screens[0];
+}
+
+/* n pixels of what the display shows at x, y: the composed picture itself, or (zoomed) the part made bigger */
+static const uint32_t *source_row(struct screen *s, int x, int y, int n, uint32_t *buf)
+{
+    if (!zoomed(s))
+        return s->back.px + y * s->back.stride + x;
+    struct rect a = s->area;
+    int mx = CLAMP(mouse_x, a.x, a.x + a.w - 1), my = CLAMP(mouse_y, a.y, a.y + a.h - 1);
+    int vx = mx - (mx - a.x) * 100 / zoom, vy = my - (my - a.y) * 100 / zoom;
+    int sy = CLAMP(vy + (y - a.y) * 100 / zoom, a.y, a.y + a.h - 1);
+    const uint32_t *row = s->back.px + sy * s->back.stride;
+    for (int i = 0; i < n; i++)
+        buf[i] = row[CLAMP(vx + (x + i - a.x) * 100 / zoom, a.x, a.x + a.w - 1)];
+    return buf;
+}
+
+void wm_set_zoom(int percent)
+{
+    zoom = CLAMP(percent, 100, 1600);
+    wm_damage_all();
+}
+
+int wm_zoom(void)
+{
+    return zoom;
+}
+
 /* tells a display that has to be told (virtio-gpu) which part of its framebuffer changed */
 static void fb_present(struct screen *s, struct rect r)
 {
@@ -294,10 +330,10 @@ static void fb_compose(struct screen *s, struct rect r)
     r = rect_intersect(r, s->area);
     if (rect_empty(r) || r.w > 64)
         return;
-    uint32_t row[64];
+    uint32_t row[64], zoomed_row[64];
     const uint32_t *sprite = cursor_px[cursor_kind];
     for (int y = r.y; y < r.y + r.h; y++) {
-        const uint32_t *src = s->back.px + y * s->back.stride + r.x;
+        const uint32_t *src = source_row(s, r.x, y, r.w, zoomed_row);
         for (int i = 0; i < r.w; i++) {
             int cx = r.x + i - hw_drawn.x, cy = y - hw_drawn.y;
             uint32_t c = sprite && cx >= 0 && cy >= 0 && cx < hw_drawn.w && cy < hw_drawn.h ? sprite[cy * CURSOR_SIZE + cx] : 0;
@@ -384,8 +420,17 @@ struct flush_job {
 static void flush_rows(void *ctx, int from, int to)
 {
     const struct flush_job *j = ctx;
-    for (int y = j->r.y + from; y < j->r.y + to; y++)
-        fb_row(j->s, j->r.x, y, j->s->back.px + y * j->s->back.stride + j->r.x, j->r.w);
+    uint32_t buf[256];
+    for (int y = j->r.y + from; y < j->r.y + to; y++) {
+        if (!zoomed(j->s)) {
+            fb_row(j->s, j->r.x, y, j->s->back.px + y * j->s->back.stride + j->r.x, j->r.w);
+            continue;
+        }
+        for (int x = j->r.x; x < j->r.x + j->r.w; x += 256) {
+            int n = MIN(256, j->r.x + j->r.w - x);
+            fb_row(j->s, x, y, source_row(j->s, x, y, n, buf), n);
+        }
+    }
 }
 
 static void flush(struct screen *s, struct rect r)
@@ -2350,8 +2395,11 @@ void wm_render(void)
             stat_frames++;
         stat_ms += hal_ticks_ms() - t0;
         fb_busy = true;
-        for (int k = 0; k < count; k++)
-            flush(s, list[k]);
+        if (count && zoomed(s)) /* made bigger, any change moves pixels all over the display */
+            flush(s, s->area);
+        else
+            for (int k = 0; k < count; k++)
+                flush(s, list[k]);
         gfx_parallel = false;
         fb_busy = false;
     }
@@ -3001,6 +3049,8 @@ void wm_pointer(const struct pointer_event *ev)
             hw_y = mouse_y;
             hw_cursor_refresh();
         }
+        if (zoom > 100) /* the zoomed part follows the pointer */
+            wm_damage_all();
         mouse_moved();
     }
     unsigned buttons = ev->buttons;

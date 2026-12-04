@@ -440,6 +440,26 @@ const struct assistant_service *assistant(void); /* NULL until it is installed *
 void assistant_toggle(void);
 void assistant_dictate(void);
 
+/* the system's voice (speech_fp), found as the service "speech" */
+struct speech_service {
+    void (*say)(const char *text, bool now); /* now: what was being said stops; else it comes after */
+    void (*stop)(void);
+    bool (*busy)(void);
+    void (*set_speed)(int percent); /* 100 is normal */
+};
+
+/* Zoom (Accessibility): the main display made bigger around the pointer, in percent (100: off) */
+void wm_set_zoom(int percent);
+int wm_zoom(void);
+
+/* the screen reader (the narrator module): on or off (config narrator, Ctrl+Win+Enter); it sets the hooks */
+struct narrator_hooks {
+    void (*key)(int key); /* before the desktop handles it */
+    void (*notify)(const char *title, const char *text);
+};
+extern bool gui_narrator_on;
+extern const struct narrator_hooks *gui_narrator_hooks;
+
 /* the OCR module (ocr), found as the service "ocr" */
 struct ocr_service {
     /* the text in a picture, a line of it to each line of out; returns the number of lines, or an error */

@@ -1352,6 +1352,21 @@ static void pane_access(struct page *p)
     header(p, SYM_ACCESS, panes[P_ACCESS].color, "Accessibility",
            "Make SynthOS calmer and easier to read and to use with the keyboard and the mouse.");
     section(p, "Vision");
+    bool narrator = gui_narrator_on;
+    if (toggle(p, "Narrator", "A voice reads the window and control in front, what you type and notifications. "
+                              "Ctrl+Win+Enter turns it on or off; Tab moves between controls", &narrator))
+        apply("narrator", narrator ? "on" : "off");
+    int zoom = wm_zoom() / 100;
+    if (slider(p, "Zoom", "Make the screen bigger around the pointer: Win+Plus and Win+Minus, Win+Esc to stop",
+               &zoom, 1, 8, "Off", "8x")) {
+        char v[8];
+        ksnprintf(v, sizeof(v), "%d", zoom * 100);
+        apply("zoom", v);
+    }
+    bool contrast = is_on("highcontrast");
+    if (toggle(p, "High contrast", "Black, white and yellow everywhere, nothing see-through (Alt+Shift+PrtScn)",
+               &contrast))
+        apply("highcontrast", contrast ? "on" : "off");
     bool still = !is_on("animations");
     if (toggle(p, "Reduce motion", "Windows, menus and the Dock appear without moving", &still))
         apply("animations", still ? "off" : "on");
