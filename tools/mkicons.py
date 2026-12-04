@@ -1272,6 +1272,56 @@ def assistant_art():
     art.put(spark(184, 74, 22, 6), (255, 255, 255, 230))
     return art.done()
 
+def mail_art():
+    """A sky-blue tile with a white envelope, its flap folded down, and a small orange stamp."""
+    art = Art(hexc("5fc4ff"), hexc("1d6fe0"))
+    art.put(rr4((40, 70, 216, 190), 16), (hexc("ffffff"), hexc("dfe8f5")), 60, 3)
+
+    def flap(d):
+        d.line([(50, 80), (128, 140), (206, 80)], fill=255, width=9, joint="curve")
+    art.put(flap, hexc("9db4d4"))
+
+    def sides(d):
+        d.line([(50, 180), (104, 128)], fill=255, width=6)
+        d.line([(206, 180), (152, 128)], fill=255, width=6)
+    art.put(sides, hexc("c3d2e6"))
+    art.put(rr4((174, 88, 202, 116), 5), (hexc("ffb347"), hexc("f07a1a")))
+    return art.done()
+
+
+def calendar_art():
+    """A coral tile with a spiral-bound page: two rings over a dark strip and a grid of days, one marked."""
+    art = Art(hexc("ff8a6b"), hexc("e0444f"))
+    art.put(rr4((44, 52, 212, 212), 18), (hexc("ffffff"), hexc("eceef2")), 60, 3)
+    art.put(rr4((44, 52, 212, 92), 18), (hexc("3a3d46"), hexc("1f2127")))
+    art.put(rr4((44, 76, 212, 92), 0), (hexc("3a3d46"), hexc("1f2127")))
+    for x in (92, 164):
+        art.put(rr4((x - 7, 38, x + 7, 72), 7), (hexc("d8dce3"), hexc("8d939e")))
+    for row in range(4):
+        for col in range(5):
+            x, y = 60 + col * 29, 104 + row * 26
+            today = (row, col) == (1, 3)
+            art.put(rr4((x, y, x + 20, y + 18), 5), (hexc("ff6a4d"), hexc("e0444f")) if today else hexc("d3d7de"))
+    return art.done()
+
+
+def backup_art():
+    """A deep green tile with a white clock face circled by an arrow turning back: going back in time."""
+    art = Art(hexc("3ccf8e"), hexc("0f7a52"))
+
+    def ring(d):
+        d.arc((44, 44, 212, 212), 150, 470, fill=255, width=16)
+        d.polygon([(30, 112), (78, 112), (50, 150)], fill=255)
+    art.put(ring, (hexc("ffffff"), hexc("d9efe5")), 60, 3)
+    art.put(lambda d: d.ellipse((76, 76, 180, 180), fill=255), (hexc("ffffff"), hexc("e4efe9")))
+
+    def hands(d):
+        d.line([(128, 128), (128, 94)], fill=255, width=9)
+        d.line([(128, 128), (154, 144)], fill=255, width=9)
+        d.ellipse((120, 120, 136, 136), fill=255)
+    art.put(hands, hexc("16654a"))
+    return art.done()
+
 ICONS = [
     ("ICON_FOLDER", folder_icon), ("ICON_FILE", blank_doc), ("ICON_TEXT", text_doc), ("ICON_APP", exe_art),
     ("ICON_DLL", dll_doc), ("ICON_IMAGE", image_doc), ("ICON_TERMINAL", terminal_art),
@@ -1289,7 +1339,8 @@ ICONS = [
     ("ICON_GAMES", games_art), ("ICON_CLOCK", clock_art), ("ICON_WEATHER", weather_art), ("ICON_NOTES", notes_art),
     ("ICON_CONSOLE", console_art), ("ICON_SYSINFO", sysinfo_art), ("ICON_NETUTIL", netutil_art),
     ("ICON_DISKUTIL", diskutil_art), ("ICON_TIMELINE", timeline_art), ("ICON_READER", reader_art),
-    ("ICON_ASSISTANT", assistant_art),
+    ("ICON_ASSISTANT", assistant_art), ("ICON_MAIL", mail_art), ("ICON_CALENDAR", calendar_art),
+    ("ICON_BACKUP", backup_art),
 ]
 
 # ---------------------------------------------------------------- symbols (drawn on a 128 grid)

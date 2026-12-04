@@ -90,6 +90,9 @@ enum icon_id {
     ICON_TIMELINE,
     ICON_READER,
     ICON_ASSISTANT,
+    ICON_MAIL,
+    ICON_CALENDAR,
+    ICON_BACKUP,
     ICON_COUNT,
 };
 

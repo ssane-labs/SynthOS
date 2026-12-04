@@ -5,7 +5,7 @@
 image=${1:-build/serial/synthos.img}
 qemu=${QEMU:-qemu-system-x86_64}
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap '[ -n "$TEST_KEEP" ] && cp "$work/output" "$TEST_KEEP"; rm -rf "$work"' EXIT
 cp "$image" "$work/disk.img"
 dd if=/dev/zero of="$work/fat.img" count=16384 bs=1k 2>/dev/null
 mkfs.fat -n SYNTHTEST "$work/fat.img" >/dev/null
@@ -1871,6 +1871,44 @@ call: write_file {"path": "/home/a.txt", "content": "x<y"}
 ai reply 'Ok <tool_call>{"name": "open", "arguments": {"target": "x"}}</tool_call>'
 call: open {"target": "x"}
 EOF
+# mail against an IMAP and SMTP server on the host (tests/mailserver.py)
+mailport=$((30000 + $$ % 9000))
+cat >> "$work/cases" <<EOF
+mail setup test@example.com secret --imap 10.0.2.2:$mailport --smtp 10.0.2.2:$((mailport + 1)) --plain
+signed in
+mail sync
+INBOX: 4 messages, 4 new, 3 unread
+mail read 3 | grep From: > /tmp/m1.txt; sha256sum /tmp/m1.txt
+d247beef724526024dce8875d0309cc7cff6a48ee7238aa73ccd6c9f2505eb70
+mail read 3 | grep soft > /tmp/m2.txt; sha256sum /tmp/m2.txt
+8598606286be282ad5c0663ebcd97c26bcde9a45a94a7f1a82e0ce3fb758eb7d
+mail read 2 | grep Attached
+Attached: report.pdf
+mail read 2 | grep world
+Hello HTML world
+mail read 1 | grep Windows > /tmp/m3.txt; sha256sum /tmp/m3.txt
+6411f293a123624dcbe4737719b01bf659eda9f205ae8fd1eb6f82d8d16617c3
+mail send test@example.com Ping one two; mail sync
+INBOX: 5 messages, 1 new, 1 unread
+mail read 1 | grep Subject
+Subject: Ping
+mail delete 5; echo lunch-\$(mail list | grep -c Lunch)
+lunch-0
+mail sync Sent
+Sent: 1 messages, 1 new, 0 unread
+events setup http://10.0.2.2:$((mailport + 2))/cal/ test secret
+3 events on the server, 0 changes sent
+events add 2030-01-02 09:00 30 Launch party; events sync
+4 events on the server, 1 changes sent
+events 1500 | grep Launch
+Launch party
+events 1500 | grep -c standup
+3
+events 1500 | grep Year
+New Year, at home
+events 1500 | grep review
+Room 4
+EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
          cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
@@ -1890,6 +1928,10 @@ v6port=$((40000 + $$ % 20000))
 python3 -I tests/v6peer.py "$v6port" "$((v6port + 1))" >/dev/null 2>&1 &
 v6peer=$!
 python3 -I tests/wgpeer.py "$wgport" >/dev/null 2>&1 &
+v6peer="$v6peer $!"
+python3 -I tests/mailserver.py "$mailport" "$((mailport + 1))" >/dev/null 2>&1 &
+v6peer="$v6peer $!"
+python3 -I tests/davserver.py "$((mailport + 2))" >/dev/null 2>&1 &
 v6peer="$v6peer $!"
 timeout 300 "$qemu" -drive format=raw,file="$work/disk.img" -drive format=raw,file="$work/fat.img" $foreign -m 64 \
     -device qemu-xhci,id=usb -device usb-kbd,bus=usb.0 -nic user,model=e1000 -display none -serial stdio \

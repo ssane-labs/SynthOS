@@ -413,7 +413,10 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
       распознана Whisper.
     - [x] Лупа и высокий контраст (GAPS 52): `config zoom`, Win+Plus/Win+Minus/Win+Esc; `config highcontrast`,
       Alt+Shift+PrtScn; переключатели в Настройках. Проверено в QEMU (снимки с увеличением 200 % и с контрастом).
-    - [ ] Почта и календарь с IMAP и CalDAV (GAPS 22).
+    - [x] Почта и календарь с IMAP и CalDAV (GAPS 22): модули `mail.c` (IMAP/SMTP, TLS и STARTTLS, KOI8-R,
+      Windows-1251, RFC 2047, quoted-printable, HTML, вложения; папки, ответ, удаление, «Отправленные») и
+      `calendar.c` (месяц, `.ics` с RRULE, напоминания, CalDAV). Проверено в QEMU: `make test` против
+      `tests/mailserver.py` и `tests/davserver.py`, окна обоих приложений, отправка из окна письма. Exchange нет.
     - [ ] Резервные копии файлов (GAPS 24); связать с откатом (И1).
     - [ ] SMB и сетевые диски (GAPS 38).
     - [ ] Масштаб и поворот мониторов в «Настройках» (GAPS 57).
