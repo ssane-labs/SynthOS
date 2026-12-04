@@ -593,8 +593,9 @@ out:
 static void wh_decode(struct whisper *w, int token)
 {
     int D = w->t_dim, pos = w->n_past;
-    float x[4096], xb[4096], q[4096], o[4096], *hid = kmalloc(sizeof(float) * 4 * (size_t)D);
-    if (!hid || pos >= w->t_ctx)
+    /* kept off the stack: four D-wide rows would take 64 KB, the whole i686 kernel stack */
+    float *x = kmalloc(sizeof(float) * 8 * (size_t)D), *xb = x + D, *q = xb + D, *o = q + D, *hid = o + D;
+    if (!x || pos >= w->t_ctx)
         goto out;
     deq_row(w->tok_emb.type, w->tok_emb.data + (size_t)token * w->tok_emb.row_bytes, x, D);
     for (int c = 0; c < D; c++)
@@ -629,7 +630,7 @@ static void wh_decode(struct whisper *w, int token)
     matmul(&w->tok_emb, xb, D, w->logits, w->n_vocab, 1);
     w->n_past++;
 out:
-    kfree(hid);
+    kfree(x);
 }
 
 static int wh_argmax(const float *v, int from, int to)
