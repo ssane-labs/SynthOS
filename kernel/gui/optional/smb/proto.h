@@ -173,19 +173,18 @@ static void smb3_kdf(const uint8_t key[16], const char *label, size_t ll, const 
     memcpy(out, h, 16);
 }
 
+/* the signature of msg as if its signature field were zero (out may be that field) */
 static void smb_signature(struct smb_conn *c, uint8_t *msg, size_t n, uint8_t out[16])
 {
-    uint8_t saved[16];
+    uint8_t saved[16], sig[32];
     memcpy(saved, msg + 48, 16);
     memset(msg + 48, 0, 16);
-    if (c->dialect >= 0x300) {
-        aes_cmac(c->key, msg, n, out);
-    } else {
-        uint8_t h[32];
-        hmac(&hash_sha256, c->key, 16, msg, n, h);
-        memcpy(out, h, 16);
-    }
+    if (c->dialect >= 0x300)
+        aes_cmac(c->key, msg, n, sig);
+    else
+        hmac(&hash_sha256, c->key, 16, msg, n, sig);
     memcpy(msg + 48, saved, 16);
+    memcpy(out, sig, 16);
 }
 
 /* ---- the transport ---- */

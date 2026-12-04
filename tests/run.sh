@@ -1916,19 +1916,19 @@ mkdir -p /home/bk/w; cd /home/bk; echo one > w/a.txt; echo same > b.txt; echo sa
 made-2
 cd; backup only /home/bk; echo only-\$(backup only)
 only-/home/bk
-echo first-\$(backup now | grep -o "2 copied")
-first-2 copied
+echo first-\$(backup now | grep -c "2 copied")
+first-1
 backup files latest bk
 -  w/
-echo two > /home/bk/w/a.txt; sleep 1; backup now | grep -o ", 1 copied"
-, 1 copied
+echo two > /home/bk/w/a.txt; sleep 1; echo second-\$(backup now | grep -c ", 1 copied")
+second-1
 rm -r /home/bk/w; backup restore 2 bk/w
 1 file restored
 echo a-\$(cat /home/bk/w/a.txt)
 a-one
 backup restore latest bk/w/a.txt --to /tmp; echo b-\$(cat /tmp/a.txt)
 b-two
-echo hist-\$(backup history /home/bk/w/a.txt | grep -c "^backup")
+echo hist-\$(backup history /home/bk/w/a.txt | grep -c "backup restore")
 hist-2
 cd "/mnt/hdb/SynthOS Backups/snapshots"; pwd
 /mnt/hdb/SynthOS Backups/snapshots
