@@ -44,6 +44,7 @@ static struct {
     char only[PATH_MAX_LEN]; /* the folders backed up, ':' between them; empty: all of /home */
     bool automatic;
     uint32_t last, last_try;
+    uint32_t began; /* when the last good backup started looking at files */
     char status[120];
     bool loaded;
 } cfg;
@@ -53,8 +54,8 @@ static struct {
 static void save_conf(void)
 {
     char text[1200];
-    ksnprintf(text, sizeof(text), "folder=%s\nid=%s\ndisk=%s\nauto=%s\nlast=%u\nstatus=%s\nonly=%s\n", cfg.folder,
-              cfg.id, cfg.disk, cfg.automatic ? "on" : "off", cfg.last, cfg.status, cfg.only);
+    ksnprintf(text, sizeof(text), "folder=%s\nid=%s\ndisk=%s\nauto=%s\nlast=%u\nstatus=%s\nonly=%s\nbegan=%u\n",
+              cfg.folder, cfg.id, cfg.disk, cfg.automatic ? "on" : "off", cfg.last, cfg.status, cfg.only, cfg.began);
     vfs_write_all(CONF, text, strlen(text));
 }
 
@@ -90,6 +91,8 @@ static void load_conf(void)
             str_copy(cfg.status, eq, sizeof(cfg.status));
         else if (!strcmp(line, "only"))
             str_copy(cfg.only, eq, sizeof(cfg.only));
+        else if (!strcmp(line, "began"))
+            cfg.began = (uint32_t)str_to_long(eq, NULL, 10);
     }
     kfree(text);
 }
@@ -472,6 +475,7 @@ static struct job {
     char **todo; /* absolute paths still to do (a stack) */
     int ntodo, captodo;
     struct snapshot prev;
+    uint32_t prev_began, began;
     struct prev_entry *index;
     int index_cap;
     struct file *out; /* the snapshot being written */
@@ -596,6 +600,8 @@ static int start_backup(void)
     }
     job.running = true;
     job.started = local_now();
+    job.prev_began = cfg.began;
+    job.began = time_now();
     return 0;
 }
 
@@ -710,7 +716,9 @@ static int do_file(const char *path)
         return 0;
     const char *rel = path + 6;
     const struct entry *old = prev_find(rel);
-    if (old && old->type == 'f' && old->size == st.size && old->mtime == st.mtime) {
+    /* a file changed in the same second the last backup read it could keep its size and time: only one older
+       than the start of that backup is surely the same */
+    if (old && old->type == 'f' && old->size == st.size && old->mtime == st.mtime && st.mtime < job.prev_began) {
         char obj[PATH_MAX_LEN];
         object_path(job.folder, old->hash, obj, sizeof(obj));
         if (vfs_exists(obj)) {
@@ -808,6 +816,7 @@ static void job_done(int err)
     vfs_unlink(name); /* two in one second: the newer wins */
     vfs_rename(partial, name);
     cfg.last = time_now();
+    cfg.began = job.began;
     char size[24];
     fmt_size(size, sizeof(size), new_bytes);
     ksnprintf(cfg.status, sizeof(cfg.status), "%d files, %d copied (%s)", files, copied, size);

@@ -1944,7 +1944,7 @@ smb connect //10.0.2.2:$smbport/public --user alice --password wonderland
 //10.0.2.2:$smbport/public is at /mnt/public
 cat /mnt/public/readme.txt
 hello from the server
-echo top-\$(ls /mnt/public | grep -c -e Docs -e readme)
+echo top-\$(ls /mnt/public | grep -c -v nothing-like-this)
 top-2
 echo big-\$(sha256sum /mnt/public/Docs/big.bin)
 big-ff41b7e9cc397e9de1484b9ba8bd73b47c1bdfbc363d738bde401789cca5ef56
