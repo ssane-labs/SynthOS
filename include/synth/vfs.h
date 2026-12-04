@@ -98,6 +98,8 @@ void vfs_init(void);
 const struct fs_type *vfs_find_fs(const char *name);
 void vfs_foreach_fs(void (*fn)(const struct fs_type *fs, void *ctx), void *ctx);
 int vfs_mount(const char *fsname, const char *source, const char *path);
+/* a file system of a module, which is not in the built-in table */
+int vfs_mount_type(const struct fs_type *fs, const char *source, const char *path);
 int vfs_umount(const char *path);
 struct mount *vfs_mounts(void);
 int vfs_free_space(const char *path, uint64_t *free);

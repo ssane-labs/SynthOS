@@ -1322,6 +1322,22 @@ def backup_art():
     art.put(hands, hexc("16654a"))
     return art.done()
 
+
+def netdrive_art():
+    """A slate-blue tile: a white drive standing on a network line that joins two other computers."""
+    art = Art(hexc("5b8cff"), hexc("2d4fc4"))
+    art.put(rr4((62, 58, 194, 140), 18), (hexc("ffffff"), hexc("dde6fb")), 60, 3)
+    art.put(lambda d: (d.ellipse((160, 92, 176, 108), fill=255), d.rectangle((84, 96, 140, 104), fill=255)),
+            hexc("3a63dc"))
+
+    def net(d):
+        d.line([(128, 140), (128, 178)], fill=255, width=10)
+        d.line([(52, 182), (204, 182)], fill=255, width=10)
+        for x in (52, 128, 204):
+            d.ellipse((x - 16, 166, x + 16, 198), fill=255)
+    art.put(net, (hexc("ffffff"), hexc("dde6fb")), 50, 2)
+    return art.done()
+
 ICONS = [
     ("ICON_FOLDER", folder_icon), ("ICON_FILE", blank_doc), ("ICON_TEXT", text_doc), ("ICON_APP", exe_art),
     ("ICON_DLL", dll_doc), ("ICON_IMAGE", image_doc), ("ICON_TERMINAL", terminal_art),
@@ -1340,7 +1356,7 @@ ICONS = [
     ("ICON_CONSOLE", console_art), ("ICON_SYSINFO", sysinfo_art), ("ICON_NETUTIL", netutil_art),
     ("ICON_DISKUTIL", diskutil_art), ("ICON_TIMELINE", timeline_art), ("ICON_READER", reader_art),
     ("ICON_ASSISTANT", assistant_art), ("ICON_MAIL", mail_art), ("ICON_CALENDAR", calendar_art),
-    ("ICON_BACKUP", backup_art),
+    ("ICON_BACKUP", backup_art), ("ICON_NETDRIVE", netdrive_art),
 ]
 
 # ---------------------------------------------------------------- symbols (drawn on a 128 grid)

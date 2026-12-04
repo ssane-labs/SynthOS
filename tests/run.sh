@@ -1873,6 +1873,8 @@ call: open {"target": "x"}
 EOF
 # mail against an IMAP and SMTP server on the host (tests/mailserver.py)
 mailport=$((30000 + $$ % 9000))
+smbport=$((mailport + 3))
+smbport2=$((mailport + 4))
 cat >> "$work/cases" <<EOF
 mail setup test@example.com secret --imap 10.0.2.2:$mailport --smtp 10.0.2.2:$((mailport + 1)) --plain
 signed in
@@ -1908,6 +1910,62 @@ events 1500 | grep Year
 New Year, at home
 events 1500 | grep review
 Room 4
+backup setup /mnt/hdb
+backups go to /mnt/hdb/SynthOS Backups
+mkdir -p /home/bk/w; cd /home/bk; echo one > w/a.txt; echo same > b.txt; echo same > c.txt; echo made-\$(ls | grep -c t)
+made-2
+cd; backup only /home/bk; echo only-\$(backup only)
+only-/home/bk
+echo first-\$(backup now | grep -o "2 copied")
+first-2 copied
+backup files latest bk
+-  w/
+echo two > /home/bk/w/a.txt; sleep 1; backup now | grep -o ", 1 copied"
+, 1 copied
+rm -r /home/bk/w; backup restore 2 bk/w
+1 file restored
+echo a-\$(cat /home/bk/w/a.txt)
+a-one
+backup restore latest bk/w/a.txt --to /tmp; echo b-\$(cat /tmp/a.txt)
+b-two
+echo hist-\$(backup history /home/bk/w/a.txt | grep -c "^backup")
+hist-2
+cd "/mnt/hdb/SynthOS Backups/snapshots"; pwd
+/mnt/hdb/SynthOS Backups/snapshots
+for n in 2025-01-06-100000 2025-01-07-100000; cp \$(ls | tail -n 1) \$n; end; echo snaps-\$(ls | grep -c 0)
+snaps-4
+for n in 2026-11-01-100000 2026-11-01-120000; cp \$(ls | tail -n 1) \$n; end; echo snaps-\$(ls | grep -c 0)
+snaps-6
+cd; sleep 1; backup now >/dev/null; echo kept-\$(backup list | grep -c 0)
+kept-5
+echo oldest-\$(backup files 5 bk | grep -c txt)
+oldest-2
+smb connect //10.0.2.2:$smbport/public --user alice --password wonderland
+//10.0.2.2:$smbport/public is at /mnt/public
+cat /mnt/public/readme.txt
+hello from the server
+echo top-\$(ls /mnt/public | grep -c -e Docs -e readme)
+top-2
+echo big-\$(sha256sum /mnt/public/Docs/big.bin)
+big-ff41b7e9cc397e9de1484b9ba8bd73b47c1bdfbc363d738bde401789cca5ef56
+echo written > /mnt/public/new.txt; mkdir /mnt/public/Dir2; mv /mnt/public/new.txt /mnt/public/Dir2/n.txt; ls /mnt/public/Dir2
+n.txt
+echo moved-\$(cat /mnt/public/Dir2/n.txt)
+moved-written
+cp /mnt/public/Docs/big.bin /tmp/b.bin; cp /tmp/b.bin /mnt/public/Dir2/c.bin; echo copy-\$(sha256sum /mnt/public/Dir2/c.bin)
+copy-ff41b7e9cc397e9de1484b9ba8bd73b47c1bdfbc363d738bde401789cca5ef56
+rm -r /mnt/public/Dir2; echo gone-\$(ls /mnt/public | grep -c Dir2)
+gone-0
+smb shares //10.0.2.2:$smbport --user alice --password wonderland | grep everyone
+public               disk     Files for everyone
+net use //10.0.2.2:$smbport2/public wrong /user:alice
+the user name or password is wrong
+net use '\\\\10.0.2.2:$smbport2\\public' wonderland '/user:WORKGROUP\alice' /persistent:yes
+//10.0.2.2:$smbport2/public is at /mnt/public-2
+echo two-\$(cat /mnt/public-2/readme.txt); echo drives-\$(smb | grep -c /mnt/public)
+drives-2
+net use /mnt/public-2 /delete; smb disconnect public; echo left-\$(ls /mnt | grep -c public)-\$(smb | grep -c saved)
+left-0-0
 EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
@@ -1932,6 +1990,8 @@ v6peer="$v6peer $!"
 python3 -I tests/mailserver.py "$mailport" "$((mailport + 1))" >/dev/null 2>&1 &
 v6peer="$v6peer $!"
 python3 -I tests/davserver.py "$((mailport + 2))" >/dev/null 2>&1 &
+v6peer="$v6peer $!"
+python3 -I tests/smbserver.py "$smbport" >/dev/null 2>&1 &
 v6peer="$v6peer $!"
 timeout 300 "$qemu" -drive format=raw,file="$work/disk.img" -drive format=raw,file="$work/fat.img" $foreign -m 64 \
     -device qemu-xhci,id=usb -device usb-kbd,bus=usb.0 -nic user,model=e1000 -display none -serial stdio \
