@@ -1745,6 +1745,7 @@ static bool win_key(int key)
     case 'a': control_center_toggle(s.x + s.w - 8); return true;
     case 'n': notification_center_toggle(); return true;
     case 'v': gui_clipboard_history_show(); return true;
+    case 'h': assistant_dictate(); return true;
     case 'c': assistant_toggle(); return true;
     case 'm': desktop_show_toggle(); return true;
     case 's':
@@ -1827,6 +1828,10 @@ static void cmd_key(int key)
     }
     if (base == '%') {
         screenshot_start(SHOT_PANEL);
+        return;
+    }
+    if (base == 'T') { /* Super+Shift+T: the text in an area, as PowerToys' Text Extractor */
+        screenshot_start(SHOT_TEXT);
         return;
     }
     if ((key & KEY_MOD_CTRL) && (base == KEY_LEFT || base == KEY_RIGHT)) {
@@ -2079,6 +2084,7 @@ static void pump(int timeout_ms)
     }
     terminal_flush();
     screenshot_tick();
+    menubar_sticky_tick();
     hotcorner_tick();
     static uint64_t last_frame;
     bool paced = wm_dragging();

@@ -3,6 +3,7 @@
 #include <synth/hal.h>
 #include <synth/heap.h>
 #include <synth/keys.h>
+#include <synth/spell.h>
 #include <synth/string.h>
 
 #include "internal.h"
@@ -446,6 +447,21 @@ void gui_hint_take(struct ui_text *t)
     gui_hint.owner = NULL;
 }
 
+void gui_spell_marks(struct canvas *c, int x, int y, const struct ui_font *f, const char *s, size_t n, size_t caret)
+{
+    if (!spell_enabled())
+        return;
+    size_t at = 0, start, len;
+    while (spell_next_word(s, n, &at, &start, &len)) {
+        if ((caret >= start && caret <= start + len) || spell_ok(s + start, len))
+            continue;
+        int x0 = x + gfx_text_width_n(f, s, start), w = gfx_text_width_n(f, s + start, len);
+        int base = y + f->height - 1;
+        for (int i = 0; i < w; i++)
+            gfx_fill(c, (struct rect){x0 + i, base + ((i / 2) & 1), 1, 1}, RGB(235, 60, 50));
+    }
+}
+
 /* the waiting completion in grey at x; a correction of the last word shows as "→ word" */
 void gui_hint_draw(struct canvas *c, int x, int y, const struct ui_font *f)
 {
@@ -541,6 +557,9 @@ static bool text_field(struct ui *ui, struct rect r, struct ui_text *t, const ch
             gfx_text(&inner, r.x + inset, ty, f, hint, style.secondary);
         else
             gfx_text(&inner, r.x + inset - t->scroll, ty, f, shown, style.text);
+        if (t->len && !t->password && !search)
+            gui_spell_marks(&inner, r.x + inset - t->scroll, ty, f, shown, strlen(shown), focused ? (size_t)t->cursor
+                                                                                                 : (size_t)-1);
         if (focused)
             gfx_fill(&inner, (struct rect){r.x + inset - t->scroll + caret, ty + 2, 1, f->height - 3}, style.accent);
         if (focused && gui_hint.owner == t)

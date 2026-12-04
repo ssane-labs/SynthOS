@@ -244,6 +244,7 @@ enum shot_mode {
     SHOT_SCREEN,
     SHOT_WINDOW,
     SHOT_REGION,
+    SHOT_TEXT, /* an area whose text goes on the clipboard */
 };
 void screenshot_start(enum shot_mode mode);
 void mission_toggle(void);
@@ -351,6 +352,7 @@ void desktop_paint(struct canvas *c, int screen, struct rect area);
 void desktop_mouse(int x, int y, unsigned button, bool down, int clicks);
 
 void menubar_paint(struct canvas *c, int screen);
+void menubar_sticky_tick(void);
 void dock_paint(struct canvas *c, int screen);
 bool chrome_hit(int x, int y);
 void chrome_mouse(int x, int y, unsigned button, bool down, int clicks);
@@ -432,8 +434,16 @@ struct assistant_service {
     void (*toggle)(void);
     /* a conversation about what an app shows: title and text of a page or a selection; question NULL only opens */
     void (*ask)(const char *title, const char *context, const char *question);
+    void (*dictate)(void); /* Win+H: dictation into the focused window starts or stops */
 };
 const struct assistant_service *assistant(void); /* NULL until it is installed */
 void assistant_toggle(void);
+void assistant_dictate(void);
+
+/* the OCR module (ocr), found as the service "ocr" */
+struct ocr_service {
+    /* the text in a picture, a line of it to each line of out; returns the number of lines, or an error */
+    int (*read)(const uint32_t *px, int w, int h, int stride, char *out, size_t cap);
+};
 
 #endif

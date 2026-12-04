@@ -30,6 +30,8 @@ static struct {
 } voice;
 
 static void gui_send(const char *text);
+static bool dictating(void);
+static void dictate_heard(const char *text);
 static void orb_show(bool ask);
 static void chat_invalidate(void);
 
@@ -366,6 +368,8 @@ static void voice_tick(void)
             mic_close();
             str_copy(voice.note, "Nothing heard", sizeof(voice.note));
         }
+        if (dictating())
+            return; /* dictate_tick ends it when nothing was heard */
         chat_invalidate();
         return;
     }
@@ -377,6 +381,10 @@ static void voice_tick(void)
             mic_close();
         while (ok && *text == ' ')
             memmove(text, text + 1, strlen(text));
+        if (dictating()) {
+            dictate_heard(ok ? text : NULL);
+            return;
+        }
         if (ok && *text) {
             voice_sending = true;
             gui_send(text);

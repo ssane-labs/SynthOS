@@ -4,6 +4,7 @@
 #include <synth/hal.h>
 #include <synth/heap.h>
 #include <synth/keys.h>
+#include <synth/module.h>
 #include <synth/path.h>
 #include <synth/shell.h>
 #include <synth/string.h>
@@ -200,12 +201,37 @@ static void capture_window(struct overlay *o, struct window *w)
     finish(&img);
 }
 
+/* the text in an area (the OCR module) goes on the clipboard */
+static void copy_text(struct canvas *img)
+{
+    const struct ocr_service *ocr = module_service ? module_service("ocr") : NULL;
+    size_t cap = 32 * 1024;
+    char *text = ocr ? kmalloc(cap) : NULL;
+    int n = text ? ocr->read(img->px, img->w, img->h, img->stride, text, cap) : E_NOENT;
+    canvas_free(img);
+    if (n > 0) {
+        size_t len = strlen(text);
+        while (len && text[len - 1] == '\n')
+            text[--len] = 0;
+        gui_set_clipboard(text, len);
+        char note[96];
+        ksnprintf(note, sizeof(note), "%.80s", text);
+        gui_notify("Text copied", note);
+    } else {
+        gui_notify("Screenshot", n == E_NOENT && !ocr ? "Reading text needs the OCR module" : "No text was found");
+    }
+    kfree(text);
+}
+
 static void take(struct window *ow, struct overlay *o, struct rect r)
 {
     struct canvas img;
     bool ok = crop(&o->frozen, r, &img);
+    bool text = o->mode == SHOT_TEXT;
     wm_destroy(ow);
-    if (ok)
+    if (ok && text)
+        copy_text(&img);
+    else if (ok)
         finish(&img);
 }
 
@@ -351,7 +377,7 @@ static void overlay_frame(struct ui *ui, void *data)
     uint32_t shade = ALPHA(0, 96);
     if (ui->c) {
         gfx_blit(ui->c, 0, 0, &o->frozen, all);
-        if (o->mode == SHOT_REGION && (o->dragging || sel.w)) {
+        if ((o->mode == SHOT_REGION || o->mode == SHOT_TEXT) && (o->dragging || sel.w)) {
             dim_outside(ui->c, all, sel, shade);
             gfx_frame(ui->c, rect_inset(sel, -1), ALPHA(0xffffffffu, 230));
             char size[32];
@@ -372,8 +398,9 @@ static void overlay_frame(struct ui *ui, void *data)
             gfx_fill(ui->c, all, o->mode == SHOT_SCREEN ? ALPHA(0, 40) : shade);
         }
         if (!o->bar && o->mode != SHOT_SCREEN && !o->dragging) {
-            const char *hint = o->mode == SHOT_REGION ? "Drag to select an area  ·  Esc to cancel"
-                                                      : "Click a window  ·  Esc to cancel";
+            const char *hint = o->mode == SHOT_TEXT     ? "Drag over text to copy it  ·  Esc to cancel"
+                               : o->mode == SHOT_REGION ? "Drag to select an area  ·  Esc to cancel"
+                                                        : "Click a window  ·  Esc to cancel";
             int tw = gfx_text_width(&font_sans, hint) + 32;
             struct rect pill = {(W - tw) / 2, 60, tw, 32};
             gfx_round(ui->c, pill, 16, ALPHA(0, 170));
@@ -393,7 +420,7 @@ static void overlay_frame(struct ui *ui, void *data)
         wm_destroy(overlay_win);
         return;
     }
-    if (o->mode == SHOT_REGION) {
+    if (o->mode == SHOT_REGION || o->mode == SHOT_TEXT) {
         if (e->type == EV_MOUSE_DOWN && e->button == BUTTON_LEFT) {
             o->dragging = true;
             o->sx = o->ex = e->x;
@@ -457,7 +484,7 @@ static void overlay_event(struct window *w, struct gui_event *e)
             struct rect sel = selection(o);
             if (o->mode == SHOT_SCREEN)
                 take(w, o, (struct rect){0, 0, o->frozen.w, o->frozen.h});
-            else if (o->mode == SHOT_REGION && sel.w > 4 && sel.h > 4)
+            else if ((o->mode == SHOT_REGION || o->mode == SHOT_TEXT) && sel.w > 4 && sel.h > 4)
                 take(w, o, sel);
         }
         return;

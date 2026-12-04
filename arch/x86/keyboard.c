@@ -1,3 +1,4 @@
+#include <synth/hal.h>
 #include <synth/keys.h>
 
 #include "io.h"
@@ -8,6 +9,12 @@
 static volatile int buffer[BUFFER_SIZE];
 static volatile unsigned head, tail;
 static bool shift_l, shift_r, ctrl, alt, caps, extended, super, super_used;
+
+/* Sticky Keys: Shift, Ctrl or Alt pressed and let go on its own holds for the next key; twice, until pressed again.
+   Shift five times in a row turns it on or off, as in Windows. */
+static bool sticky;
+static int latched, locked, alone, taps;
+static uint64_t tap_at;
 
 static const char normal_map[0x3a] = {
     0, 27, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 8, 9,
@@ -32,7 +39,48 @@ static void push(int key)
 static int modifiers(void)
 {
     return (ctrl ? KEY_MOD_CTRL : 0) | (alt ? KEY_MOD_ALT : 0) | (shift_l || shift_r ? KEY_MOD_SHIFT : 0) |
-           (super ? KEY_MOD_SUPER : 0);
+           (super ? KEY_MOD_SUPER : 0) | latched | locked;
+}
+
+/* a modifier went down or up; on its own, it may latch */
+static void modifier(int bit, bool release)
+{
+    if (!release) {
+        alone = bit;
+        return;
+    }
+    if (alone != bit)
+        return;
+    alone = 0;
+    if (bit == KEY_MOD_SHIFT) {
+        uint64_t now = hal_ticks_ms();
+        taps = now - tap_at < 1500 ? taps + 1 : 1;
+        tap_at = now;
+        if (taps == 5) {
+            taps = 0;
+            sticky = !sticky;
+            latched = locked = 0;
+            return;
+        }
+    }
+    if (!sticky)
+        return;
+    if (locked & bit)
+        locked &= ~bit, latched &= ~bit;
+    else if (latched & bit)
+        locked |= bit;
+    else
+        latched |= bit;
+}
+
+/* bits 0-3: latched (KEY_MOD_ bits >> 12), 4-7: locked, 8: Sticky Keys on; set: -1 asks, 0 or 1 turns it off or on */
+int keyboard_sticky(int set)
+{
+    if (set >= 0) {
+        sticky = set;
+        latched = locked = 0;
+    }
+    return latched >> 12 | (locked >> 12) << 4 | (sticky ? 1 << 8 : 0);
 }
 
 /* a key from another input device (a touchpad's swipe) */
@@ -113,10 +161,10 @@ static void handle(uint8_t sc)
     if (ext && (code == 0x2a || code == 0x36))
         return;
     switch (code) {
-    case 0x2a: shift_l = !release; return;
-    case 0x36: shift_r = !release; return;
-    case 0x1d: ctrl = !release; return;
-    case 0x38: alt = !release; return;
+    case 0x2a: shift_l = !release; modifier(KEY_MOD_SHIFT, release); return;
+    case 0x36: shift_r = !release; modifier(KEY_MOD_SHIFT, release); return;
+    case 0x1d: ctrl = !release; modifier(KEY_MOD_CTRL, release); return;
+    case 0x38: alt = !release; modifier(KEY_MOD_ALT, release); return;
     case 0x3a:
         if (!release)
             caps = !caps;
@@ -124,6 +172,7 @@ static void handle(uint8_t sc)
     }
     if (release)
         return;
+    alone = 0;
 
     int key = KEY_NONE;
     int mods = modifiers();
@@ -142,18 +191,19 @@ static void handle(uint8_t sc)
         if (key >= KEY_UP)
             key |= mods;
     } else if (code < sizeof(normal_map)) {
-        bool shifted = shift_l || shift_r;
+        bool shifted = mods & KEY_MOD_SHIFT;
+        bool ctrl_on = mods & KEY_MOD_CTRL, alt_on = mods & KEY_MOD_ALT;
         char c = shifted ? shift_map[code] : normal_map[code];
         if (caps && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')))
             c = shifted ? (char)(c + 32) : (char)(c - 32);
         if (!c)
             return;
         key = (uint8_t)c;
-        if (ctrl && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '[' || c == ']' || c == '\\'))
+        if (ctrl_on && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '[' || c == ']' || c == '\\'))
             key = KEY_CTRL(c);
-        else if (ctrl && (key == KEY_BACKSPACE || key == KEY_TAB || key == ' ' || key == ',' || key == '.'))
+        else if (ctrl_on && (key == KEY_BACKSPACE || key == KEY_TAB || key == ' ' || key == ',' || key == '.'))
             key |= KEY_MOD_CTRL;
-        if (alt)
+        if (alt_on)
             key |= KEY_MOD_ALT;
         if (super)
             key |= KEY_MOD_SUPER;
@@ -162,6 +212,7 @@ static void handle(uint8_t sc)
     }
     if (key != KEY_NONE) {
         super_used |= super;
+        latched = 0; /* used */
         push(key);
     }
 }

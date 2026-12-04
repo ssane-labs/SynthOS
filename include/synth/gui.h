@@ -559,6 +559,9 @@ extern void (*gui_complete_ask)(const void *owner, struct window *win, int kind,
 void gui_hint_take(struct ui_text *t);
 bool site_complete(const char *typed, char *out, size_t cap); /* Obscura: a real site that starts so */
 void gui_hint_draw(struct canvas *c, int x, int y, const struct ui_font *f);
+/* red waves under the misspelled words of a line of text drawn at x, y; the word with the caret at byte caret is
+   left alone while it is typed ((size_t)-1: none) */
+void gui_spell_marks(struct canvas *c, int x, int y, const struct ui_font *f, const char *s, size_t n, size_t caret);
 
 struct ui_list {
     int count;

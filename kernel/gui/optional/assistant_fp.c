@@ -666,6 +666,7 @@ static int hear_command(struct shell *sh, int argc, char **argv)
 #include "assistant/speak.h"
 #include "assistant/screen.h"
 #include "assistant/voice.h"
+#include "assistant/dictate.h"
 #include "assistant/complete.h"
 #include "assistant/window.h"
 
@@ -752,8 +753,34 @@ static int ask(struct shell *sh, int argc, char **argv)
     return 0;
 }
 
+/* ai translate [--to language] text: the language model translates, nothing else (no tools) */
+static int translate_command(struct shell *sh, int argc, char **argv)
+{
+    const char *to = "English";
+    int from = 2;
+    if (argc > 3 && !strcmp(argv[2], "--to")) {
+        to = argv[3];
+        from = 4;
+    }
+    char *q = kmalloc(4096);
+    if (!q)
+        return sh_error(sh, "ai", "%s", err_str(E_NOMEM));
+    int n = ksnprintf(q, 4096, "Translate the following text into %s. Reply with the translation only, without "
+                               "notes or quotes.\n\n", to);
+    for (int i = from; i < argc && n < 4000; i++)
+        n += ksnprintf(q + n, 4096 - (size_t)n, "%s%s", i > from ? " " : "", argv[i]);
+    if (from >= argc) {
+        kfree(q);
+        return sh_error(sh, "ai", "translate needs text");
+    }
+    char *args[] = {argv[0], "ask", "--no-tools", q};
+    int r = ask(sh, 4, args);
+    kfree(q);
+    return r;
+}
+
 COMMAND(ai, NULL, "system",
-        "ai [get [minicpm|small|speech|voice|keys|coder|coder-big]|say [--speaker name] [--lang name] [--greedy] [-o file.wav] <text>|complete [on|off] [--code|--url|--address] [--model <file>] <text>|load <file.gguf>|models|use <file>|unload|info|hear [--stream] [--full] <sound file>|listen [seconds]|voice-test|ask [--yes] [--no-tools] [-n count] <question>|tool <name> <json> [--yes]|reply <text>|tokens [-s] <text>|bench [n]|exact on|off|"
+        "ai [get [minicpm|small|speech|voice|keys|coder|coder-big]|say [--speaker name] [--lang name] [--greedy] [-o file.wav] <text>|complete [on|off] [--code|--url|--address] [--model <file>] <text>|load <file.gguf>|models|use <file>|unload|info|hear [--stream] [--full] <sound file>|listen [seconds]|voice-test|ask [--yes] [--no-tools] [-n count] <question>|translate [--to language] <text>|tool <name> <json> [--yes]|reply <text>|tokens [-s] <text>|bench [n]|exact on|off|"
         "next <ids…> [-n count]]",
         "the assistant's language model, on this computer")
 {
@@ -911,6 +938,8 @@ COMMAND(ai, NULL, "system",
         return 1;
     if (!strcmp(sub, "ask"))
         return ask(sh, argc, argv);
+    if (!strcmp(sub, "translate"))
+        return translate_command(sh, argc, argv);
     if (!strcmp(sub, "exact")) { /* floats everywhere: slower, for comparing */
         gui_setting("aispeed", argc > 2 && !strcmp(argv[2], "off") ? "fast" : "exact");
         sh_printf(sh, "computing with %s\n", accel_name());
@@ -980,8 +1009,8 @@ COMMAND(ai, NULL, "system",
     return sh_error(sh, "ai", "unknown command %s", sub);
 }
 
-static const struct command *const commands[] = {&cmddef_ai, &cmddef_screen, &cmddef_web};
-static const struct assistant_service service = {toggle, ask_about};
+static const struct command *const commands[] = {&cmddef_ai, &cmddef_screen, &cmddef_web, &cmddef_dictate};
+static const struct assistant_service service = {toggle, ask_about, dictate_toggle};
 static const struct module_ext ext = {commands, ARRAY_SIZE(commands), NULL, NULL, NULL, NULL, NULL, "assistant",
                                       &service};
 static const struct gui_app assistant_app = {

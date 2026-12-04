@@ -815,6 +815,20 @@ wingdi | grep section
 section dib=123456
 config logserial on; config logserial; config logserial off
 on
+spell "The quick brown fox jumps over the lazy dog's back, doesn't it?"
+all spelled right
+spell 'Teh speling is wierd' | tr a-z A-Z
+SPELING: SPELLING, SPIELING
+spell recieve occured adress | tr a-z A-Z
+OCCURED: OCCURRED
+spell "NASA, Paris, colour and color: naïve test123 foo_bar"
+all spelled right
+spell Synthos; spell add Synthos; spell Synthos | tr a-z A-Z
+ALL SPELLED RIGHT
+echo ocr-right-$(ocr --test "Read me: 42 cats, (quick) brown-fox!" | grep -c "read right")
+ocr-right-12
+config stickykeys on; config stickykeys; config stickykeys off
+stickykeys = on
 w32ps
 no Windows programs are running
 winhello one 7 > /tmp/w.txt; schedstat | grep -c "switches.*waits"

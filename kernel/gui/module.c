@@ -328,6 +328,15 @@ void assistant_toggle(void)
         gui_notify("Assistant", "Get the Assistant from the App Store: a chat with an AI that runs on this computer.");
 }
 
+void assistant_dictate(void)
+{
+    const struct assistant_service *a = assistant();
+    if (a && a->dictate)
+        a->dictate();
+    else if (gui_ai.on)
+        gui_notify("Dictation", "Dictation comes with the Assistant from the App Store; it runs on this computer.");
+}
+
 bool gui_module_shown(const char *name)
 {
     const struct module *m = find(name);

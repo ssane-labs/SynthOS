@@ -1,10 +1,10 @@
-#include <synth/hal.h>
 #include <synth/bundle.h>
 #include <synth/codepage.h>
 #include <synth/config.h>
 #include <synth/console.h>
 #include <synth/error.h>
 #include <synth/fmt.h>
+#include <synth/hal.h>
 #include <synth/heap.h>
 #include <synth/http.h>
 #include <synth/net.h>
@@ -1372,6 +1372,13 @@ static void pane_access(struct page *p)
            340);
     end(p, NULL);
     section(p, "Motor");
+    bool sticky = hal_sticky_keys(-1) >> 8 & 1;
+    if (toggle(p, "Sticky Keys", "Shift, Ctrl and Alt pressed on their own hold for the next key; twice, they lock. "
+                                 "Shift five times turns this on or off", &sticky))
+        apply("stickykeys", sticky ? "on" : "off");
+    if (button(p, "On-screen keyboard", "Type with the mouse or a touch screen into the window you were in",
+               "Open"))
+        gui_app_launch(gui_app_find("Keyboard"), NULL);
     if (link(p, panes[P_MOUSE].sym, panes[P_MOUSE].color, "Pointer speed and buttons", "Mouse"))
         go(s, P_MOUSE);
     if (link(p, panes[P_KEYBOARD].sym, panes[P_KEYBOARD].color, "Key repeat and shortcuts", "Keyboard"))

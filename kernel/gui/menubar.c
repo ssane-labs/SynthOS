@@ -1,6 +1,7 @@
 #include <synth/config.h>
 #include <synth/error.h>
 #include <synth/fmt.h>
+#include <synth/hal.h>
 #include <synth/keys.h>
 #include <synth/net.h>
 #include <synth/power.h>
@@ -38,8 +39,40 @@ enum status_part {
     S_FOCUS,
     S_ASSIST,
     S_BATTERY,
+    S_STICKY,
     S_COUNT,
 };
+
+/* Sticky Keys: the modifiers held for the next key, as words for the menu bar; false when none */
+static bool sticky_text(char *out, size_t cap)
+{
+    int st = hal_sticky_keys(-1), held = (st | st >> 4) & 0xf;
+    out[0] = 0;
+    static const char *const names[] = {"Shift", "Ctrl", "Alt"};
+    for (int i = 0; i < 3; i++)
+        if (held & (1 << i)) {
+            if (out[0])
+                str_append(out, " ", cap);
+            str_append(out, names[i], cap);
+            if (st >> 4 & (1 << i))
+                str_append(out, " (locked)", cap);
+        }
+    return out[0] != 0;
+}
+
+/* the desktop's tick: Sticky Keys turned on or off (Shift five times), or a modifier held or let go */
+void menubar_sticky_tick(void)
+{
+    static int last;
+    int now = hal_sticky_keys(-1);
+    if (now == last)
+        return;
+    if ((now ^ last) & 0x100)
+        gui_notify("Sticky Keys", now & 0x100 ? "On: Shift, Ctrl and Alt pressed alone hold for the next key"
+                                              : "Off");
+    last = now;
+    chrome_changed();
+}
 
 /* The modules that may sit in the menu bar besides Control Center and the clock, as in macOS's Control Center
    settings. Focus also shows by itself while Do Not Disturb is on. */
@@ -196,6 +229,10 @@ static void layout(void)
     w = keymap_multi() ? gfx_text_width(&font_sans, keymap_label()) + 14 : 0;
     status[S_LANG] = (struct rect){right - w, ty, w, MENUBAR_HEIGHT};
     right -= w;
+    char held[48];
+    w = sticky_text(held, sizeof(held)) ? gfx_text_width(&font_bold, held) + 18 : 0;
+    status[S_STICKY] = (struct rect){right - w, ty, w, MENUBAR_HEIGHT};
+    right -= w;
     char pct[8];
     w = battery_text(pct, sizeof(pct)) ? gfx_text_width(&font_sans, pct) + 42 : 0;
     status[S_BATTERY] = (struct rect){right - w, ty, w, MENUBAR_HEIGHT};
@@ -322,6 +359,12 @@ void menubar_paint(struct canvas *c, int screen)
                      keymap_label(), ink, ALIGN_CENTER);
     if (status[S_BATTERY].w)
         draw_battery(c, status[S_BATTERY].x + dx, ty, ink);
+    char held[48];
+    if (status[S_STICKY].w && sticky_text(held, sizeof(held))) {
+        struct rect r = {status[S_STICKY].x + dx + 2, ty + 3, status[S_STICKY].w - 4, MENUBAR_HEIGHT - 6};
+        gfx_round(c, r, r.h / 2, ALPHA(style.accent, 200));
+        gfx_text_box(c, r, &font_bold, held, RGB(255, 255, 255), ALIGN_CENTER);
+    }
 }
 
 /* the battery's menu: its state, Low Power Mode, and the Battery settings */

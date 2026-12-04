@@ -116,6 +116,16 @@ int hal_key_modifiers(void)
     return keyboard_modifiers();
 }
 
+int hal_sticky_keys(int set)
+{
+    return keyboard_sticky(set);
+}
+
+void hal_key_inject(int key)
+{
+    keyboard_inject(key);
+}
+
 uint32_t hal_entropy(void)
 {
     static uint64_t state;

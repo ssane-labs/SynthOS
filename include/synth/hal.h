@@ -123,6 +123,11 @@ bool hal_cursor_move(const struct framebuffer *fb, int x, int y, bool show);
 void hal_screen_close(int index);
 int hal_key_read(int timeout_ms);
 int hal_key_modifiers(void);
+/* Sticky Keys: bits 0-3 the modifiers held for the next key (KEY_MOD_ bits >> 12), 4-7 those locked, 8 on;
+   set -1 only asks, 0 or 1 turns it off or on */
+int hal_sticky_keys(int set);
+/* a key as if typed on the keyboard (the on-screen keyboard) */
+void hal_key_inject(int key);
 void hal_key_repeat(int delay_ms, int rate);
 
 struct usb_info {
