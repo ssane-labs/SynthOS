@@ -306,7 +306,7 @@ enum { P_WAIT, P_NOWAIT, P_OVERLAY, P_NOWAITO, P_DETACH };
 
 /* _spawnv and its kin: argv is the program's array of narrow or wide strings (pointers as wide as the program's);
    the environment the caller passes is not applied, the child inherits this one */
-static intptr_t spawn(int mode, const void *path, const void *argv, bool wide)
+static intptr_t spawn_list(int mode, const void *path, const void *argv, bool wide, size_t step)
 {
     size_t cap = 32768, at = 0;
     char *line = w32_alloc(cap);
@@ -318,7 +318,6 @@ static intptr_t spawn(int mode, const void *path, const void *argv, bool wide)
     line[0] = 0;
     char *prog = wide ? w32_narrow(path) : (char *)path;
     quote_arg(line, cap, &at, prog ? prog : "");
-    size_t step = w32->win64 ? 8 : 4;
     for (size_t i = 1; argv; i++) {
         uint64_t ptr = 0;
         memcpy(&ptr, (const uint8_t *)argv + i * step, step);
@@ -353,6 +352,49 @@ static intptr_t spawn(int mode, const void *path, const void *argv, bool wide)
     if (mode == P_OVERLAY)
         w32_exit((uint32_t)code);
     return code;
+}
+
+static intptr_t spawn(int mode, const void *path, const void *argv, bool wide)
+{
+    return spawn_list(mode, path, argv, wide, w32->win64 ? 8 : 4);
+}
+
+/* _spawnl and its kin: the arguments after the path, up to a null one, are the argv (in the i386 layout the
+   gate gives variadic arguments); the environment after them is not applied */
+static intptr_t spawnl(int mode, const char *path, ...)
+{
+    w32_va_list ap;
+    w32_va_start(ap, path);
+    intptr_t r = spawn_list(mode, path, (const void *)(uintptr_t)ap, false, 4);
+    w32_va_end(ap);
+    return r;
+}
+
+static intptr_t wspawnl(int mode, const WCHAR *path, ...)
+{
+    w32_va_list ap;
+    w32_va_start(ap, path);
+    intptr_t r = spawn_list(mode, path, (const void *)(uintptr_t)ap, true, 4);
+    w32_va_end(ap);
+    return r;
+}
+
+static intptr_t execl(const char *path, ...)
+{
+    w32_va_list ap;
+    w32_va_start(ap, path);
+    intptr_t r = spawn_list(P_OVERLAY, path, (const void *)(uintptr_t)ap, false, 4);
+    w32_va_end(ap);
+    return r;
+}
+
+static intptr_t wexecl(const WCHAR *path, ...)
+{
+    w32_va_list ap;
+    w32_va_start(ap, path);
+    intptr_t r = spawn_list(P_OVERLAY, path, (const void *)(uintptr_t)ap, true, 4);
+    w32_va_end(ap);
+    return r;
 }
 
 static intptr_t spawnv(int mode, const char *path, const void *argv)
@@ -406,16 +448,6 @@ static unsigned set_abort_behavior(unsigned flags, unsigned mask)
     return 0;
 }
 
-static intptr_t no_spawn(int a, const void *b, const void *c, const void *d)
-{
-    UNUSED(a);
-    UNUSED(b);
-    UNUSED(c);
-    UNUSED(d);
-    crt_set_errno(CRT_ENOSYS);
-    return -1;
-}
-
 static W32_STATE int fpecode;
 static W32_STATE int lc_codepage;
 static W32_STATE void *xcptinfo;
@@ -465,8 +497,20 @@ static const struct w32_export ucrt_exports[] = {
     W32_AS("_execvpe", execve),
     W32_AS("_wexecv", wexecv),
     W32_AS("_wexecvp", wexecv),
-    W32_AS("_execl", no_spawn),
-    W32_AS("_execlp", no_spawn),
+    W32_AS("_spawnl", spawnl),
+    W32_AS("_spawnlp", spawnl),
+    W32_AS("_spawnle", spawnl),
+    W32_AS("_spawnlpe", spawnl),
+    W32_AS("_wspawnl", wspawnl),
+    W32_AS("_wspawnlp", wspawnl),
+    W32_AS("_wspawnle", wspawnl),
+    W32_AS("_wspawnlpe", wspawnl),
+    W32_AS("_execl", execl),
+    W32_AS("_execlp", execl),
+    W32_AS("_execle", execl),
+    W32_AS("_execlpe", execl),
+    W32_AS("_wexecl", wexecl),
+    W32_AS("_wexeclp", wexecl),
     W32_AS("__fpecode", crt_fpecode),
     W32_AS("__pxcptinfoptrs", crt_pxcptinfoptrs),
     W32_AS("__lc_codepage", &lc_codepage),

@@ -383,8 +383,10 @@ uint64_t w64_call32(void *fn, const uint32_t *args, int count)
     if (!sigs)
         w32_gate_init();
     const struct w32_sig *s = sig_of(fn, &index);
-    if (!s)
-        panic("win64: %p has no call gate entry", fn);
+    if (!s) { /* a built-in the gate does not know: the program stops, the system goes on */
+        klog("win64: %p has no call gate entry, the program stops", fn);
+        w32_exit(0xc0000139u); /* STATUS_ENTRYPOINT_NOT_FOUND */
+    }
     struct gate_ret r;
     w32_gate_dispatch((uint32_t)index, (uint32_t)(uintptr_t)args, &r);
     return s->ret == R_I64 ? r.rax : (uint32_t)r.rax;
