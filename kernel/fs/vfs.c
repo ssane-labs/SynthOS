@@ -84,8 +84,11 @@ static struct mount *mount_for(const char *path, const char **rest)
 int vfs_mount(const char *fsname, const char *source, const char *path)
 {
     const struct fs_type *fs = vfs_find_fs(fsname);
-    if (!fs)
-        return E_NOSYS;
+    return fs ? vfs_mount_type(fs, source, path) : E_NOSYS;
+}
+
+int vfs_mount_type(const struct fs_type *fs, const char *source, const char *path)
+{
     if (path[0] != '/')
         return E_INVAL;
     if (strcmp(path, "/") != 0 && mounts && !vfs_is_dir(path))
@@ -105,14 +108,14 @@ int vfs_mount(const char *fsname, const char *source, const char *path)
     m->fs = fs;
     m->root->mount = m;
     str_copy(m->path, path, sizeof(m->path));
-    str_copy(m->source, source ? source : fsname, sizeof(m->source));
+    str_copy(m->source, source ? source : fs->name, sizeof(m->source));
 
     struct mount **link = &mounts;
     while (*link && strlen((*link)->path) >= strlen(path))
         link = &(*link)->next;
     m->next = *link;
     *link = m;
-    klog("vfs: mounted %s (%s) at %s", m->source, fsname, path);
+    klog("vfs: mounted %s (%s) at %s", m->source, fs->name, path);
     return 0;
 }
 

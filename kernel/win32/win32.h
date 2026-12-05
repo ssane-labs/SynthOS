@@ -13,7 +13,9 @@
 
 #ifdef __x86_64__
 /* on the 64-bit kernel this is x32 code (4-byte pointers, as 32-bit programs have them); their calls reach these
-   functions through a gate that turns stack arguments into register ones */
+   functions through a gate that turns stack arguments into register ones. x32 code takes a BYTE or WORD argument as
+   cleared above its size, which a program's call need not do, so such parameters are DWORDs narrowed in the body
+   (tools/x32abicheck.py checks it). */
 #define GPTR
 #define WINAPI
 #define WINAPIV
@@ -171,6 +173,7 @@ struct w32_object {
     uint32_t max;
     struct w32_thread *thread;
     uint64_t due;
+    uint32_t period; /* an event that turns signaled by itself every period ms from due (WASAPI) */
     char *path;
     bool inherit;
     bool skip_port;
@@ -257,6 +260,7 @@ struct w32_thread {
     bool boot;
     struct w32_fiber *fiber;
     uint8_t com_apartment;
+    int8_t priority; /* SetThreadPriority; THREAD_PRIORITY_HIGHEST and up wake at once (w32_urgent_turn) */
     int com_inits;
     void *cxx_object, *cxx_type;
     uint32_t token[3];
@@ -314,6 +318,7 @@ struct w32_process {
     void *w64;
     void *w64_thunks;
     bool win64;
+    bool gui_app; /* the Windows GUI subsystem */
     uint8_t *stack;
     uint32_t stack_size;
     struct w32_image *images;
@@ -358,6 +363,7 @@ struct w32_process {
     struct w32_thread *boot;
     struct exec_ctx *spawn_ctx;
     unsigned own_streams;
+    bool nt_stubs; /* ntdll's system call stubs are mapped (w32_nt_stubs_map) */
     bool dead;
     bool frozen;
     bool detached;
@@ -368,6 +374,7 @@ extern struct w32_process *w32;
 
 void w32_process_enter(struct w32_process *p);
 struct w32_process *w32_process_of(HANDLE h);
+uint64_t w32_process_bytes(struct w32_process *p);
 extern bool w32_spawn_suspended;
 bool w32_cross_copy(struct w32_process *p, void *to, const void *from, size_t n, bool write);
 struct w32_process *w32_ring_next(struct w32_process *p);
@@ -391,6 +398,8 @@ void w32_trace_note(const char *module, const char *name);
 const char *w32_builtin_name(const void *fn);
 void w32_trace_api(const char *name);
 extern bool w32_headless;
+extern int w32_d3d11_for;
+bool w32_d3d11_chromium(void); /* the "w32d3d11" setting: 0 auto (not Chromium's programs), 1 every program, 2 none */
 bool w32_vm_committed(uintptr_t address);
 bool w32_vm_overlaps(uint32_t base, uint32_t size);
 
@@ -460,6 +469,8 @@ struct w32_object *w32_handle_get_in(struct w32_process *p, HANDLE h);
 struct w32_process *w32_process_by_pid(uint32_t pid);
 uint32_t w32_current_pid(void);
 HANDLE w32_npipe_open(const char *name);
+HANDLE w32_npipe_create(const char *name, DWORD open_mode);
+HANDLE w32_npipe_client(HANDLE server);
 bool w32_is_pipe_name(const char *name);
 void w32_section_release(struct w32_section *s);
 void *w32_map_section(HANDLE h, uint32_t offset, uint32_t bytes);
@@ -539,11 +550,17 @@ bool w32_logging_errors(void);
 void w32_io_forget(struct w32_process *p);
 void w32_io_drop(HANDLE h);
 void w32_signal(void);
+void w32_urgent_turn(void);
+void w32_set_urgent(struct w32_thread *t, bool on);
 void w32_sock_poll(void);
 void w32_logfont(void *out, bool wide, LONG height, LONG weight, BYTE italic, BYTE underline, const char *face);
 struct w32_object *w32_handle_get(HANDLE h);
 size_t w32_handle_list(struct w32_process *p, uint32_t *out, size_t max);
 HANDLE w32_std_handle(int which);
+HANDLE w32_program_std_handle(int which);
+#ifdef SYNTH_X32
+int w32_stdcall_words(const char *name); /* argsizes.c: stack words of a known stdcall function, or -1 */
+#endif
 bool w32_handle_close(HANDLE h);
 
 int w32_path(const char *win, char *out, size_t cap);
@@ -567,6 +584,12 @@ void w32_console_write(int handle_kind, const char *s, size_t n);
 void w32_console_write_raw(int handle_kind, const char *s, size_t n);
 int w32_console_getkey(bool wait);
 bool w32_console_peek(void);
+/* notes the terminal queries in console output, to answer them on the console input */
+void w32_console_scan(const char *s, size_t n);
+/* the answers still waiting to be read, for a plain read of the console */
+size_t w32_console_reply_take(char *buf, size_t n);
+/* a read of the console with line input off: the keys as they come */
+DWORD w32_console_read_raw(char *buf, DWORD n);
 bool w32_key_info(int key, WORD *vk, WORD *scan, WCHAR *ch, DWORD *state);
 const char *w32_getenv(const char *name);
 int w32_putenv(const char *name, const char *value);
@@ -593,7 +616,10 @@ struct w32_sig {
 uint32_t w32_int_args(const void *fn);
 void w32_builtin_names(const char *module, void (*fn)(const char *name, void *arg), void *arg);
 uint32_t w64_builtin_image(const char *name, uint32_t *size);
+/* whether the 64-bit layer has a module of this (lower-case) name */
+bool w64_has_module(const char *name);
 uint32_t w32_vm_alloc_at(uint32_t base, uint32_t size);
+void w32_nt_stubs_map(void);
 #ifdef __x86_64__
 void *w32_guest_addr(const void *fn);
 bool w32_native_code(const void *fn);
@@ -666,6 +692,10 @@ typedef va_list w32_va_list;
 #endif
 bool w32_is_system_dll(const char *name);
 const char *w32_builtin_ordinal_name(const char *module, uint32_t ordinal);
+/* the failure a function this system lacks gives back (an NTSTATUS, an HRESULT, an error code or 0) */
+uint32_t w32_missing_result(const char *module, const char *symbol);
+/* drops the & that marks a mnemonic (&& stays as one &) */
+void w32_strip_prefix(char *s);
 
 
 enum w32_engine w32_browser_engine(const char *path);
@@ -715,6 +745,9 @@ uint32_t w32_thread_id(void);
 bool w32_readable(const void *p, size_t size);
 void w32_idle(int ms);
 void w32_gui_cleanup(void);
+#ifdef SYNTH_X32
+void w32_d3d_cleanup(void); /* d3d11_fp.c */
+#endif
 void w32_winsock_cleanup(void);
 void w32_inet_cleanup(void);
 HANDLE w32_create_thread(SIZE_T stack, void *start, void *param, DWORD flags, DWORD *id);

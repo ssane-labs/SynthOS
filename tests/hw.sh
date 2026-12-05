@@ -113,7 +113,9 @@ cp "$image" "$work/disk.img"
 out=$(EXTRA="-audiodev wav,id=snd,path=$work/tone.wav -device intel-hda -device hda-duplex,audiodev=snd" \
       boot bios ide any "sound test 440 500")
 check "sound: HD Audio found" "$out" "Sound: QEMU HD Audio"
-tone=$(python3 -I -c '
+tone() {
+    # the tone in a WAV file: its pitch, how long it lasts and whether it jumps (a lost or repeated piece)
+    python3 -I -c '
 import struct, sys, wave
 w = wave.open(sys.argv[1])
 rate, data = w.getframerate(), w.readframes(w.getnframes())
@@ -121,8 +123,22 @@ left = struct.unpack("<%dh" % (len(data) // 2), data)[0::2]
 loud = [i for i, v in enumerate(left) if abs(v) > 1000]
 span = (loud[-1] - loud[0]) / rate if loud else 0
 ups = sum(1 for a, b in zip(left[loud[0]:loud[-1]], left[loud[0] + 1:loud[-1] + 1]) if a < 0 <= b) if loud else 0
-print("tone %d Hz %.1f s" % (round(ups / span) if span else 0, span))' "$work/tone.wav" 2>&1)
-check "sound: tone played" "$tone" "tone 440 Hz 0.5 s"
+part = left[loud[0] + 100:loud[-1] - 100] if loud else []  # where it starts and stops it may jump
+jump = max((abs(b - a) for a, b in zip(part, part[1:])), default=0)
+print("tone %d Hz %.1f s%s" % (round(ups / span) if span else 0, span, ", smooth" if jump < 2000 else ""))' "$1" 2>&1
+}
+check "sound: tone played" "$(tone "$work/tone.wav")" "tone 440 Hz 0.5 s, smooth"
+
+# USB audio (headsets, USB speakers and DACs) over xHCI isochronous transfers: plays instead of the built-in sound
+if [ "$KERNEL64" = 1 ]; then
+    rm -f "$work/tone.wav"
+    usb="-device qemu-xhci,id=x -device usb-audio,bus=x.0,audiodev=snd"
+    out=$(EXTRA="-audiodev wav,id=snd,path=$work/tone.wav $usb" \
+          boot bios ide any "sound test 440 500" "dmesg | grep 'usb audio'")
+    check "sound: USB audio found" "$out" "Sound: QEMU USB Audio"
+    check "sound: USB audio at 48 kHz" "$out" "playing at 48000 Hz"
+    check "sound: USB tone played" "$(tone "$work/tone.wav")" "tone 440 Hz 0.5 s, smooth"
+fi
 
 # Installing: next to another system on a GPT disk (UEFI: the stick registers the new system in the firmware boot
 # menu and starts it, then it starts alone), and over a whole disk with BIOS.

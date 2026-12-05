@@ -71,6 +71,27 @@ void aes_init(struct aes *a, const uint8_t *key, size_t key_len);
 void aes_encrypt(const struct aes *a, const uint8_t in[16], uint8_t out[16]);
 void aes_decrypt(const struct aes *a, const uint8_t in[16], uint8_t out[16]);
 
+/* WPA2 (kernel/crypto/wpa.c, 64-bit kernel) */
+void pbkdf2(const struct hash_alg *h, const void *pass, size_t pass_len, const void *salt, size_t salt_len,
+            uint32_t rounds, uint8_t *out, size_t len);
+void wpa_prf(const uint8_t *key, size_t key_len, const char *label, const uint8_t *data, size_t data_len,
+             uint8_t *out, size_t len);
+void aes_wrap(const uint8_t *kek, size_t kek_len, const uint8_t *in, size_t n, uint8_t *out);
+bool aes_unwrap(const uint8_t *kek, size_t kek_len, const uint8_t *in, size_t n, uint8_t *out);
+void ccm_seal(const struct aes *a, const uint8_t nonce[13], const uint8_t *aad, size_t aad_len, const uint8_t *in,
+              size_t n, uint8_t *out, uint8_t tag[8]);
+bool ccm_open(const struct aes *a, const uint8_t nonce[13], const uint8_t *aad, size_t aad_len, const uint8_t *in,
+              size_t n, uint8_t *out, const uint8_t tag[8]);
+
+/* AES-XTS for disks (kernel/crypto/xts.c, 64-bit kernel): 512-byte sectors, the sector number as the tweak */
+#define BLOCK_BYTES 512
+struct xts {
+    struct aes data, tweak;
+};
+void xts_init(struct xts *x, const uint8_t *key, size_t key_len);
+void xts_encrypt(const struct xts *x, uint64_t sector, uint32_t count, const void *in, void *out);
+void xts_decrypt(const struct xts *x, uint64_t sector, uint32_t count, const void *in, void *out);
+
 struct gcm {
     struct aes aes;
     uint32_t m[256][4];

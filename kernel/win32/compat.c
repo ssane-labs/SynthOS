@@ -1,7 +1,9 @@
 #include <synth/error.h>
+#include <synth/hal.h>
 #include <synth/heap.h>
 #include <synth/log.h>
 #include <synth/string.h>
+#include <synth/time.h>
 #include <synth/vfs.h>
 
 #include "win32.h"
@@ -215,6 +217,193 @@ static BOOL WINAPI K32EnumProcesses(DWORD *pids, DWORD size, DWORD *needed)
     return TRUE;
 }
 
+/* NtQuerySystemInformation: the classes tools read to show the machine and its processes. Sizes and offsets follow
+   the 32-bit or the 64-bit layout of the calling program. */
+#define STATUS_INFO_LENGTH_MISMATCH 0xc0000004u
+
+static void put32(uint8_t *p, uint32_t v)
+{
+    memcpy(p, &v, 4);
+}
+
+static void put_ptr(uint8_t *p, uint64_t v, bool pe64)
+{
+    memcpy(p, &v, pe64 ? 8 : 4);
+}
+
+/* the same value on every call: tools tell a process from a new one with the same id by its creation time */
+static uint64_t boot_filetime(void)
+{
+    static uint64_t boot;
+    if (!boot)
+        boot = ((uint64_t)time_now() + 11644473600ull - hal_ticks_ms() / 1000) * 10000000ull;
+    return boot;
+}
+
+static uint32_t process_threads(struct w32_process *p)
+{
+    return p->live_threads > 0 ? (uint32_t)p->live_threads : 1;
+}
+
+/* the memory a process holds: its images and what its heap hands out */
+uint64_t w32_process_bytes(struct w32_process *p)
+{
+    uint64_t n = (uint64_t)p->heap.used + p->stack_size;
+    for (struct w32_image *m = p->images; m; m = m->next)
+        n += m->size;
+    return n;
+}
+
+/* SystemProcessInformation: one entry per process with its threads and then its name */
+static ULONG process_list(uint8_t *buf, ULONG len, bool pe64)
+{
+    uint32_t head = pe64 ? 0x100 : 0xb8, thread = pe64 ? 0x50 : 0x40, need = 0;
+    uint8_t *last = NULL;
+    for (uint32_t i = 0;; i++) {
+        struct w32_process *p = i >= 2 ? process_at(i - 2) : NULL;
+        if (i >= 2 && !p)
+            break;
+        if (p && !p->main)
+            continue; /* still starting or already gone */
+        const char *name = i == 0 ? "" : i == 1 ? "System" : p->main ? p->main->name : "?";
+        uint32_t threads = p ? process_threads(p) : 1, n = (uint32_t)strlen(name);
+        uint32_t size = (head + threads * thread + (n + 1) * 2 + 7) & ~7u;
+        if (buf && need + size <= len) {
+            uint8_t *e = buf + need;
+            memset(e, 0, size);
+            if (last)
+                put32(last, (uint32_t)(e - last));
+            last = e;
+            put32(e + 4, threads);
+            put32(e + 0x20, (uint32_t)boot_filetime());
+            put32(e + 0x24, (uint32_t)(boot_filetime() >> 32));
+            uint8_t *text = e + head + threads * thread;
+            for (uint32_t k = 0; k < n; k++)
+                text[k * 2] = (uint8_t)name[k];
+            uint32_t pid = i == 0 ? 0 : i == 1 ? 4 : pid_of(p);
+            uint32_t parent = p ? (p->parent ? pid_of(p->parent) : p->parent_pid) : 0;
+            e[0x38] = (uint8_t)(n * 2);
+            e[0x3a] = (uint8_t)(n * 2 + 2);
+            put_ptr(e + (pe64 ? 0x40 : 0x3c), n ? (uint64_t)(uintptr_t)text : 0, pe64);
+            put32(e + (pe64 ? 0x48 : 0x40), 8);
+            put_ptr(e + (pe64 ? 0x50 : 0x44), pid, pe64);
+            put_ptr(e + (pe64 ? 0x58 : 0x48), parent, pe64);
+            put32(e + (pe64 ? 0x60 : 0x4c), p ? 16 : 0);
+            put32(e + (pe64 ? 0x64 : 0x50), i < 2 ? 0 : 1);
+            uint64_t bytes =
+                p ? w32_process_bytes(p) : 0; /* VM_COUNTERS: sizes, working set, private bytes */
+            for (int k = 0; k < (pe64 ? 0x60 : 0x30); k += pe64 ? 8 : 4)
+                if (k != (pe64 ? 0x10 : 8))
+                    put_ptr(e + (pe64 ? 0x70 : 0x58) + k, bytes, pe64);
+            struct w32_thread *t = p ? p->threads : NULL;
+            for (uint32_t k = 0; k < threads; k++) {
+                uint8_t *te = e + head + k * thread;
+                put_ptr(te + (pe64 ? 0x20 : 0x1c), t ? (uint64_t)(uintptr_t)t->start : 0, pe64);
+                put_ptr(te + (pe64 ? 0x28 : 0x20), pid, pe64);
+                put_ptr(te + (pe64 ? 0x30 : 0x24), t ? t->id : 0, pe64);
+                put32(te + (pe64 ? 0x38 : 0x28), 8);
+                put32(te + (pe64 ? 0x3c : 0x2c), 8);
+                put32(te + (pe64 ? 0x44 : 0x34), t && !t->waiting ? 2 : 5);
+                if (t)
+                    do
+                        t = t->next;
+                    while (t->done && t != p->threads);
+            }
+        }
+        need += size;
+    }
+    return need;
+}
+
+static DWORD WINAPI NtQuerySystemInformation(int cls, void *out, ULONG len, ULONG *ret)
+{
+    bool pe64 = w32->win64;
+    uint8_t *buf = out;
+    struct heap_stats hs;
+    heap_stats_of(&w32->heap, &hs);
+    ULONG need;
+    switch (cls) {
+    case 0: /* SystemBasicInformation */
+        need = pe64 ? 64 : 44;
+        break;
+    case 1: /* SystemProcessorInformation */
+        need = 12;
+        break;
+    case 2: /* SystemPerformanceInformation */
+        need = 0x138;
+        break;
+    case 3: /* SystemTimeOfDayInformation */
+        need = 48;
+        break;
+    case 5: /* SystemProcessInformation */
+        need = process_list(NULL, 0, pe64);
+        break;
+    case 8: /* SystemProcessorPerformanceInformation, one processor */
+        need = 48;
+        break;
+    case 23: /* SystemInterruptInformation: no interrupt counts kept */
+        need = 24;
+        break;
+    case 108: /* SystemProcessorIdleCycleTimeInformation */
+        need = 8;
+        break;
+    case 16: /* SystemHandleInformation: no handles shown */
+        need = pe64 ? 8 : 4;
+        break;
+    case 64: /* SystemExtendedHandleInformation */
+        need = pe64 ? 16 : 8;
+        break;
+    default:
+        if (ret)
+            *ret = 0;
+        return 0xc0000003u;
+    }
+    if (ret)
+        *ret = need;
+    if (!buf || len < need)
+        return STATUS_INFO_LENGTH_MISMATCH;
+    memset(buf, 0, cls == 2 ? (len < 0x158 ? len : 0x158) : need);
+    uint64_t now = ((uint64_t)time_now() + 11644473600ull) * 10000000ull, up = hal_ticks_ms() * 10000ull;
+    switch (cls) {
+    case 0:
+        put32(buf + 4, 156250);
+        put32(buf + 8, 4096);
+        put32(buf + 12, (uint32_t)(hs.total / 4096));
+        put32(buf + 16, 1);
+        put32(buf + 20, (uint32_t)(hs.total / 4096));
+        put32(buf + 24, 0x10000);
+        put_ptr(buf + (pe64 ? 32 : 28), 0x10000, pe64);
+        put_ptr(buf + (pe64 ? 40 : 32), pe64 ? 0x7ffffffeffffull : 0x7ffeffffu, pe64);
+        put_ptr(buf + (pe64 ? 48 : 36), 1, pe64);
+        buf[pe64 ? 56 : 40] = 1;
+        break;
+    case 1:
+        buf[0] = pe64 ? 9 : 0;
+        buf[2] = 6;
+        buf[6] = 1;
+        break;
+    case 2:
+        put32(buf + 44, (uint32_t)(hs.free / 4096));
+        put32(buf + 48, (uint32_t)(hs.used / 4096));
+        put32(buf + 52, (uint32_t)(hs.total / 4096));
+        put32(buf + 56, (uint32_t)(hs.used / 4096));
+        break;
+    case 3:
+        memcpy(buf, &(uint64_t){now - up}, 8);
+        memcpy(buf + 8, &now, 8);
+        break;
+    case 5:
+        process_list(buf, len, pe64);
+        break;
+    case 8:
+        memcpy(buf + 8, &up, 8);
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
 static BOOL WINAPI unsupported1(uint32_t a)
 {
     UNUSED(a);
@@ -370,7 +559,6 @@ static const struct w32_export compat_kernel32[] = {
     W32_AS("EnumResourceLanguagesA", unsupported5),
     W32_AS("EnumResourceLanguagesW", unsupported5),
     W32_AS("GetCurrentConsoleFontEx", unsupported3),
-    W32_AS("GetLogicalProcessorInformationEx", unsupported3),
     W32_AS("ReadDirectoryChangesW", unsupported8),
     W32_AS("SetSystemTime", unsupported1),
     W32_FN(SetProcessAffinityMask),
@@ -380,6 +568,8 @@ static const struct w32_export compat_kernel32[] = {
 
 static const struct w32_export compat_ntdll[] = {
     W32_AS("NtSetEaFile", nt_not_implemented4),
+    W32_FN(NtQuerySystemInformation),
+    W32_AS("ZwQuerySystemInformation", NtQuerySystemInformation),
 };
 
 W32_EXPORTS(compat_kernel32_module, "kernel32.dll", compat_kernel32);

@@ -21,6 +21,10 @@ static const char *volume_type(struct blockdev *dev)
 static void mount_volume(struct blockdev *dev)
 {
     const char *type = volume_type(dev);
+#ifdef __x86_64__
+    if (!type && crypt_detect(dev))
+        klog("automount: %s is encrypted: crypt open %s", dev->name, dev->name);
+#endif
     if (!type)
         return;
     char path[PATH_MAX_LEN];
@@ -91,6 +95,12 @@ static void scan(struct blockdev *dev)
         mount_volume(dev);
         return;
     }
+#ifdef __x86_64__
+    if (crypt_detect(dev)) {
+        klog("automount: %s is encrypted: crypt open %s", dev->name, dev->name);
+        return;
+    }
+#endif
     if (block_read(dev, 0, 1, mbr) || mbr[510] != 0x55 || mbr[511] != 0xaa)
         return;
     for (int i = 0; i < 4; i++)
@@ -111,6 +121,8 @@ static void scan(struct blockdev *dev)
 
 static void changed(struct blockdev *dev, bool added)
 {
+    if (added && dev->manual)
+        return;
     if (added) {
         if (dev->parent)
             mount_volume(dev);

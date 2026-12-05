@@ -441,9 +441,11 @@ static int WINAPI LookupIconIdFromDirectory(const uint8_t *dir, BOOL icon)
 }
 
 /* CreateIcon: an AND mask and XOR bits, top-down, rows padded to 16 bits */
-static HANDLE WINAPI CreateIcon(HANDLE inst, int w, int h, BYTE planes, BYTE bpp, const uint8_t *and_bits,
-                                const uint8_t *xor_bits)
+static HANDLE WINAPI CreateIcon(HANDLE inst, int w, int h, DWORD planes_arg, DWORD bpp_arg,
+                                const uint8_t *and_bits, const uint8_t *xor_bits)
 {
+    BYTE planes = (BYTE)planes_arg;
+    BYTE bpp = (BYTE)bpp_arg;
     UNUSED(inst);
     UNUSED(planes);
     struct icon *i = icon_new(w, h);

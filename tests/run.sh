@@ -5,9 +5,9 @@
 image=${1:-build/serial/synthos.img}
 qemu=${QEMU:-qemu-system-x86_64}
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap '[ -n "$TEST_KEEP" ] && cp "$work/output" "$TEST_KEEP"; rm -rf "$work"' EXIT
 cp "$image" "$work/disk.img"
-dd if=/dev/zero of="$work/fat.img" count=8192 bs=1k 2>/dev/null
+dd if=/dev/zero of="$work/fat.img" count=16384 bs=1k 2>/dev/null
 mkfs.fat -n SYNTHTEST "$work/fat.img" >/dev/null
 echo "hello from fat" > "$work/note.txt"
 mcopy -i "$work/fat.img" "$work/note.txt" "::/Long Name Note.txt"
@@ -34,6 +34,9 @@ mcopy -i "$work/fat.img" tests/fonts/InterSubset.otf ::/inter.otf
 foreign=""
 [ "$KERNEL64" = 1 ] && python3 -I tests/foreignfs.py "$work/foreign.img" &&
     foreign="-drive format=raw,file=$work/foreign.img,index=2"
+# an empty fourth drive for an encrypted volume
+[ -n "$foreign" ] && truncate -s 8M "$work/spare.img" &&
+    foreign="$foreign -drive format=raw,file=$work/spare.img,index=3"
 python3 -I tests/photos.py "$work" &&
     for f in face face2 red tall; do mcopy -i "$work/fat.img" "$work/$f.png" ::/$f.png; done
 
@@ -55,12 +58,23 @@ if command -v xz >/dev/null; then
     (cd "$work/tar" && tar --format=gnu -cf ../t.tar proj && tar -czf ../t.tgz proj && tar -cJf ../t.tar.xz proj &&
         xz -k -c proj/notes.txt > ../notes.txt.xz && xz --format=lzma -k -c proj/notes.txt > ../notes.txt.lzma)
     for a in t.tar t.tgz t.tar.xz notes.txt.xz notes.txt.lzma; do mcopy -i "$work/fat.img" "$work/$a" ::/$a; done
+    # names that leave the folder the Windows way, or name a drive: only ok\inner.txt comes out (as ok/inner.txt)
+    python3 -I - "$work/evil.tar" <<'PY'
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w", format=tarfile.GNU_FORMAT) as t:
+    for name in ("..\\..\\evil1.txt", "C:evil2.txt", "ok\\inner.txt", "a\\..\\..\\evil3.txt"):
+        data = b"inner ok\n"
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        t.addfile(info, io.BytesIO(data))
+PY
+    mcopy -i "$work/fat.img" "$work/evil.tar" ::/evil.tar
 fi
 
 # the assistant's engine: a tiny model with random weights in every quantisation, and what it must compute
 # (tests/aimodel.py works it out with numpy)
 if python3 -I -c "import numpy" 2>/dev/null && python3 -I tests/aimodel.py "$work" >/dev/null; then
-    for m in tiny tiny3 tinyl tinysc; do mcopy -i "$work/fat.img" "$work/$m.gguf" ::/$m.gguf; done
+    for m in tiny tiny3 tinyl tinysc tinymc tinyphi tinyg tinyg2 tinyg3; do mcopy -i "$work/fat.img" "$work/$m.gguf" ::/$m.gguf; done
     mcopy -i "$work/fat.img" "$work/whisper.bin" ::/whisper.bin && mcopy -i "$work/fat.img" "$work/speech.wav" ::/speech.wav
     mcopy -i "$work/fat.img" "$work/tts.gguf" ::/tts.gguf && mcopy -i "$work/fat.img" "$work/ttscodec.gguf" ::/ttscodec.gguf
 fi
@@ -339,6 +353,12 @@ config volume 40; config mute on; config volume; config mute
 volume = 40
 config mute; config mute off; config volume 100
 mute = on
+config micinput; config micinput usb; config micinput; config micinput builtin; config micinput
+micinput = auto
+config micinput usb; config micinput | tr a-z A-Z; config micinput auto
+MICINPUT = USB
+config micinput loud
+invalid value 'loud' (expected auto|builtin|usb)
 config brightness 60; config nightshift auto; config nightwarmth 80; config brightness; config nightshift
 brightness = 60
 config nightshift; config nightshift off; config brightness 100; config nightwarmth 50; config brightness
@@ -441,7 +461,7 @@ config docksleep 5; config docksleep; config docksleep 30
 docksleep = 5
 config dockhalo off; config dockhalo; config dockhalo on
 dockhalo = off
-config dockfx vivid; config dockglow off; config dockfx; config dockglow; config dockglow on; config dockfx normal
+config dockfx vivid; config dockfx; config dockfx normal
 dockfx = vivid
 config statusbar islands; config statusbar; config statusbar menubar
 statusbar = islands
@@ -795,6 +815,26 @@ wingdi | grep section
 section dib=123456
 config logserial on; config logserial; config logserial off
 on
+spell "The quick brown fox jumps over the lazy dog's back, doesn't it?"
+all spelled right
+spell 'Teh speling is wierd' | tr a-z A-Z
+SPELING: SPELLING, SPIELING
+spell recieve occured adress | tr a-z A-Z
+OCCURED: OCCURRED
+spell "NASA, Paris, colour and color: naïve test123 foo_bar"
+all spelled right
+spell Synthos; spell add Synthos; spell Synthos | tr a-z A-Z
+ALL SPELLED RIGHT
+echo ocr-right-$(ocr --test "Read me: 42 cats, (quick) brown-fox!" | grep -c "read right")
+ocr-right-12
+config stickykeys on; config stickykeys; config stickykeys off
+stickykeys = on
+speak --sounds Close button
+K L OW Z | B AH T AX N
+config zoom 300; config zoom; config zoom off
+zoom = 300
+config highcontrast on; config highcontrast; config highcontrast off
+highcontrast = on
 w32ps
 no Windows programs are running
 winhello one 7 > /tmp/w.txt; schedstat | grep -c "switches.*waits"
@@ -1055,6 +1095,8 @@ hello64 | grep sockets
 sockets: SynthOS sockets 127.0.0.1 port 80, select 1 set 1
 hello64 | grep 'window class'
 window class: proc same, extra 16
+hello64 | grep 'raw input'
+raw input: registered 1, sent 2, messages 2, moved 7 -3, button 1, buffer 1 up 1
 hello64u a | grep math
 math 1.4142 0.8415 3.162e+20
 hello64u a | grep sockets
@@ -1288,6 +1330,10 @@ rm /tmp/notes.txt; tar -C /tmp /mnt/hdb/notes.txt.lzma; sha256sum /tmp/notes.txt
 $(sha256sum "$work/tar/proj/notes.txt" | cut -c1-64)
 tar /mnt/hdb/page.html
 not an archive
+tar -t /mnt/hdb/evil.tar | wc -l
+1
+tar -C /tmp/te/a /mnt/hdb/evil.tar; cat /tmp/te/a/ok/inner.txt
+inner ok
 zip /tmp/z.zip /tmp/tc/proj; unzip -l /tmp/z.zip | grep notes
 proj/notes.txt
 unzip -q -d /tmp/zx /tmp/z.zip; sha256sum /tmp/zx/proj/data.bin
@@ -1577,11 +1623,128 @@ sha256sum /mnt/hdcp2/big.bin
 c0ee3d75b5c48bca2bad6910a1425b61759d186b275a800729e9a4e0a1988228
 df | grep hdcp
 /mnt/hdcp2 ntfs
-echo x > /mnt/hdcp2/new.txt
-permission denied
+echo exfat-write-ok | tr a-z A-Z > /mnt/hdcp1/new.txt; cat /mnt/hdcp1/new.txt
+EXFAT-WRITE-OK
+cp /mnt/hdcp1/big.bin /mnt/hdcp1/copy.bin; sha256sum /mnt/hdcp1/copy.bin
+c0ee3d75b5c48bca2bad6910a1425b61759d186b275a800729e9a4e0a1988228  /mnt/hdcp1/copy.bin
+mkdir '/mnt/hdcp1/Holiday Photos From The Summer'; echo x > '/mnt/hdcp1/Holiday Photos From The Summer/a.txt'; ls '/mnt/hdcp1/holiday photos from the summer'
+a.txt
+mv /mnt/hdcp1/new.txt '/mnt/hdcp1/Docs/A much longer name after moving.txt'; cat '/mnt/hdcp1/Docs/A much longer name after moving.txt' | tr -d -
+EXFATWRITEOK
+echo one > /mnt/hdcp1/frag.txt; echo two > /mnt/hdcp1/blocker.txt; cat /mnt/hdcp1/big.bin >> /mnt/hdcp1/frag.txt; sha256sum /mnt/hdcp1/frag.txt
+ceea5241b6e9677d08498dc13060f689c188dbe5b5f4a48f158510924abf6a7a  /mnt/hdcp1/frag.txt
+echo small > /mnt/hdcp1/copy.bin; rm /mnt/hdcp1/blocker.txt; mkdir /mnt/hdcp1/full; echo z > /mnt/hdcp1/full/z; rmdir /mnt/hdcp1/full
+directory not empty
+echo ntfs-write-ok | tr a-z A-Z > /mnt/hdcp2/new.txt; cat /mnt/hdcp2/new.txt
+NTFS-WRITE-OK
+cp /mnt/hdcp2/big.bin /mnt/hdcp2/copy.bin; sha256sum /mnt/hdcp2/copy.bin
+c0ee3d75b5c48bca2bad6910a1425b61759d186b275a800729e9a4e0a1988228  /mnt/hdcp2/copy.bin
+mkdir '/mnt/hdcp2/Holiday Photos'; echo x > '/mnt/hdcp2/Holiday Photos/a.txt'; ls '/mnt/hdcp2/holiday photos'
+a.txt
+mv /mnt/hdcp2/new.txt '/mnt/hdcp2/Docs/A much longer name.txt'; cat '/mnt/hdcp2/Docs/A much longer name.txt' | tr -d -
+NTFSWRITEOK
+mv '/mnt/hdcp2/Long Windows Name.txt' /mnt/hdcp2/short.txt; ls /mnt/hdcp2 | grep -c -i long
+0
+echo one > /mnt/hdcp2/frag.txt; echo two > /mnt/hdcp2/blocker.txt; cat /mnt/hdcp2/big.bin >> /mnt/hdcp2/frag.txt; sha256sum /mnt/hdcp2/frag.txt
+ceea5241b6e9677d08498dc13060f689c188dbe5b5f4a48f158510924abf6a7a  /mnt/hdcp2/frag.txt
+echo small > /mnt/hdcp2/copy.bin; rm /mnt/hdcp2/blocker.txt; mkdir /mnt/hdcp2/full; echo z > /mnt/hdcp2/full/z; rmdir /mnt/hdcp2/full
+directory not empty
+mkdir /mnt/hdcp2/many; cd /mnt/hdcp2/many; echo 1 > 'a file with a long name number 1.txt'; echo 2 > 'a file with a long name number 2.txt'; echo 3 > 'a file with a long name number 3.txt'; echo 4 > 'a file with a long name number 4.txt'; echo 5 > 'a file with a long name number 5.txt'; echo 6 > 'a file with a long name number 6.txt'; echo 7 > 'a file with a long name number 7.txt'; echo 8 > 'a file with a long name number 8.txt'; cd /; ls /mnt/hdcp2/many | wc -l
+       8
+cd /mnt/hdcp2/many; echo 9 > 'a file with a long name number 9.txt'; echo 10 > 'a file with a long name number 10.txt'; echo 11 > 'a file with a long name number 11.txt'; echo 12 > 'a file with a long name number 12.txt'; echo 13 > 'a file with a long name number 13.txt'; echo 14 > 'a file with a long name number 14.txt'; echo 15 > 'a file with a long name number 15.txt'; echo 16 > 'a file with a long name number 16.txt'; cd /; ls /mnt/hdcp2/many | wc -l
+      16
+cd /mnt/hdcp2/many; echo 17 > 'a file with a long name number 17.txt'; echo 18 > 'a file with a long name number 18.txt'; echo 19 > 'a file with a long name number 19.txt'; echo 20 > 'a file with a long name number 20.txt'; echo 21 > 'a file with a long name number 21.txt'; echo 22 > 'a file with a long name number 22.txt'; echo 23 > 'a file with a long name number 23.txt'; echo 24 > 'a file with a long name number 24.txt'; cd /; ls /mnt/hdcp2/many | wc -l
+      24
+cd /mnt/hdcp2/many; echo 25 > 'a file with a long name number 25.txt'; echo 26 > 'a file with a long name number 26.txt'; echo 27 > 'a file with a long name number 27.txt'; echo 28 > 'a file with a long name number 28.txt'; echo 29 > 'a file with a long name number 29.txt'; echo 30 > 'a file with a long name number 30.txt'; echo 31 > 'a file with a long name number 31.txt'; echo 32 > 'a file with a long name number 32.txt'; cd /; ls /mnt/hdcp2/many | wc -l
+      32
+cd /mnt/hdcp2/many; echo 33 > 'a file with a long name number 33.txt'; echo 34 > 'a file with a long name number 34.txt'; echo 35 > 'a file with a long name number 35.txt'; echo 36 > 'a file with a long name number 36.txt'; echo 37 > 'a file with a long name number 37.txt'; echo 38 > 'a file with a long name number 38.txt'; echo 39 > 'a file with a long name number 39.txt'; echo 40 > 'a file with a long name number 40.txt'; cd /; ls /mnt/hdcp2/many | wc -l
+      40
+rm '/mnt/hdcp2/many/a file with a long name number 1.txt' '/mnt/hdcp2/many/a file with a long name number 33.txt'; ls /mnt/hdcp2/many | wc -l
+      38
+rm -r /mnt/hdcp2/many; dmesg | grep 'is written' | tr a-z A-Z; ls /mnt/hdcp2 | grep many
+HDCP2 IS WRITTEN TO (ITS JOURNAL WAS RESET)
+wifi
+wifi: no Wi-Fi adapter SynthOS has a driver for
+wifi simulate; wifi scan | grep Cafe
+channel  11   -63 dBm  open
+wifi scan | grep SynthNet
+channel   6   -42 dBm  WPA2
+wifi connect "Neighbour 5G" whatever123
+does not support yet (WPA3 only
+wifi connect SynthNet short
+a WPA2 password has 8 to 63 characters
+wifi connect SynthNet wrongpassword
+the password for SynthNet is wrong
+wifi connect SynthNet "correct horse"
+connected to SynthNet, channel 6, -42 dBm, WPA2, address 192.168.77.50, group key 1
+ping -c 1 192.168.77.1
+1 received
+wifi simulate rekey; ping -c 1 192.168.77.1 | grep -c '1 received'
+group key 2 (1 new)
+dmesg | grep -c 'answered a broadcast'
+2
+wifi connect "Cafe Guest"; ping -c 1 10.9.0.1 | grep -c '1 received'
+open, address 10.9.0.50
+grep -c 53796e74684e6574 /home/etc/wifi.conf
+1
+grep -c horse /home/etc/wifi.conf | tr 0 N
+N
+wifi disconnect; wifi connect SynthNet
+connected to SynthNet, channel 6
+wifi disconnect; wifi forget SynthNet; wifi connect SynthNet
+SynthNet needs a password
+wifi off; wifi scan; wifi on
+scan: Wi-Fi is off
+vault
+no vault yet: vault create MB
+vault create 4 secretpass > /tmp/v.txt; echo hello vault > /home/Vault/a.txt; cat /home/Vault/a.txt | tr a-z A-Z
+HELLO VAULT
+vault lock; ls /home/Vault
+ls: /home/Vault: no such file or directory
+grep -c 'hello vault' /home/.vault | tr 0 N
+N
+vault unlock wrongpass
+vault: wrong password or recovery key
+vault unlock secretpass; cat /home/Vault/a.txt | tr a-z A-Z
+HELLO VAULT
+vault password secretpass newpass12; vault lock; vault unlock newpass12; vault
+vault: 4 MB, unlocked at /home/Vault
+vault lock; vault unlock --recovery $(grep recovery /tmp/v.txt | cut -d ' ' -f 3 | tr a-f A-F | tr -d -); ls /home/Vault
+a.txt
+vault lock; vault unlock --recovery 00000-11111
+vault: wrong password or recovery key
+crypt format hdd secret12
+this erases everything on hdd; add --yes
+crypt format hdd secret12 --yes > /tmp/c.txt; crypt
+hdd: encrypted, closed (crypt open hdd)
+crypt open hdd secret12; echo inside > /mnt/crypt0/x.txt
+hdd is open as crypt0, mounted at /mnt/crypt0
+crypt close crypt0; ls /mnt | grep -c crypt | tr 0 N
+N
+crypt open hdd --recovery $(grep recovery /tmp/c.txt | cut -d ' ' -f 3); cat /mnt/crypt0/x.txt | tr a-z A-Z
+INSIDE
+crypt password hdd secret12 other123; crypt close hdd; crypt open hdd secret12
+crypt: hdd: wrong password or recovery key
+crypt open hdd other123; cat /mnt/crypt0/x.txt | tr a-z A-Z; crypt close hdd
+INSIDE
+d3d64
+d3d11 level=b000 adapter=SynthOS Graphics modes=1 shaders=1 map=1 samples=2048 left=ff8040 right=0000ff present=-1 get=1 deferred=1 drawn=40ff00 so=1 newer=1 dynamic=1
+audio64
+wasapi: Speakers (SynthOS Audio), flow 0, 1 device, mic no, 48000 Hz 2 ch float, buffer ok, again refused, early refused, full refused, volume 0.5, wakes ok, paced 1, clock 1, after stop kept, s16 ok, mp3 refused, resampled 1
+sys64 | grep dinput
+dinput load=1 create=0 devices=2 kbd=0 acquire=0 state=0 events=0 mouse=0 xinput=1167
 EOF
 else
+    # Direct3D 11, Core Audio and DirectInput for 64-bit programs are in the 64-bit kernel only: here they say so
     sed -i 's/ afd=AFD$/ afd=0/' "$work/cases"
+    cat >> "$work/cases" <<'EOF'
+d3d64
+d3d11 create failed
+audio64
+wasapi: no enumerator
+sys64 | grep dinput
+dinput load=0 create=80004005 devices=0 kbd=80004005 acquire=80004005 state=80004005 events=-1 mouse=80004005 xinput=0
+EOF
 fi
 # an OpenVPN server on the host when the tests run as root with openvpn and a tun device (tests/ovpnserver.sh)
 ovpn=""
@@ -1712,14 +1875,110 @@ call: write_file {"path": "/home/a.txt", "content": "x<y"}
 ai reply 'Ok <tool_call>{"name": "open", "arguments": {"target": "x"}}</tool_call>'
 call: open {"target": "x"}
 EOF
+# mail against an IMAP and SMTP server on the host (tests/mailserver.py)
+mailport=$((30000 + $$ % 9000))
+smbport=$((mailport + 3))
+smbport2=$((mailport + 4))
+cat >> "$work/cases" <<EOF
+mail setup test@example.com secret --imap 10.0.2.2:$mailport --smtp 10.0.2.2:$((mailport + 1)) --plain
+signed in
+mail sync
+INBOX: 4 messages, 4 new, 3 unread
+mail read 3 | grep From: > /tmp/m1.txt; sha256sum /tmp/m1.txt
+d247beef724526024dce8875d0309cc7cff6a48ee7238aa73ccd6c9f2505eb70
+mail read 3 | grep soft > /tmp/m2.txt; sha256sum /tmp/m2.txt
+8598606286be282ad5c0663ebcd97c26bcde9a45a94a7f1a82e0ce3fb758eb7d
+mail read 2 | grep Attached
+Attached: report.pdf
+mail read 2 | grep world
+Hello HTML world
+mail read 1 | grep Windows > /tmp/m3.txt; sha256sum /tmp/m3.txt
+6411f293a123624dcbe4737719b01bf659eda9f205ae8fd1eb6f82d8d16617c3
+mail send test@example.com Ping one two; mail sync
+INBOX: 5 messages, 1 new, 1 unread
+mail read 1 | grep Subject
+Subject: Ping
+mail delete 5; echo lunch-\$(mail list | grep -c Lunch)
+lunch-0
+mail sync Sent
+Sent: 1 messages, 1 new, 0 unread
+events setup http://10.0.2.2:$((mailport + 2))/cal/ test secret
+3 events on the server, 0 changes sent
+events add 2030-01-02 09:00 30 Launch party; events sync
+4 events on the server, 1 changes sent
+events 1500 | grep Launch
+Launch party
+events 1500 | grep -c standup
+3
+events 1500 | grep Year
+New Year, at home
+events 1500 | grep review
+Room 4
+backup setup /mnt/hdb
+backups go to /mnt/hdb/SynthOS Backups
+mkdir -p /home/bk/w; cd /home/bk; echo one > w/a.txt; echo same > b.txt; echo same > c.txt; echo made-\$(ls | grep -c t)
+made-2
+cd; backup only /home/bk; echo only-\$(backup only)
+only-/home/bk
+echo first-\$(backup now | grep -c "2 copied")
+first-1
+backup files latest bk
+-  w/
+echo two > /home/bk/w/a.txt; sleep 1; echo second-\$(backup now | grep -c ", 1 copied")
+second-1
+rm -r /home/bk/w; backup restore 2 bk/w
+1 file restored
+echo a-\$(cat /home/bk/w/a.txt)
+a-one
+backup restore latest bk/w/a.txt --to /tmp; echo b-\$(cat /tmp/a.txt)
+b-two
+echo hist-\$(backup history /home/bk/w/a.txt | grep -c "backup restore")
+hist-2
+cd "/mnt/hdb/SynthOS Backups/snapshots"; pwd
+/mnt/hdb/SynthOS Backups/snapshots
+for n in 2025-01-06-100000 2025-01-07-100000; cp \$(ls | tail -n 1) \$n; end; echo snaps-\$(ls | grep -c 0)
+snaps-4
+for n in 2026-11-01-100000 2026-11-01-120000; cp \$(ls | tail -n 1) \$n; end; echo snaps-\$(ls | grep -c 0)
+snaps-6
+cd; sleep 1; backup now >/dev/null; echo kept-\$(backup list | grep -c 0)
+kept-5
+echo oldest-\$(backup files 5 bk | grep -c txt)
+oldest-2
+smb connect //10.0.2.2:$smbport/public --user alice --password wonderland
+//10.0.2.2:$smbport/public is at /mnt/public
+cat /mnt/public/readme.txt
+hello from the server
+echo top-\$(ls /mnt/public | grep -c -v nothing-like-this)
+top-2
+echo big-\$(sha256sum /mnt/public/Docs/big.bin)
+big-ff41b7e9cc397e9de1484b9ba8bd73b47c1bdfbc363d738bde401789cca5ef56
+echo written > /mnt/public/new.txt; mkdir /mnt/public/Dir2; mv /mnt/public/new.txt /mnt/public/Dir2/n.txt; ls /mnt/public/Dir2
+n.txt
+echo moved-\$(cat /mnt/public/Dir2/n.txt)
+moved-written
+cp /mnt/public/Docs/big.bin /tmp/b.bin; cp /tmp/b.bin /mnt/public/Dir2/c.bin; echo copy-\$(sha256sum /mnt/public/Dir2/c.bin)
+copy-ff41b7e9cc397e9de1484b9ba8bd73b47c1bdfbc363d738bde401789cca5ef56
+rm -r /mnt/public/Dir2; echo gone-\$(ls /mnt/public | grep -c Dir2)
+gone-0
+smb shares //10.0.2.2:$smbport --user alice --password wonderland | grep everyone
+public               disk     Files for everyone
+net use //10.0.2.2:$smbport2/public wrong /user:alice
+the user name or password is wrong
+net use '\\\\10.0.2.2:$smbport2\\public' wonderland '/user:WORKGROUP\alice' /persistent:yes
+//10.0.2.2:$smbport2/public is at /mnt/public-2
+echo two-\$(cat /mnt/public-2/readme.txt); echo drives-\$(smb | grep -c /mnt/public)
+drives-2
+net use /mnt/public-2 /delete; smb disconnect public; echo left-\$(ls /mnt | grep -c public)-\$(smb | grep -c saved)
+left-0-0
+EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|spawn64|sock6|menu64|time64|proc64|sys64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
         "$work/cases" | sed -e 's|^1  /tmp/auto.txt$|  /tmp/auto.txt|' > "$work/cases.native" &&
         mv "$work/cases.native" "$work/cases"
 elif [ "$NO_WIN64" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
         "$work/cases" > "$work/cases.native" && mv "$work/cases.native" "$work/cases"
 fi
 
@@ -1732,7 +1991,13 @@ python3 -I tests/v6peer.py "$v6port" "$((v6port + 1))" >/dev/null 2>&1 &
 v6peer=$!
 python3 -I tests/wgpeer.py "$wgport" >/dev/null 2>&1 &
 v6peer="$v6peer $!"
-timeout 240 "$qemu" -drive format=raw,file="$work/disk.img" -drive format=raw,file="$work/fat.img" $foreign -m 64 \
+python3 -I tests/mailserver.py "$mailport" "$((mailport + 1))" >/dev/null 2>&1 &
+v6peer="$v6peer $!"
+python3 -I tests/davserver.py "$((mailport + 2))" >/dev/null 2>&1 &
+v6peer="$v6peer $!"
+python3 -I tests/smbserver.py "$smbport" >/dev/null 2>&1 &
+v6peer="$v6peer $!"
+timeout 300 "$qemu" -drive format=raw,file="$work/disk.img" -drive format=raw,file="$work/fat.img" $foreign -m 64 \
     -device qemu-xhci,id=usb -device usb-kbd,bus=usb.0 -nic user,model=e1000 -display none -serial stdio \
     -netdev socket,id=v6,udp=127.0.0.1:$v6port,localaddr=127.0.0.1:$((v6port + 1)) \
     -device e1000,netdev=v6,mac=52:54:00:12:34:57 < "$work/input" > "$work/output" 2>&1
@@ -1759,6 +2024,24 @@ done < "$work/cases"
 if command -v mdir >/dev/null && ! mdir -i "$work/fat.img" "::/My Folder" | grep -q "Mixed Case.txt"; then
     fail=$((fail + 1))
     echo "  FAIL  FAT image written by SynthOS is not readable on the host"
+fi
+
+# what SynthOS wrote to the exFAT and NTFS volumes must pass checks as careful as fsck's and chkdsk's
+if [ -n "$foreign" ] && ! python3 -I tests/exfatcheck.py "$work/foreign.img" > "$work/exfat.txt"; then
+    fail=$((fail + 1))
+    echo "  FAIL  the exFAT volume after writing:"
+    cat "$work/exfat.txt"
+fi
+if [ -n "$foreign" ] && ! python3 -I tests/ntfscheck.py "$work/foreign.img" > "$work/ntfs.txt"; then
+    fail=$((fail + 1))
+    echo "  FAIL  the NTFS volume after writing:"
+    cat "$work/ntfs.txt"
+fi
+
+# what was written into the encrypted volume must not be on the disk as it is
+if [ -n "$foreign" ] && grep -q inside "$work/spare.img"; then
+    fail=$((fail + 1))
+    echo "  FAIL  plain text on the encrypted drive"
 fi
 
 if [ "$fail" -ne 0 ]; then

@@ -1,5 +1,6 @@
 #include <synth/codepage.h>
 #include <synth/console.h>
+#include <synth/fmt.h>
 #include <synth/hal.h>
 #include <synth/input.h>
 #include <synth/string.h>
@@ -49,11 +50,11 @@ static HANDLE WINAPI GetStdHandle(DWORD which)
 {
     switch (which) {
     case STD_INPUT:
-        return w32_std_handle(0);
+        return w32_program_std_handle(0);
     case STD_OUTPUT:
-        return w32_std_handle(1);
+        return w32_program_std_handle(1);
     case STD_ERROR:
-        return w32_std_handle(2);
+        return w32_program_std_handle(2);
     default:
         w32_set_error(ERROR_INVALID_HANDLE);
         return INVALID_HANDLE_VALUE;
@@ -121,7 +122,7 @@ static DWORD read_line(char *buf, DWORD n)
     return got < 0 ? 0 : (DWORD)got;
 }
 
-static DWORD read_raw(char *buf, DWORD n)
+DWORD w32_console_read_raw(char *buf, DWORD n)
 {
     DWORD got = 0;
     while (got < n) {
@@ -145,7 +146,7 @@ static BOOL WINAPI ReadConsoleA(HANDLE h, char *buf, DWORD n, DWORD *read, void 
     UNUSED(control);
     UNUSED(h);
     DWORD got = (w32->input_mode & ENABLE_LINE_INPUT) || !stream_is_console(w32->ctx->in) ? read_line(buf, n)
-                                                                                         : read_raw(buf, n);
+                                                                                         : w32_console_read_raw(buf, n);
     if (read)
         *read = got;
     return TRUE;
@@ -162,8 +163,9 @@ static BOOL WINAPI ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *read, void
     return TRUE;
 }
 
-static BOOL WINAPI SetConsoleTextAttribute(HANDLE h, WORD attr)
+static BOOL WINAPI SetConsoleTextAttribute(HANDLE h, DWORD attr_arg)
 {
+    WORD attr = (WORD)attr_arg;
     UNUSED(h);
     w32->console_attr = (uint8_t)attr;
     return TRUE;
@@ -245,23 +247,26 @@ static void fill_cells(DWORD packed, DWORD len, int ch, int attr, DWORD *written
         *written = done;
 }
 
-static BOOL WINAPI FillConsoleOutputCharacterA(HANDLE h, char ch, DWORD len, DWORD at, DWORD *written)
+static BOOL WINAPI FillConsoleOutputCharacterA(HANDLE h, DWORD ch_arg, DWORD len, DWORD at, DWORD *written)
 {
+    char ch = (char)ch_arg;
     if (!require(h, true))
         return FALSE;
     fill_cells(at, len, (uint8_t)ch, -1, written);
     return TRUE;
 }
 
-static BOOL WINAPI FillConsoleOutputCharacterW(HANDLE h, WCHAR ch, DWORD len, DWORD at, DWORD *written)
+static BOOL WINAPI FillConsoleOutputCharacterW(HANDLE h, DWORD ch_arg, DWORD len, DWORD at, DWORD *written)
 {
+    WCHAR ch = (WCHAR)ch_arg;
     char c;
     w32_wide_to_cp(&ch, 1, &c, 1, 1);
     return FillConsoleOutputCharacterA(h, c, len, at, written);
 }
 
-static BOOL WINAPI FillConsoleOutputAttribute(HANDLE h, WORD attr, DWORD len, DWORD at, DWORD *written)
+static BOOL WINAPI FillConsoleOutputAttribute(HANDLE h, DWORD attr_arg, DWORD len, DWORD at, DWORD *written)
 {
+    WORD attr = (WORD)attr_arg;
     if (!require(h, true))
         return FALSE;
     fill_cells(at, len, -1, (uint8_t)attr, written);
@@ -402,6 +407,91 @@ static DWORD WINAPI GetLargestConsoleWindowSize(HANDLE h)
 
 static W32_STATE int pending_key = KEY_NONE;
 
+/* a terminal answers the queries a program writes (device attributes, cursor position, colours) on its input;
+   programs that ask wait for the answer, so the console gives it */
+static W32_STATE char reply[64];
+static W32_STATE uint8_t reply_len, reply_pos;
+static W32_STATE char query[24];
+static W32_STATE uint8_t query_len;
+
+static void answer(const char *s)
+{
+    if (reply_pos >= reply_len)
+        reply_pos = reply_len = 0;
+    size_t n = strlen(s);
+    if (reply_len + n <= sizeof(reply)) {
+        memcpy(reply + reply_len, s, n);
+        reply_len = (uint8_t)(reply_len + n);
+    }
+}
+
+static void query_done(void)
+{
+    char out[24];
+    query[query_len] = 0;
+    if (!strcmp(query, "[c") || !strcmp(query, "[0c"))
+        answer("\x1b[?1;0c");
+    else if (!strcmp(query, "[>c") || !strcmp(query, "[>0c"))
+        answer("\x1b[>0;10;1c");
+    else if (!strcmp(query, "[6n")) {
+        int x, y;
+        con_flush();
+        con_cursor(&x, &y);
+        ksnprintf(out, sizeof(out), "\x1b[%d;%dR", y + 1, x + 1);
+        answer(out);
+    } else if (!strcmp(query, "[5n"))
+        answer("\x1b[0n");
+    else if (!strcmp(query, "]10;?") || !strcmp(query, "]11;?")) {
+        ksnprintf(out, sizeof(out), "\x1b]%s;rgb:%s\x1b\\", query[2] == '0' ? "10" : "11",
+                 query[2] == '0' ? "cccc/cccc/cccc" : "0000/0000/0000");
+        answer(out);
+    }
+    query_len = 0;
+}
+
+size_t w32_console_reply_take(char *buf, size_t n)
+{
+    size_t k = MIN(n, (size_t)(reply_len - reply_pos));
+    memcpy(buf, reply + reply_pos, k);
+    reply_pos = (uint8_t)(reply_pos + k);
+    return k;
+}
+
+void w32_console_scan(const char *s, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == 0x1b) {
+            if (query_len && query[0] == ']')
+                query_done(); /* an OSC ends with ESC \ */
+            query_len = 1;
+            query[0] = 0;
+            continue;
+        }
+        if (!query_len)
+            continue;
+        if (query_len == 1 && !query[0]) {
+            if (c != '[' && c != ']') {
+                query_len = 0;
+                continue;
+            }
+            query[0] = c;
+            continue;
+        }
+        if (query[0] == ']' && c == 7) {
+            query_done();
+            continue;
+        }
+        if (query_len >= sizeof(query) - 1) {
+            query_len = 0;
+            continue;
+        }
+        query[query_len++] = c;
+        if (query[0] == '[' && c >= 0x40 && c <= 0x7e)
+            query_done();
+    }
+}
+
 int w32_console_getkey(bool wait)
 {
     if (pending_key != KEY_NONE) {
@@ -409,6 +499,8 @@ int w32_console_getkey(bool wait)
         pending_key = KEY_NONE;
         return k;
     }
+    if (reply_pos < reply_len)
+        return (uint8_t)reply[reply_pos++];
     for (;;) {
         int key = input_getkey(wait ? 100 : 0);
         if (input_break_pending() || key == KEY_CTRL('c')) {
@@ -422,6 +514,8 @@ int w32_console_getkey(bool wait)
 
 static bool peek_key(void)
 {
+    if (reply_pos < reply_len)
+        return true;
     if (pending_key == KEY_NONE)
         pending_key = w32_console_getkey(false);
     return pending_key != KEY_NONE;

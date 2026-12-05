@@ -335,9 +335,11 @@ static bool wild_match(const char *pat, const char *s)
 }
 
 static DWORD WINAPI NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, void *ctx, struct io_status *iosb,
-                                         uint8_t *out, ULONG size, DWORD cls, BOOL single,
-                                         struct unicode_string *mask, BOOL restart)
+                                         uint8_t *out, ULONG size, DWORD cls, DWORD single_arg,
+                                         struct unicode_string *mask, DWORD restart_arg)
 {
+    uint8_t single = (uint8_t)single_arg;
+    uint8_t restart = (uint8_t)restart_arg;
     UNUSED(ev);
     UNUSED(apc);
     UNUSED(ctx);
@@ -368,14 +370,15 @@ static DWORD WINAPI NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, void *c
     struct vfs_dirent ent;
     bool have = true;
     while (!full && (index < 2 || (have = vfs_readdir(&d, &ent) == 0))) {
-        const char *name;
+        const char *name = index == 0 ? "." : index == 1 ? ".." : ent.name;
+        /* entries handed out by an earlier call, and names the mask leaves out, need no lookup */
+        if (index++ < o->value || !wild_match(pattern, name))
+            continue;
         struct vstat es = {0};
-        if (index < 2) {
-            name = index ? ".." : ".";
+        if (index <= 2) {
             es.type = VN_DIR;
             es.mtime = st.mtime;
         } else {
-            name = ent.name;
             char full_path[PATH_MAX_LEN];
             path_join(o->path, ent.name, full_path, sizeof(full_path));
             if (vfs_stat(full_path, &es) != 0) {
@@ -383,9 +386,8 @@ static DWORD WINAPI NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, void *c
                 es.size = ent.size;
             }
         }
-        if (index++ < o->value || !wild_match(pattern, name))
-            continue;
-        uint32_t n = (uint32_t)strlen(name);
+        WCHAR wide[NAME_MAX_LEN];
+        uint32_t n = (uint32_t)w32_cp_to_wide(name, (int)strlen(name), wide, ARRAY_SIZE(wide), 65001);
         uint32_t len = ((uint32_t)head + n * 2 + 7) & ~7u;
         if (used + (uint32_t)head + n * 2 > size) {
             if (!count) {
@@ -414,8 +416,7 @@ static DWORD WINAPI NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, void *c
             else if (cls == 38)
                 put64(e + 72, es.inode);
         }
-        for (uint32_t i = 0; i < n; i++)
-            ((WCHAR *)(e + head))[i] = (WCHAR)(uint8_t)name[i];
+        memcpy(e + head, wide, n * 2);
         prev = used;
         used += MIN(len, size - used);
         count++;

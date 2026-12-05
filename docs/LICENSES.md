@@ -27,6 +27,7 @@
 | minimp3 | модуль `media` (`kernel/gui/optional/media/minimp3.h`), MP3 | CC0 1.0 | ничего | упомянут в `/system/LICENSES.txt` |
 | stb_vorbis | модуль `media`, Ogg Vorbis | MIT или public domain (на выбор) | при MIT — копирайт и текст лицензии | взят по MIT, текст в `/system/LICENSES.txt` |
 | simplewebp | модуль `media`, WebP (с потерями и без) | BSD 3-clause (код libwebp) + патентная оговорка WebM | копирайт, условия и отказ от гарантий в документации | полный текст в `/system/LICENSES.txt`; в файлах заменены только `#include`, это отмечено в их начале |
+| SCOWL (список слов) | `/system/dict/en.dic`, проверка орфографии | собственная разрешительная (Kevin Atkinson и др.) | копирайт и текст разрешения во всех копиях и в документации | полный файл Copyright SCOWL в `/system/LICENSES.txt`; список упакован `tools/mkdict.py` |
 
 ## Что пользователь скачивает сам
 

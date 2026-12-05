@@ -44,6 +44,14 @@ void hal_debug_write(const char *s, size_t n)
     serial_write(s, n);
 }
 
+static bool debug_claimed;
+
+int hal_debug_getc(void)
+{
+    debug_claimed = true;
+    return serial_getc();
+}
+
 static char net_unknown[128];
 
 /* network controllers that no driver took, for Settings > Network: "8086:15f3 Ethernet" */
@@ -58,6 +66,12 @@ static void unclaimed(const struct pci_device *d, void *ctx)
         return;
     ksnprintf(net_unknown + n, sizeof(net_unknown) - n, "%s%04x:%04x %s", n ? ", " : "", d->vendor, d->device,
               d->subclass == 0x00 ? "Ethernet" : d->subclass == 0x80 ? "Wi-Fi" : "network");
+}
+
+void hal_input_init(void)
+{
+    virtio_input_init();
+    i2c_hid_init();
 }
 
 void hal_net_init(void)
@@ -91,8 +105,11 @@ int hal_key_read(int timeout_ms)
         usb_service();
         if (idle_hook && !hal_in_interrupt())
             idle_hook();
-        int key = keyboard_read();
-        if (key == KEY_NONE)
+        int key = acpi_service();
+        if (key != KEY_NONE)
+            return key;
+        key = keyboard_read();
+        if (key == KEY_NONE && !debug_claimed)
             key = serial_key();
         if (key != KEY_NONE)
             return key;
@@ -105,6 +122,16 @@ int hal_key_read(int timeout_ms)
 int hal_key_modifiers(void)
 {
     return keyboard_modifiers();
+}
+
+int hal_sticky_keys(int set)
+{
+    return keyboard_sticky(set);
+}
+
+void hal_key_inject(int key)
+{
+    keyboard_inject(key);
 }
 
 uint32_t hal_entropy(void)

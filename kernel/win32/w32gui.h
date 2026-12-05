@@ -205,6 +205,7 @@ struct w32_window {
     uint8_t *extra;
     bool visible, enabled, destroyed;
     bool need_paint, erase;
+    bool need_size; /* an overlapped window: WM_SIZE and WM_MOVE wait for the first ShowWindow, as in Windows */
     uint32_t validated;
     struct rect painted;
     struct rect update;
@@ -316,6 +317,8 @@ int w32_popup_choose(const struct menu_item *items, int count, int x, int y);
 void w32_client_origin(struct w32_window *w, int *x, int *y);
 int w32_combo_field_height(struct w32_window *w);
 short w32_get_key_state(int vk);
+bool w32_vk_held(int vk);
+bool w32_program_in_front(void);
 int w32_string_message(struct w32_window *w, UINT msg);
 LRESULT WINAPI w32_listbox_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp);
 LRESULT WINAPI w32_combobox_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -332,6 +335,8 @@ enum { WH_CBT = 5, HCBT_CREATEWND = 3, HCBT_DESTROYWND = 4 };
 LRESULT w32_call_hooks(int id, int code, WPARAM wp, LPARAM lp);
 LRESULT WINAPI w32_mdiclient_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp);
 LRESULT WINAPI w32_scrollbar_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp);
+void w32_draw_arrow(struct canvas *c, struct rect r, int dir, uint32_t color);
+void w32_draw_check(struct canvas *c, struct rect box, uint32_t color);
 LRESULT WINAPI w32_header_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp);
 LRESULT WINAPI w32_toolbar_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp);
 LRESULT WINAPI w32_status_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp);

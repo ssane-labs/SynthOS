@@ -4,6 +4,7 @@
 #include <synth/console.h>
 #include <synth/error.h>
 #include <synth/fmt.h>
+#include <synth/gd.h>
 #include <synth/hal.h>
 #include <synth/heap.h>
 #include <synth/input.h>
@@ -164,6 +165,18 @@ size_t w32_handle_list(struct w32_process *p, uint32_t *out, size_t max)
 HANDLE w32_std_handle(int which)
 {
     return (HANDLE)(uintptr_t)(HANDLE_BASE + (uintptr_t)which * 4);
+}
+
+/* GetStdHandle: a windowed program started without redirection has no standard handles, as on Windows (some
+   programs take a handle there as a sign they run on a console, without windows) */
+HANDLE w32_program_std_handle(int which)
+{
+    if (w32->gui_app && w32->handles[which].type == (enum w32_object_type)(WH_STDIN + which)) {
+        struct stream *s = which == 0 ? w32->ctx->in : which == 1 ? w32->ctx->out : w32->ctx->err;
+        if (!s || s == stream_null() || stream_is_console(s))
+            return NULL;
+    }
+    return w32_std_handle(which);
 }
 
 void w32_object_release(struct w32_object *o)
@@ -327,6 +340,7 @@ void w32_console_write_raw(int kind, const char *s, size_t n)
 {
     struct stream *out = kind == WH_STDERR ? w32->ctx->err : w32->ctx->out;
     if (stream_is_console(out)) {
+        w32_console_scan(s, n);
         uint8_t saved = con_attr();
         con_set_attr(w32->console_attr);
         con_write(s, n);
@@ -374,6 +388,11 @@ long w32_console_read(char *buf, size_t n)
     struct stream *in = w32->ctx->in;
     if (!stream_is_console(in))
         return stream_read(in, buf, n);
+    size_t answered = w32_console_reply_take(buf, n);
+    if (answered)
+        return (long)answered;
+    if (!(w32->input_mode & 0x2)) /* ENABLE_LINE_INPUT off */
+        return (long)w32_console_read_raw(buf, (DWORD)n);
     if (line_pos >= line_len) {
         long got = stream_getline(in, line_buffer, sizeof(line_buffer) - 2);
         if (input_break_pending() && !w32->detached) {
@@ -533,6 +552,8 @@ static void on_tick(uint32_t eip)
         w32_preempt();
     else if (ticks % 2 == 0 && hal_input_pending())
         w32_input_boost();
+    else
+        w32_urgent_turn();
 }
 
 static bool needs_quotes(const char *s)
@@ -545,10 +566,10 @@ static bool needs_quotes(const char *s)
     return false;
 }
 
-/* Chromium's sandbox needs restricted tokens and job objects, its GPU process needs Direct3D: a Chromium-family
-   browser (and Steam's CEF browser, steamwebhelper.exe) started as a browser gets the switches that run it without
-   them. */
-static const char *const chromium_switches[] = {"--no-sandbox", "--test-type", "--in-process-gpu", "--disable-gpu",
+/* Chromium's GPU process needs Direct3D: a Chromium-family browser (and Steam's CEF browser, steamwebhelper.exe)
+   started as a browser gets the switches that keep the GPU work in the browser process. Its sandbox runs as on
+   Windows: restricted and AppContainer tokens, job objects and the broker patching the child's ntdll stubs. */
+static const char *const chromium_switches[] = {"--test-type", "--in-process-gpu", "--disable-gpu",
                                                 "--disable-software-rasterizer", "--no-first-run",
                                                 "--no-default-browser-check"};
 
@@ -572,9 +593,13 @@ static int command_args(struct exec_ctx *ctx, const char **list)
     bool chrome = w32->engine == W32_ENGINE_CHROMIUM;
     bool child = has_arg(ctx, "--type=", 7);
     if (chrome && !child)
-        for (size_t i = 0; i < ARRAY_SIZE(chromium_switches); i++)
+        for (size_t i = 0; i < ARRAY_SIZE(chromium_switches); i++) {
+            /* with "w32d3d11 on" it draws through ANGLE on Direct3D 11 */
+            if (w32_d3d11_chromium() && !strncmp(chromium_switches[i], "--disable-", 10))
+                continue;
             if (!has_arg(ctx, chromium_switches[i], strlen(chromium_switches[i]) + 1))
                 list[n++] = chromium_switches[i];
+        }
     if (chrome && child && !has_arg(ctx, "--ipc-connection-timeout", 24))
         for (size_t i = 0; i < ARRAY_SIZE(chromium_child_switches); i++)
             list[n++] = chromium_child_switches[i];
@@ -887,6 +912,9 @@ static void cleanup(void)
         if (w32->handles[i].type != WH_FREE)
             w32_handle_close((HANDLE)(uintptr_t)(HANDLE_BASE + i * 4));
     w32_registry_flush();
+#ifdef SYNTH_X32
+    w32_d3d_cleanup();
+#endif
     w32_vm_cleanup();
     w32_unload_all();
     vmm_release(w32->arena_base, w32->arena_size);
@@ -895,10 +923,21 @@ static void cleanup(void)
     w32->stack = NULL;
 }
 
+static long read_head(const char *path, uint8_t *head, size_t cap);
+
+static bool gui_subsystem(const char *path)
+{
+    uint8_t head[512];
+    long n = read_head(path, head, sizeof(head));
+    uint32_t pe = n >= 64 ? (uint32_t)head[0x3c] | (uint32_t)head[0x3d] << 8 : 0;
+    return pe && pe + 24 + 70 <= (uint32_t)n && head[pe + 24 + 68] == 2;
+}
+
 static int run(struct exec_ctx *ctx)
 {
     w32->ctx = ctx;
     w32->win64 = image_win64;
+    w32->gui_app = gui_subsystem(ctx->path);
     if (w32->win64 && !arch_long_supported()) {
         ksnprintf(w32->message, sizeof(w32->message), "is a 64-bit program and this processor has no 64-bit mode");
         return 1;
@@ -925,7 +964,7 @@ static int run(struct exec_ctx *ctx)
     w32->engine = w32_browser_engine(ctx->path);
     build_command_line(ctx);
     build_environment(ctx);
-    if (!w32->stack || !build_teb_peb() || (kuser_map(), false) || !w32_threads_start() || (w32->win64 && !w64_setup()))
+    if (!w32->stack || !build_teb_peb() || (kuser_map(), w32_nt_stubs_map(), false) || !w32_threads_start() || (w32->win64 && !w64_setup()))
         return E_NOMEM;
 
     /* the loader reads the pages of cached images it maps, so they have to come in from the start */
@@ -1122,7 +1161,11 @@ void w32_dump_status(void)
     struct w32_process *p = ring;
     if (!p)
         return;
+    struct vmm_space *old = vmm_space_current();
     do {
+        /* names of recent calls can live in the process's own memory */
+        if (p->space && vmm_space_current() != p->space)
+            vmm_space_switch(p->space);
         ksnprintf(line, sizeof(line), "pid %u %s %s: %d live threads%s%s\n", p->child ? p->child->pid : 0,
                   p->main ? p->main->name : "?", p->tag, p->live_threads, p->frozen ? " frozen" : "",
                   p->dead ? " dead" : "");
@@ -1159,6 +1202,8 @@ void w32_dump_status(void)
                 }
             } while ((t = t->next) != p->threads);
     } while ((p = p->ring_next) && p != ring);
+    if (vmm_space_current() != old)
+        vmm_space_switch(old);
     w32_pipe_dump();
 }
 
@@ -1665,8 +1710,9 @@ int w32_start(struct shell *sh, const char *path, int argc, char **argv, const c
         return E_NOSYS;
     uint8_t head[512];
     long n = read_head(path, head, sizeof(head));
-    if (n < 64 || !w32_is_pe(head, (size_t)n) || w32_is_pe64(head, (size_t)n))
+    if (n < 64 || !w32_is_pe(head, (size_t)n) || (w32_is_pe64(head, (size_t)n) && !arch_long_supported()))
         return E_NOEXEC;
+    /* the subsystem field sits at the same offset in the 32-bit and the 64-bit optional header */
     uint32_t pe = (uint32_t)head[0x3c] | (uint32_t)head[0x3d] << 8;
     if (pe + 24 + 70 > (uint32_t)n || head[pe + 24 + 68] != 2)
         return E_NOEXEC;
@@ -1920,6 +1966,38 @@ static int set_headless(struct shell *sh, const char *value)
     w32_headless = !strcmp(value, "on");
     return 0;
 }
+
+int w32_d3d11_for;
+
+/* Chromium draws through ANGLE on our Direct3D 11 when asked to, or by itself when the host's card does the work */
+bool w32_d3d11_chromium(void)
+{
+#ifdef __x86_64__
+    return w32_d3d11_for == 1 || (!w32_d3d11_for && gd_host_gpu());
+#else
+    return w32_d3d11_for == 1; /* no host graphics card here */
+#endif
+}
+
+static void get_d3d11_for(char *buf, size_t cap)
+{
+    str_copy(buf, w32_d3d11_for == 1 ? "on" : w32_d3d11_for == 2 ? "off" : "auto", cap);
+}
+
+static int set_d3d11_for(struct shell *sh, const char *value)
+{
+    UNUSED(sh);
+    int v = !strcmp(value, "auto") ? 0 : !strcmp(value, "on") ? 1 : !strcmp(value, "off") ? 2 : -1;
+    if (v < 0)
+        return E_INVAL;
+    w32_d3d11_for = v;
+    return 0;
+}
+
+static const struct setting s_d3d11 = {"w32d3d11", "auto|on|off",
+                                       "which Windows programs get a Direct3D 11 device (auto: not Chromium's)",
+                                       get_d3d11_for, set_d3d11_for};
+SETTING(s_d3d11);
 
 static const struct setting s_headless = {"w32headless", "on|off",
                                           "let Windows programs create windows without the desktop (headless mode)",

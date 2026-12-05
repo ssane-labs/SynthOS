@@ -65,6 +65,8 @@ static enum icon_id app_icon(const struct store_app *a)
          : !strcmp(a->icon, "weather") ? ICON_WEATHER
          : !strcmp(a->icon, "notes")   ? ICON_NOTES
          : !strcmp(a->icon, "assistant") ? ICON_ASSISTANT
+         : !strcmp(a->icon, "mail")    ? ICON_MAIL
+         : !strcmp(a->icon, "calendar") ? ICON_CALENDAR
                                        : ICON_APP;
 }
 

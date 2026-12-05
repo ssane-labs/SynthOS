@@ -67,6 +67,9 @@ struct usb_device {
 };
 
 typedef void (*usb_complete)(struct usb_device *dev, void *ctx, const uint8_t *data, int length);
+/* an isochronous stream's packets, called as each one is due (in the timer's interrupt): an OUT packet is filled
+   (`length` is room, the bytes to send are returned), an IN one is handed over (`length` bytes came) */
+typedef int (*usb_iso)(void *ctx, uint8_t *packet, int length);
 
 struct usb_host_ops {
     int (*address)(struct usb_device *dev);
@@ -78,6 +81,9 @@ struct usb_host_ops {
     int (*clear_halt)(struct usb_device *dev, uint8_t endpoint);
     void (*release)(struct usb_device *dev);
     void (*service)(struct usb_host *host);
+    /* isochronous streams (64-bit kernel, xHCI): an endpoint of an alternate setting already selected */
+    int (*iso_start)(struct usb_device *dev, const struct usb_endpoint *e, usb_iso packet, void *ctx);
+    void (*iso_stop)(struct usb_device *dev, const struct usb_endpoint *e);
 };
 
 struct usb_host {
@@ -102,7 +108,7 @@ void usb_port_changed(void);
 void usb_poll_register(void (*poll)(void));
 void usb_host_register(struct usb_host *host);
 
-extern const struct usb_driver usb_hub_driver, usb_hid_driver, usb_storage_driver;
+extern const struct usb_driver usb_hub_driver, usb_hid_driver, usb_storage_driver, usb_audio_driver;
 
 void xhci_init(void);
 void usb_init(void);

@@ -89,7 +89,7 @@ static void send_dhcp(struct net_iface *ifc, struct lease *l, uint8_t type)
     wr16(p + 6, 0);
     uint16_t sum = net_checksum(p, length + 8, net_pseudo_sum(0, 0xffffffffu, IP_UDP, (uint16_t)(length + 8)));
     wr16(p + 6, sum ? sum : 0xffff);
-    ip_send(0, 0xffffffffu, IP_UDP, p, length + 8);
+    ip_send_via(ifc, 0, 0xffffffffu, IP_UDP, p, length + 8);
 }
 
 void net_dhcp_start(struct net_iface *ifc)

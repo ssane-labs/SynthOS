@@ -217,14 +217,16 @@ static HANDLE WINAPI FindResourceW(HANDLE module, LPCWSTR name, LPCWSTR type)
     return (HANDLE)e;
 }
 
-static HANDLE WINAPI FindResourceExA(HANDLE module, LPCSTR type, LPCSTR name, WORD lang)
+static HANDLE WINAPI FindResourceExA(HANDLE module, LPCSTR type, LPCSTR name, DWORD lang_arg)
 {
+    WORD lang = (WORD)lang_arg;
     UNUSED(lang);
     return FindResourceA(module, name, type);
 }
 
-static HANDLE WINAPI FindResourceExW(HANDLE module, LPCWSTR type, LPCWSTR name, WORD lang)
+static HANDLE WINAPI FindResourceExW(HANDLE module, LPCWSTR type, LPCWSTR name, DWORD lang_arg)
 {
+    WORD lang = (WORD)lang_arg;
     UNUSED(lang);
     return FindResourceW(module, name, type);
 }

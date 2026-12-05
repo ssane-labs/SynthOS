@@ -801,6 +801,7 @@ static void tick(void)
     gui_complete_ask = complete_ask; /* Tab completion in every text field */
     complete_tick();
     voice_tick();
+    dictate_tick();
     talk_follow();
     talk_tick();
     orb_tick();

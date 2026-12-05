@@ -447,6 +447,9 @@ static void frame(struct ui *ui, void *data)
         const struct line *l = &s->lines[i];
         bool title = i == 0 || (i > 0 && s->lines[0].start + s->lines[0].len == l->start && s->text[l->start - 1] != '\n');
         gfx_text_n(&clip, area.x, ly, title ? &font_bold : f, s->text + l->start, (size_t)l->len, style.text);
+        bool here = i == cl && ui->win == wm_focused();
+        gui_spell_marks(&clip, area.x, ly, title ? &font_bold : f, s->text + l->start, (size_t)l->len,
+                        here ? (size_t)(s->cursor - l->start) : (size_t)-1);
     }
     if (ui->win == wm_focused()) {
         const struct line *l = &s->lines[cl];

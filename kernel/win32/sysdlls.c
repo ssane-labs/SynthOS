@@ -1245,14 +1245,16 @@ static struct safearray *sa_create(uint16_t vt, UINT dims, const int32_t *bounds
     return sa;
 }
 
-static struct safearray *WINAPI SafeArrayCreateVector(uint16_t vt, int32_t lower, uint32_t count)
+static struct safearray *WINAPI SafeArrayCreateVector(DWORD vt_arg, int32_t lower, uint32_t count)
 {
+    uint16_t vt = (uint16_t)vt_arg;
     int32_t b[2] = {(int32_t)count, lower};
     return sa_create(vt, 1, b);
 }
 
-static struct safearray *WINAPI SafeArrayCreate(uint16_t vt, UINT dims, const int32_t *bounds)
+static struct safearray *WINAPI SafeArrayCreate(DWORD vt_arg, UINT dims, const int32_t *bounds)
 {
+    uint16_t vt = (uint16_t)vt_arg;
     return bounds ? sa_create(vt, dims, bounds) : NULL;
 }
 
@@ -1441,8 +1443,11 @@ static uint32_t WINAPI SafeArrayPutElement(struct safearray *sa, const int32_t *
     return 0;
 }
 
-static uint32_t WINAPI LoadRegTypeLib(const void *guid, uint16_t major, uint16_t minor, DWORD lcid, void **out)
+static uint32_t WINAPI LoadRegTypeLib(const void *guid, DWORD major_arg, DWORD minor_arg, DWORD lcid,
+                                      void **out)
 {
+    uint16_t major = (uint16_t)major_arg;
+    uint16_t minor = (uint16_t)minor_arg;
     UNUSED(guid);
     UNUSED(major);
     UNUSED(minor);

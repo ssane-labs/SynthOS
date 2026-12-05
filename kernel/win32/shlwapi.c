@@ -807,8 +807,11 @@ static WORD hls_value(int m1, int m2, int hue)
     return (WORD)((m1 * 255 + 120) / 240);
 }
 
-static DWORD WINAPI ColorHLSToRGB(WORD hue, WORD lum, WORD sat)
+static DWORD WINAPI ColorHLSToRGB(DWORD hue_arg, DWORD lum_arg, DWORD sat_arg)
 {
+    WORD hue = (WORD)hue_arg;
+    WORD lum = (WORD)lum_arg;
+    WORD sat = (WORD)sat_arg;
     if (!sat) {
         DWORD g = (DWORD)(lum * 255 + 120) / 240;
         return g | g << 8 | g << 16;
@@ -917,32 +920,36 @@ static WCHAR *WINAPI StrStrW(const WCHAR *s, const WCHAR *find)
     return NULL;
 }
 
-static WCHAR *WINAPI StrChrW(const WCHAR *s, WCHAR c)
+static WCHAR *WINAPI StrChrW(const WCHAR *s, DWORD c_arg)
 {
+    WCHAR c = (WCHAR)c_arg;
     for (; s && *s; s++)
         if (*s == c)
             return (WCHAR *)s;
     return NULL;
 }
 
-static WCHAR *WINAPI StrChrIW(const WCHAR *s, WCHAR c)
+static WCHAR *WINAPI StrChrIW(const WCHAR *s, DWORD c_arg)
 {
+    WCHAR c = (WCHAR)c_arg;
     for (; s && *s; s++)
         if (lower(*s) == lower(c))
             return (WCHAR *)s;
     return NULL;
 }
 
-static char *WINAPI StrChrA(const char *s, WORD c)
+static char *WINAPI StrChrA(const char *s, DWORD c_arg)
 {
+    WORD c = (WORD)c_arg;
     for (; s && *s; s++)
         if ((uint8_t)*s == c)
             return (char *)s;
     return NULL;
 }
 
-static WCHAR *WINAPI StrRChrW(const WCHAR *s, const WCHAR *end, WCHAR c)
+static WCHAR *WINAPI StrRChrW(const WCHAR *s, const WCHAR *end, DWORD c_arg)
 {
+    WCHAR c = (WCHAR)c_arg;
     const WCHAR *found = NULL;
     for (; s && *s && (!end || s < end); s++)
         if (*s == c)
@@ -950,8 +957,9 @@ static WCHAR *WINAPI StrRChrW(const WCHAR *s, const WCHAR *end, WCHAR c)
     return (WCHAR *)found;
 }
 
-static char *WINAPI StrRChrA(const char *s, const char *end, WORD c)
+static char *WINAPI StrRChrA(const char *s, const char *end, DWORD c_arg)
 {
+    WORD c = (WORD)c_arg;
     const char *found = NULL;
     for (; s && *s && (!end || s < end); s++)
         if ((uint8_t)*s == c)
@@ -1099,8 +1107,9 @@ static BOOL WINAPI StrTrimA(char *s, const char *chars)
     return TRUE;
 }
 
-static char *WINAPI StrChrIA(const char *s, WORD c)
+static char *WINAPI StrChrIA(const char *s, DWORD c_arg)
 {
+    WORD c = (WORD)c_arg;
     for (; s && *s; s++)
         if (lower_a(*s) == lower_a((char)c))
             return (char *)s;
@@ -1388,8 +1397,9 @@ static WCHAR *WINAPI StrFormatKBSizeW(uint64_t bytes, WCHAR *out, UINT cap)
 
 enum { GCT_LFNCHAR = 1, GCT_SHORTCHAR = 2, GCT_WILD = 4, GCT_SEPARATOR = 8 };
 
-static UINT WINAPI PathGetCharTypeW(WCHAR c)
+static UINT WINAPI PathGetCharTypeW(DWORD c_arg)
 {
+    WCHAR c = (WCHAR)c_arg;
     if (c < 32 || c == '"' || c == '<' || c == '>' || c == '|')
         return 0;
     if (c == '*' || c == '?')
@@ -1541,13 +1551,48 @@ static BOOL WINAPI PathIsContentTypeW(const WCHAR *path, const WCHAR *type)
     return FALSE;
 }
 
+/* "@module,-id" names a string resource of that module (from a data load); any other text stands for itself
+ */
+static DWORD WINAPI SHLoadIndirectString(const WCHAR *src, WCHAR *out, DWORD cap, void **reserved)
+{
+    UNUSED(reserved);
+    if (!src || !out || !cap)
+        return 0x80070057u;
+    if (src[0] != '@') {
+        size_t n = MIN(w32_wcslen(src), (size_t)cap - 1);
+        memmove(out, src, n * 2);
+        out[n] = 0;
+        return S_OK;
+    }
+    WCHAR path[260];
+    size_t n = 0;
+    for (const WCHAR *p = src + 1; *p && *p != ',' && n < 259; p++)
+        path[n++] = *p;
+    path[n] = 0;
+    const WCHAR *comma = src + 1 + n;
+    long id = 0;
+    for (const WCHAR *p = comma + (*comma == ',') + (comma[*comma == ','] == '-'); *p >= '0' && *p <= '9';
+         p++)
+        id = id * 10 + (*p - '0');
+    typedef HANDLE WINAPI (*load_fn)(const WCHAR *, HANDLE, DWORD);
+    typedef int WINAPI (*string_fn)(HANDLE, UINT, WCHAR *, int);
+    load_fn load = (load_fn)w32_builtin_lookup("kernel32.dll", "LoadLibraryExW");
+    string_fn str = (string_fn)w32_builtin_lookup("user32.dll", "LoadStringW");
+    HANDLE m = load && str && *comma ? load(path, NULL, 2) : NULL;
+    if (!m || str(m, (UINT)id, out, (int)cap) <= 0)
+        return 0x80004005u;
+    return S_OK;
+}
+
 static const struct w32_export shlwapi_exports[] = {
     W32_FN(StrFormatKBSizeA),
     W32_FN(StrFormatKBSizeW),
     W32_FN(UrlCanonicalizeW),
     W32_FN(PathFindFileNameW),
     W32_FN(PathFindExtensionW),
-    W32_FN(PathRemoveExtensionW), W32_FN(PathRenameExtensionW), W32_FN(PathRenameExtensionA),
+    W32_FN(PathRemoveExtensionW),
+    W32_FN(PathRenameExtensionW),
+    W32_FN(PathRenameExtensionA),
     W32_FN(PathRemoveFileSpecW),
     W32_FN(PathStripPathW),
     W32_FN(PathAddBackslashW),
@@ -1557,7 +1602,8 @@ static const struct w32_export shlwapi_exports[] = {
     W32_FN(PathFileExistsW),
     W32_FN(PathMatchSpecW),
     W32_FN(StrCmpNIW),
-    W32_FN(StrCmpIW), W32_FN(StrCmpLogicalW),
+    W32_FN(StrCmpIW),
+    W32_FN(StrCmpLogicalW),
     W32_FN(StrStrIW),
     W32_FN(AssocQueryStringW),
     W32_FN(AssocQueryStringA),
@@ -1580,8 +1626,14 @@ static const struct w32_export shlwapi_exports[] = {
     W32_FN(PathRemoveBackslashW),
     W32_FN(PathRemoveBlanksW),
     W32_FN(PathSkipRootW),
-    W32_FN(PathCompactPathExW), W32_FN(PathCompactPathW), W32_FN(PathGetCharTypeW), W32_FN(PathGetCharTypeA),
-    W32_FN(UrlIsW), W32_FN(UrlIsA), W32_FN(PathCreateFromUrlW), W32_FN(PathIsContentTypeW),
+    W32_FN(PathCompactPathExW),
+    W32_FN(PathCompactPathW),
+    W32_FN(PathGetCharTypeW),
+    W32_FN(PathGetCharTypeA),
+    W32_FN(UrlIsW),
+    W32_FN(UrlIsA),
+    W32_FN(PathCreateFromUrlW),
+    W32_FN(PathIsContentTypeW),
     W32_FN(PathFindFileNameA),
     W32_FN(PathFindExtensionA),
     W32_FN(PathIsRelativeA),
@@ -1645,9 +1697,14 @@ static const struct w32_export shlwapi_exports[] = {
     W32_FN(PathQuoteSpacesA),
     W32_FN(PathUnquoteSpacesA),
     W32_FN(PathRemoveBlanksA),
+    W32_FN(SHLoadIndirectString),
 };
 
-static const char *const shlwapi_ordinals[438] = {[12] = "SHCreateMemStream", [176] = "IUnknown_QueryService", [219] = "QISearch", [437] = "IsOS"};
+static const char *const shlwapi_ordinals[488] = {[12] = "SHCreateMemStream",
+                                                  [176] = "IUnknown_QueryService",
+                                                  [219] = "QISearch",
+                                                  [437] = "IsOS",
+                                                  [487] = "SHLoadIndirectString"};
 
 W32_EXPORTS(shlwapi_module, "shlwapi.dll", shlwapi_exports, .ordinals = shlwapi_ordinals,
             .ordinal_count = ARRAY_SIZE(shlwapi_ordinals));

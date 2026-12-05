@@ -115,6 +115,7 @@ enum {
 struct lv_col {
     char *text;
     int width, fmt, image;
+    uint64_t param; /* HDITEM lParam */
 };
 
 struct lv_item {
@@ -297,6 +298,16 @@ static bool owner_data(struct w32_window *w)
     return w->style & LVS_OWNERDATA;
 }
 
+/* whether the parent takes notifications in UTF-16 (WM_NOTIFYFORMAT) */
+static bool wide_notify(struct w32_window *w, struct lv *s)
+{
+    if (!s->notify_wide && w->parent) {
+        LRESULT f = w32_send(w->parent, 0x55, (WPARAM)(uintptr_t)w, 3);
+        s->notify_wide = f == 2 || (f != 1 && w->parent->unicode) ? 1 : -1;
+    }
+    return s->notify_wide > 0;
+}
+
 /* the text of one cell, asking the parent when it is a callback */
 static const char *cell_text(struct w32_window *w, struct lv *s, int i, int sub, char *buf, size_t cap, int *image)
 {
@@ -307,11 +318,7 @@ static const char *cell_text(struct w32_window *w, struct lv *s, int i, int sub,
         *image = it->image;
     if (!ask_text && !ask_image)
         return t ? t : "";
-    if (!s->notify_wide && w->parent) {
-        LRESULT f = w32_send(w->parent, 0x55, (WPARAM)(uintptr_t)w, 3);
-        s->notify_wide = f == 2 || (f != 1 && w->parent->unicode) ? 1 : -1;
-    }
-    bool wide = s->notify_wide > 0;
+    bool wide = wide_notify(w, s);
     uint8_t *nm = nm_new(w, wide ? LVN_GETDISPINFOW : LVN_GETDISPINFOA, 64 + cap * 2);
     if (!nm)
         return "";
@@ -626,7 +633,7 @@ static LRESULT insert_col(struct w32_window *w, struct lv *s, int at, const uint
     if (s->cols)
         memcpy(cols, s->cols, sizeof(*cols) * (size_t)s->ncols);
     memmove(cols + at + 1, cols + at, sizeof(*cols) * (size_t)(s->ncols - at));
-    cols[at] = (struct lv_col){NULL, 80, 0, -1};
+    cols[at] = (struct lv_col){NULL, 80, 0, -1, 0};
     apply_col(&cols[at], p, wide);
     w32_free(s->cols);
     s->cols = cols;
@@ -680,6 +687,26 @@ static void draw_image(HANDLE list, int index, HANDLE dc, int x, int y)
         draw(list, index, dc, x, y, 1);
 }
 
+/* the column titles along the top hh pixels: of a report list view, or of a header control on its own */
+static void paint_head(struct w32_window *w, struct lv *s, struct w32_paint *p, int hh)
+{
+    struct rect clip = p->c->clip;
+    gfx_fill(p->c, (struct rect){p->r.x, p->r.y, p->r.w, hh}, style.window);
+    gfx_fill(p->c, (struct rect){p->r.x, p->r.y + hh - 1, p->r.w, 1}, style.separator);
+    for (int c = 0; c < s->ncols; c++) {
+        struct rect cell = {p->r.x + col_x(s, c), p->r.y, s->cols[c].width, hh};
+        p->c->clip = rect_intersect(clip, cell);
+        int fmt = s->cols[c].fmt & 3;
+        gfx_text_box(p->c, (struct rect){cell.x + 6, cell.y, cell.w - 12, hh}, w32_ctl_font(w),
+                     s->cols[c].text ? s->cols[c].text : "", style.secondary,
+                     fmt == 1   ? ALIGN_RIGHT
+                     : fmt == 2 ? ALIGN_CENTER
+                                : ALIGN_LEFT);
+        p->c->clip = clip;
+        gfx_fill(p->c, (struct rect){cell.x + cell.w - 1, cell.y + 4, 1, hh - 8}, style.separator);
+    }
+}
+
 static void paint(struct w32_window *w, struct lv *s)
 {
     struct w32_paint p;
@@ -715,7 +742,7 @@ static void paint(struct w32_window *w, struct lv *s)
                     gfx_round(p.c, box, 3, style.control);
                     gfx_round_frame(p.c, box, 3, style.control_border);
                     if ((s->items[i].state >> 12 & 15) == 2)
-                        gfx_text_box(p.c, box, &font_bold, "v", style.text, ALIGN_CENTER);
+                        w32_draw_check(p.c, box, style.text);
                     tx += 18;
                 }
                 HANDLE il = s->images[s->view == 0 ? 0 : 1];
@@ -733,20 +760,8 @@ static void paint(struct w32_window *w, struct lv *s)
             gfx_fill(p.c, (struct rect){p.r.x, row.y + rh - 1, p.r.w, 1}, style.separator);
     }
     p.c->clip = clip;
-    if (hh) {
-        struct rect head = {p.r.x, p.r.y, p.r.w, hh};
-        gfx_fill(p.c, head, style.window);
-        gfx_fill(p.c, (struct rect){head.x, head.y + hh - 1, head.w, 1}, style.separator);
-        for (int c = 0; c < s->ncols; c++) {
-            struct rect cell = {p.r.x + col_x(s, c), p.r.y, s->cols[c].width, hh};
-            p.c->clip = rect_intersect(clip, cell);
-            int fmt = s->cols[c].fmt & 3;
-            gfx_text_box(p.c, (struct rect){cell.x + 6, cell.y, cell.w - 12, hh}, f, s->cols[c].text ? s->cols[c].text : "",
-                         style.secondary, fmt == 1 ? ALIGN_RIGHT : fmt == 2 ? ALIGN_CENTER : ALIGN_LEFT);
-            p.c->clip = clip;
-            gfx_fill(p.c, (struct rect){cell.x + cell.w - 1, cell.y + 4, 1, hh - 8}, style.separator);
-        }
-    }
+    if (hh)
+        paint_head(w, s, &p, hh);
     int rows = page_rows(w, s);
     if (s->count > rows) {
         int track = w->rect.h - hh, knob = MAX(12, track * rows / s->count);
@@ -931,9 +946,27 @@ static LRESULT text_width(struct w32_window *w, uintptr_t text, bool wide)
 }
 
 /* SysHeader32 of a report list view: a hidden child that answers HDM_* from the list's columns */
-enum { HDM_GETITEMCOUNT = 0x1200, HDM_GETITEMA = 0x1203, HDM_SETITEMA = 0x1204, HDM_LAYOUT = 0x1205,
-       HDM_GETITEMRECT = 0x1207, HDM_GETITEMW = 0x120b, HDM_SETITEMW = 0x120c, HDM_GETORDERARRAY = 0x1211,
-       HDM_SETORDERARRAY = 0x1212, HDI_WIDTH = 1, HDI_TEXT = 2, HDI_FORMAT = 4, HDI_ORDER = 0x80 };
+enum {
+    HDM_GETITEMCOUNT = 0x1200,
+    HDM_INSERTITEMA = 0x1201,
+    HDM_DELETEITEM = 0x1202,
+    HDM_INSERTITEMW = 0x120a,
+    HDM_ORDERTOINDEX = 0x120f,
+    HDM_GETITEMA = 0x1203,
+    HDM_SETITEMA = 0x1204,
+    HDM_LAYOUT = 0x1205,
+    HDM_GETITEMRECT = 0x1207,
+    HDM_GETITEMW = 0x120b,
+    HDM_SETITEMW = 0x120c,
+    HDM_GETORDERARRAY = 0x1211,
+    HDM_SETORDERARRAY = 0x1212,
+    HDI_WIDTH = 1,
+    HDI_TEXT = 2,
+    HDI_FORMAT = 4,
+    HDI_LPARAM = 8,
+    HDI_IMAGE = 0x20,
+    HDI_ORDER = 0x80
+};
 
 static void header_item(struct lv_col *c, int i, uint8_t *p, bool wide, bool set)
 {
@@ -945,6 +978,12 @@ static void header_item(struct lv_col *c, int i, uint8_t *p, bool wide, bool set
             c->width = MAX(0, get32(p + 4));
         if (mask & HDI_FORMAT)
             c->fmt = get32(p + (x64 ? 28 : 20)) & 3;
+        if (mask & HDI_LPARAM) {
+            c->param = 0;
+            memcpy(&c->param, p + (x64 ? 32 : 24), (size_t)ptr_size());
+        }
+        if (mask & HDI_IMAGE)
+            c->image = get32(p + (x64 ? 40 : 28));
         if (mask & HDI_TEXT) {
             char *t = dup_text(get_ptr(p + 8), wide);
             if (t != CALLBACK_TEXT) {
@@ -960,6 +999,10 @@ static void header_item(struct lv_col *c, int i, uint8_t *p, bool wide, bool set
         int fmt = (c->fmt & 3) | 0x4000;
         memcpy(p + (x64 ? 28 : 20), &fmt, 4);
     }
+    if (mask & HDI_LPARAM)
+        memcpy(p + (x64 ? 32 : 24), &c->param, (size_t)ptr_size());
+    if (mask & HDI_IMAGE)
+        memcpy(p + (x64 ? 40 : 28), &c->image, 4);
     if (mask & HDI_ORDER)
         memcpy(p + (x64 ? 44 : 32), &i, 4);
     uintptr_t out = get_ptr(p + 8);
@@ -975,12 +1018,123 @@ static void header_item(struct lv_col *c, int i, uint8_t *p, bool wide, bool set
     }
 }
 
+/* NMHEADER: the item, the mouse button and an HDITEM giving the item's width */
+static LRESULT header_notify(struct w32_window *w, struct lv *s, int code, int i)
+{
+    bool wide = wide_notify(w, s);
+    uint8_t *nm = nm_new(w, code - (wide ? 20 : 0), 96);
+    if (!nm)
+        return 0;
+    uint8_t *item = nm + 56;
+    memcpy(nm + hdr_size(), &i, 4);
+    put_ptr(nm + hdr_size() + 8, (uintptr_t)item);
+    item[0] = HDI_WIDTH;
+    memcpy(item + 4, &s->cols[i].width, 4);
+    return nm_send(w, nm);
+}
+
+/* a header control on its own (a tree list's): its items, painting, clicks and dragged dividers */
+static LRESULT own_header(struct w32_window *w, struct lv *s, UINT msg, WPARAM wp, LPARAM lp)
+{
+    uint8_t *ptr = (uint8_t *)(uintptr_t)(uint32_t)lp;
+    int i = (int)wp, x = (int16_t)lp;
+    switch (msg) {
+    case HDM_INSERTITEMA:
+    case HDM_INSERTITEMW: {
+        struct lv_col *cols = ptr ? w32_zalloc(sizeof(*cols) * (size_t)(s->ncols + 1)) : NULL;
+        if (!cols)
+            return -1;
+        i = i < 0 || i > s->ncols ? s->ncols : i;
+        if (s->cols)
+            memcpy(cols, s->cols, sizeof(*cols) * (size_t)s->ncols);
+        memmove(cols + i + 1, cols + i, sizeof(*cols) * (size_t)(s->ncols - i));
+        cols[i] = (struct lv_col){NULL, 80, 0, -1, 0};
+        header_item(&cols[i], i, ptr, msg == HDM_INSERTITEMW, true);
+        w32_free(s->cols);
+        s->cols = cols;
+        s->ncols++;
+        break;
+    }
+    case HDM_DELETEITEM:
+        if (i < 0 || i >= s->ncols)
+            return FALSE;
+        w32_free(s->cols[i].text);
+        memmove(s->cols + i, s->cols + i + 1, sizeof(*s->cols) * (size_t)(--s->ncols - i));
+        break;
+    case HDM_LAYOUT: {
+        /* HDLAYOUT {RECT *, WINDOWPOS *}: the header takes the top of the rectangle */
+        RECT *r = ptr ? (RECT *)(uintptr_t)get_ptr(ptr) : NULL;
+        uint8_t *pos = ptr ? (uint8_t *)(uintptr_t)get_ptr(ptr + ptr_size()) : NULL;
+        if (!r || !pos)
+            return FALSE;
+        int hh = w32_ctl_font(w)->height + 8, at = 2 * ptr_size(),
+            v[4] = {r->left, r->top, r->right - r->left, hh};
+        memset(pos, 0, (size_t)at);
+        memcpy(pos + at, v, 16);
+        r->top += hh;
+        return TRUE;
+    }
+    case WM_PAINT: {
+        struct w32_paint p;
+        if (w32_ctl_begin(w, &p, 0)) {
+            paint_head(w, s, &p, w->rect.h);
+            w32_ctl_end(w, &p);
+        }
+        return 0;
+    }
+    case WM_LBUTTONDOWN:
+        for (int c = 0; c < s->ncols; c++)
+            if (x >= col_x(s, c + 1) - 4 && x <= col_x(s, c + 1) + 4) {
+                s->resize = c;
+                s->resize_x = col_x(s, c);
+                w32_set_capture_internal(w);
+                return 0;
+            }
+        for (int c = 0; c < s->ncols; c++)
+            if (x >= col_x(s, c) && x < col_x(s, c + 1))
+                header_notify(w, s, -302, c);
+        return 0;
+    case WM_MOUSEMOVE:
+        if (s->resize < 0)
+            return 0;
+        s->cols[s->resize].width = MAX(8, x - s->resize_x);
+        header_notify(w, s, -301, s->resize);
+        break;
+    case WM_LBUTTONUP_:
+        if (s->resize >= 0) {
+            header_notify(w, s, -307, s->resize);
+            s->resize = -1;
+            w32_set_capture_internal(NULL);
+        }
+        return 0;
+    case WM_NCDESTROY_:
+        for (int c = 0; c < s->ncols; c++)
+            w32_free(s->cols[c].text);
+        w32_free(s->cols);
+        w32_free(s);
+        w->list = NULL;
+        return w32_def_window_proc(w, msg, wp, lp);
+    default:
+        return -2;
+    }
+    w32_invalidate(w, NULL, true);
+    return msg == HDM_INSERTITEMA || msg == HDM_INSERTITEMW ? i : TRUE;
+}
+
 LRESULT WINAPI w32_header_proc(HANDLE h, UINT msg, WPARAM wp, LPARAM lp)
 {
     struct w32_window *w = w32_win(h), *list = w ? w->parent : NULL;
     struct lv *s = list && list->list && ((struct lv *)list->list)->header == h ? list->list : NULL;
-    if (!s)
-        return w ? w32_def_window_proc(h, msg, wp, lp) : 0;
+    if (!w)
+        return 0;
+    if (!s) {
+        if (!(s = lv_of(w)))
+            return w32_def_window_proc(h, msg, wp, lp);
+        LRESULT r = own_header(w, s, msg, wp, lp);
+        if (r != -2)
+            return r;
+        list = w;
+    }
     uint8_t *ptr = (uint8_t *)(uintptr_t)(uint32_t)lp;
     int i = (int)wp;
     bool valid = i >= 0 && i < s->ncols;
@@ -1002,8 +1156,10 @@ LRESULT WINAPI w32_header_proc(HANDLE h, UINT msg, WPARAM wp, LPARAM lp)
     case HDM_GETITEMRECT:
         if (!valid || !ptr)
             return FALSE;
-        *(RECT *)ptr = (RECT){col_x(s, i) - s->xoff, 0, col_x(s, i) - s->xoff + s->cols[i].width, head_h(list, s)};
+        *(RECT *)ptr = (RECT){col_x(s, i), 0, col_x(s, i) + s->cols[i].width, w->rect.h};
         return TRUE;
+    case HDM_ORDERTOINDEX:
+        return i;
     case HDM_GETORDERARRAY:
         for (int k = 0; ptr && k < i && k < s->ncols; k++)
             memcpy(ptr + k * 4, &k, 4);

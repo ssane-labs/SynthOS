@@ -70,11 +70,6 @@ static uint64_t done(uint64_t handle_at, uint32_t h, uint64_t iosb_at, const uin
     return w64_sx(r);
 }
 
-static uint64_t h_not_supported(uint64_t *a, const uint64_t *f, void *t)
-{
-    return 0xc00000bbu; /* STATUS_NOT_SUPPORTED */
-}
-
 /* the object name of OBJECT_ATTRIBUTES starts with prefix (ASCII) */
 static bool named(uint64_t attr, const char *prefix)
 {
@@ -148,6 +143,17 @@ static uint64_t h_open_file(uint64_t *a, const uint64_t *f, void *t)
     struct attr32 at;
     uint32_t h = 0, io[2] = {0, 0};
     uint32_t r = (uint32_t)T32(t, U(&h), (uint32_t)a[1], attr_to32(a[2], &at), U(io), (uint32_t)a[4], (uint32_t)a[5]);
+    return done(a[0], h, a[3], io, r);
+}
+
+/* NtCreateNamedPipeFile: 14 arguments, the attributes, status block and timeout in 64-bit layout */
+static uint64_t h_create_pipe(uint64_t *a, const uint64_t *f, void *t)
+{
+    struct attr32 at;
+    uint32_t h = 0, io[2] = {0, 0};
+    uint32_t r = (uint32_t)T32(t, U(&h), (uint32_t)a[1], attr_to32(a[2], &at), U(io), (uint32_t)a[4], (uint32_t)a[5],
+                               (uint32_t)a[6], (uint32_t)a[7], (uint32_t)a[8], (uint32_t)a[9], (uint32_t)a[10],
+                               (uint32_t)a[11], (uint32_t)a[12], U(P(a[13])));
     return done(a[0], h, a[3], io, r);
 }
 
@@ -310,7 +316,7 @@ static const struct w64_export nt_exports[] = {
     W64_FN("ZwCreateEvent", h_create_event),
     W64_FN("NtSetInformationThread", h_set_thread_info),
     W64_FN("ZwSetInformationThread", h_set_thread_info),
-    W64_FN("NtCreateNamedPipeFile", h_not_supported),
+    W64_FN("NtCreateNamedPipeFile", h_create_pipe),
     W64_FN("NtReadFile", h_rw_file),
     W64_FNTO("ZwReadFile", h_rw_file, "NtReadFile"),
     W64_FN("NtWriteFile", h_rw_file),
@@ -319,7 +325,7 @@ static const struct w64_export nt_exports[] = {
     W64_FN("ZwDeviceIoControlFile", h_device_io),
     W64_FN("NtCancelIoFileEx", h_cancel_io),
     W64_FN("ZwCancelIoFileEx", h_cancel_io),
-    W64_FN("ZwCreateNamedPipeFile", h_not_supported),
+    W64_FN("ZwCreateNamedPipeFile", h_create_pipe),
     W64_FN("LdrLoadDll", h_ldr_module),
     W64_FN("LdrGetDllHandle", h_ldr_module),
     W64_FN("LdrGetProcedureAddress", h_ldr_proc),

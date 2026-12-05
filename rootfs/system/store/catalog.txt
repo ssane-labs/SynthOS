@@ -948,6 +948,28 @@ summary = Quick notes, searchable and saved as you type
 about = Plain-text notes kept in the Notes folder of your home: the first line is the title, the list is newest first and the search box finds any note. It comes with SynthOS and is added to Launchpad when you install it.
 kind = module
 
+[mail]
+name = Mail
+developer = SynthOS
+category = Internet
+icon = mail
+version = 1.0
+size = 40 KB
+summary = Your e-mail: Gmail, Outlook, iCloud, Yandex, Mail.ru or any IMAP server
+about = Reads mail with IMAP and sends it with SMTP, over TLS. Type the address and the password (an app password for Gmail and iCloud) and the servers of the big providers are found by themselves; any other server can be typed in. The newest messages of each folder stay on this computer, so they can be read offline, and new mail is fetched every five minutes while the window is open. Replies quote the letter. In the terminal: mail sync, mail list, mail read, mail send. It comes with SynthOS and is added to Launchpad when you install it.
+kind = module
+
+[calendar]
+name = Calendar
+developer = SynthOS
+category = Utilities
+icon = calendar
+version = 1.0
+size = 25 KB
+summary = Your days and meetings, with reminders, synced with CalDAV
+about = A month at a glance with the events of each day, repeating events and reminders ten minutes before they start. Events are standard .ics files in your Calendar folder, so invitations can be imported, and a CalDAV account (iCloud, Fastmail, Nextcloud, Yandex and others) keeps them in step with your phone. In the terminal: events, events add, events sync. It comes with SynthOS and is added to Launchpad when you install it.
+kind = module
+
 [mines]
 name = Minesweeper
 developer = SynthOS

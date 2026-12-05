@@ -250,13 +250,153 @@ static int fpe_flt_rounds(void)
     return 1;
 }
 
+static void *k32(const char *name)
+{
+    return w32_builtin_lookup("kernel32.dll", name);
+}
+
+/* _cwait: waits for a program _spawn started with _P_NOWAIT; the handle is its process */
 static intptr_t cwait(int *status, intptr_t pid, int action)
 {
-    UNUSED(status);
-    UNUSED(pid);
     UNUSED(action);
-    crt_set_errno(10);
-    return -1;
+    HANDLE h = (HANDLE)pid;
+    DWORD code = 0;
+    if (((DWORD(WINAPI *)(HANDLE, DWORD))k32("WaitForSingleObject"))(h, INFINITE) != 0 ||
+        !((BOOL(WINAPI *)(HANDLE, DWORD *))k32("GetExitCodeProcess"))(h, &code)) {
+        crt_set_errno(10);
+        return -1;
+    }
+    if (status)
+        *status = (int)code;
+    ((BOOL(WINAPI *)(HANDLE))k32("CloseHandle"))(h);
+    return pid;
+}
+
+/* one argument of a command line, quoted the way CommandLineToArgvW reads it back */
+static void quote_arg(char *out, size_t cap, size_t *at, const char *a)
+{
+    bool plain = *a && !strchr(a, ' ') && !strchr(a, '\t') && !strchr(a, '"');
+    size_t n = *at;
+    if (n && n + 1 < cap)
+        out[n++] = ' ';
+    if (!plain && n + 1 < cap)
+        out[n++] = '"';
+    for (const char *p = a; *p; p++) {
+        size_t slashes = 0;
+        while (p[slashes] == '\\')
+            slashes++;
+        bool before_quote = !plain && (p[slashes] == '"' || !p[slashes]);
+        for (size_t k = 0; k < (before_quote ? slashes * 2 : slashes) && n + 1 < cap; k++)
+            out[n++] = '\\';
+        p += slashes;
+        if (!*p)
+            break;
+        if (*p == '"' && n + 2 < cap)
+            out[n++] = '\\';
+        if (n + 1 < cap)
+            out[n++] = *p;
+    }
+    if (!plain && n + 1 < cap)
+        out[n++] = '"';
+    out[n] = 0;
+    *at = n;
+}
+
+enum { P_WAIT, P_NOWAIT, P_OVERLAY, P_NOWAITO, P_DETACH };
+
+/* _spawnv and its kin: argv is the program's array of narrow or wide strings (pointers as wide as the program's);
+   the environment the caller passes is not applied, the child inherits this one */
+static intptr_t spawn(int mode, const void *path, const void *argv, bool wide)
+{
+    size_t cap = 32768, at = 0;
+    char *line = w32_alloc(cap);
+    if (!line || !path) {
+        w32_free(line);
+        crt_set_errno(CRT_EINVAL);
+        return -1;
+    }
+    line[0] = 0;
+    char *prog = wide ? w32_narrow(path) : (char *)path;
+    quote_arg(line, cap, &at, prog ? prog : "");
+    size_t step = w32->win64 ? 8 : 4;
+    for (size_t i = 1; argv; i++) {
+        uint64_t ptr = 0;
+        memcpy(&ptr, (const uint8_t *)argv + i * step, step);
+        if (!ptr)
+            break;
+        const void *arg = (const void *)(uintptr_t)ptr;
+        char *a = wide ? w32_narrow(arg) : (char *)arg;
+        quote_arg(line, cap, &at, a ? a : "");
+        if (wide)
+            w32_free(a);
+    }
+    if (wide)
+        w32_free(prog);
+    uint32_t si[17] = {68}, pi[4] = {0};
+    BOOL ok = ((BOOL(WINAPI *)(const char *, char *, void *, void *, BOOL, DWORD, void *, const char *, void *,
+                               void *))k32("CreateProcessA"))(NULL, line, NULL, NULL, TRUE, 0, NULL, NULL, si, pi);
+    w32_free(line);
+    if (!ok) {
+        crt_set_errno(2);
+        return -1;
+    }
+    HANDLE process = (HANDLE)(uintptr_t)pi[0];
+    ((BOOL(WINAPI *)(HANDLE))k32("CloseHandle"))((HANDLE)(uintptr_t)pi[1]);
+    if (mode == P_NOWAIT)
+        return (intptr_t)process;
+    if (mode == P_NOWAITO || mode == P_DETACH) {
+        ((BOOL(WINAPI *)(HANDLE))k32("CloseHandle"))(process);
+        return 0;
+    }
+    int code = 0;
+    cwait(&code, (intptr_t)process, 0);
+    if (mode == P_OVERLAY)
+        w32_exit((uint32_t)code);
+    return code;
+}
+
+static intptr_t spawnv(int mode, const char *path, const void *argv)
+{
+    return spawn(mode, path, argv, false);
+}
+
+static intptr_t spawnve(int mode, const char *path, const void *argv, const void *envp)
+{
+    UNUSED(envp);
+    return spawn(mode, path, argv, false);
+}
+
+static intptr_t wspawnv(int mode, const WCHAR *path, const void *argv)
+{
+    return spawn(mode, path, argv, true);
+}
+
+static intptr_t wspawnve(int mode, const WCHAR *path, const void *argv, const void *envp)
+{
+    UNUSED(envp);
+    return spawn(mode, path, argv, true);
+}
+
+static intptr_t execv(const char *path, const void *argv)
+{
+    return spawn(P_OVERLAY, path, argv, false);
+}
+
+static intptr_t execve(const char *path, const void *argv, const void *envp)
+{
+    UNUSED(envp);
+    return spawn(P_OVERLAY, path, argv, false);
+}
+
+static intptr_t wexecv(const WCHAR *path, const void *argv)
+{
+    return spawn(P_OVERLAY, path, argv, true);
+}
+
+static intptr_t wexecve(const WCHAR *path, const void *argv, const void *envp)
+{
+    UNUSED(envp);
+    return spawn(P_OVERLAY, path, argv, true);
 }
 
 static unsigned set_abort_behavior(unsigned flags, unsigned mask)
@@ -311,16 +451,27 @@ static const struct w32_export ucrt_exports[] = {
     W32_AS("__fpe_flt_rounds", fpe_flt_rounds),
     W32_AS("_cwait", cwait),
     W32_AS("_set_abort_behavior", set_abort_behavior),
-    W32_AS("_wspawnv", no_spawn),
-    W32_AS("_wspawnve", no_spawn),
-    W32_AS("_wexecv", no_spawn),
+    W32_AS("_spawnv", spawnv),
+    W32_AS("_spawnvp", spawnv),
+    W32_AS("_spawnve", spawnve),
+    W32_AS("_spawnvpe", spawnve),
+    W32_AS("_wspawnv", wspawnv),
+    W32_AS("_wspawnvp", wspawnv),
+    W32_AS("_wspawnve", wspawnve),
+    W32_AS("_wspawnvpe", wspawnve),
+    W32_AS("_execv", execv),
+    W32_AS("_execvp", execv),
+    W32_AS("_execve", execve),
+    W32_AS("_execvpe", execve),
+    W32_AS("_wexecv", wexecv),
+    W32_AS("_wexecvp", wexecv),
     W32_AS("_execl", no_spawn),
     W32_AS("_execlp", no_spawn),
     W32_AS("__fpecode", crt_fpecode),
     W32_AS("__pxcptinfoptrs", crt_pxcptinfoptrs),
     W32_AS("__lc_codepage", &lc_codepage),
     W32_AS("isleadbyte", crt_isleadbyte),
-    W32_AS("_wexecve", no_spawn),
+    W32_AS("_wexecve", wexecve),
     W32_AS("_except_handler4_common", except_handler4_common),
     W32_AS("_setjmp3", crt_setjmp3),
     W32_AS("_setjmp", crt_setjmp3),

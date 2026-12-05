@@ -365,8 +365,9 @@ static BOOL WINAPI Wow64DisableWow64FsRedirection(void **old)
     return TRUE;
 }
 
-static BYTE WINAPI Wow64EnableWow64FsRedirection(BYTE enable)
+static BYTE WINAPI Wow64EnableWow64FsRedirection(DWORD enable_arg)
 {
+    BYTE enable = (BYTE)enable_arg;
     UNUSED(enable);
     return TRUE;
 }
@@ -669,8 +670,10 @@ static BOOL WINAPI SystemTimeToFileTime(const SYSTEMTIME *st, FILETIME *ft)
     return TRUE;
 }
 
-static BOOL WINAPI DosDateTimeToFileTime(uint16_t date, uint16_t time, FILETIME *ft)
+static BOOL WINAPI DosDateTimeToFileTime(DWORD date_arg, DWORD time_arg, FILETIME *ft)
 {
+    uint16_t date = (uint16_t)date_arg;
+    uint16_t time = (uint16_t)time_arg;
     SYSTEMTIME st = {0};
     st.year = (uint16_t)(1980 + (date >> 9));
     st.month = (date >> 5) & 15;

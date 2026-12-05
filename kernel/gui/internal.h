@@ -183,6 +183,8 @@ void app_state_set_on(const char *app, const char *key, bool on);
 bool gui_app_builtin(const struct gui_app *app);
 void display_tick(void);
 int display_brightness(void);
+/* the screen off (a closed lid) or back on */
+void display_screen(bool on);
 bool display_night(void);
 void wm_damage_z(struct rect r, int z);
 void wm_set_cursor_visible(bool on);
@@ -242,6 +244,7 @@ enum shot_mode {
     SHOT_SCREEN,
     SHOT_WINDOW,
     SHOT_REGION,
+    SHOT_TEXT, /* an area whose text goes on the clipboard */
 };
 void screenshot_start(enum shot_mode mode);
 void mission_toggle(void);
@@ -349,6 +352,7 @@ void desktop_paint(struct canvas *c, int screen, struct rect area);
 void desktop_mouse(int x, int y, unsigned button, bool down, int clicks);
 
 void menubar_paint(struct canvas *c, int screen);
+void menubar_sticky_tick(void);
 void dock_paint(struct canvas *c, int screen);
 bool chrome_hit(int x, int y);
 void chrome_mouse(int x, int y, unsigned button, bool down, int clicks);
@@ -414,6 +418,7 @@ struct window *terminal_window(void);
 void terminal_retitle(void);
 
 void gui_lock(void);
+void gui_sleep(void);
 void gui_login(void);
 void gui_blurred_wallpaper(struct canvas *out);
 bool gui_setup_needed(void);
@@ -429,8 +434,36 @@ struct assistant_service {
     void (*toggle)(void);
     /* a conversation about what an app shows: title and text of a page or a selection; question NULL only opens */
     void (*ask)(const char *title, const char *context, const char *question);
+    void (*dictate)(void); /* Win+H: dictation into the focused window starts or stops */
 };
 const struct assistant_service *assistant(void); /* NULL until it is installed */
 void assistant_toggle(void);
+void assistant_dictate(void);
+
+/* the system's voice (speech_fp), found as the service "speech" */
+struct speech_service {
+    void (*say)(const char *text, bool now); /* now: what was being said stops; else it comes after */
+    void (*stop)(void);
+    bool (*busy)(void);
+    void (*set_speed)(int percent); /* 100 is normal */
+};
+
+/* Zoom (Accessibility): the main display made bigger around the pointer, in percent (100: off) */
+void wm_set_zoom(int percent);
+int wm_zoom(void);
+
+/* the screen reader (the narrator module): on or off (config narrator, Ctrl+Win+Enter); it sets the hooks */
+struct narrator_hooks {
+    void (*key)(int key); /* before the desktop handles it */
+    void (*notify)(const char *title, const char *text);
+};
+extern bool gui_narrator_on;
+extern const struct narrator_hooks *gui_narrator_hooks;
+
+/* the OCR module (ocr), found as the service "ocr" */
+struct ocr_service {
+    /* the text in a picture, a line of it to each line of out; returns the number of lines, or an error */
+    int (*read)(const uint32_t *px, int w, int h, int stride, char *out, size_t cap);
+};
 
 #endif

@@ -33,7 +33,8 @@ static const struct {
     enum icon_id icon;
 } senders[] = {
     {"VPN", ICON_NETUTIL}, {"Software Update", ICON_INSTALLER}, {"Installer", ICON_INSTALLER},
-    {"Assistant", ICON_ASSISTANT}, {"Widget", ICON_LAUNCHPAD}, {"Weather", ICON_WEATHER},
+    {"Assistant", ICON_ASSISTANT}, {"Widget", ICON_LAUNCHPAD}, {"Weather", ICON_WEATHER}, {"Mail", ICON_MAIL},
+    {"Calendar", ICON_CALENDAR},
     {"Screen", ICON_SCREENSHOT}, {"Language", ICON_SETTINGS}, {"Console", ICON_CONSOLE}, {"Clock", ICON_CLOCK},
     {"Focus", ICON_CLOCK}, {"Store", ICON_STORE}, {"Reader", ICON_READER}, {"Download", ICON_BROWSER},
     {"Bookmark", ICON_BROWSER}, {"Chrome", ICON_BROWSER}, {"Obscura", ICON_BROWSER}, {"Device", ICON_USB},

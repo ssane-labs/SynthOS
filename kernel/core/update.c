@@ -403,12 +403,27 @@ static int write_boot(struct blockdev *sys, const struct update_pkg *pkg)
                              *k = update_file(pkg, "boot/kernel");
     /* the copy before the EFI partition holds what fits; the loader reads the whole kernel from that partition */
     uint32_t sectors = MIN((k->size + 511) / 512, (uint32_t)(ESP_LBA - KERNEL_LBA));
-    uint8_t *buf = kzalloc((size_t)(STAGE2_SECTORS + sectors) * 512);
+    /* stage 2 and the kernel follow each other from sector 1; written 64 KB at a time (a buffer the size of the
+       kernel may not be there in a small memory) */
+    enum { CHUNK = 128 };
+    uint8_t *buf = kmalloc(CHUNK * 512);
     if (!buf)
         return E_NOMEM;
-    memcpy(buf, s2->data, s2->size);
-    memcpy(buf + STAGE2_SECTORS * 512, k->data, MIN(k->size, sectors * 512));
-    int err = block_write(sys, 1, STAGE2_SECTORS + sectors, buf);
+    uint32_t total = STAGE2_SECTORS + sectors;
+    int err = 0;
+    for (uint32_t at = 0; at < total && !err; at += CHUNK) {
+        uint32_t n = MIN((uint32_t)CHUNK, total - at);
+        memset(buf, 0, (size_t)n * 512);
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t sec = at + i;
+            const uint8_t *src = sec < STAGE2_SECTORS ? s2->data : k->data;
+            size_t size = sec < STAGE2_SECTORS ? s2->size : k->size;
+            size_t off = (size_t)(sec < STAGE2_SECTORS ? sec : sec - STAGE2_SECTORS) * 512;
+            if (off < size)
+                memcpy(buf + (size_t)i * 512, src + off, MIN((size_t)512, size - off));
+        }
+        err = block_write(sys, 1 + at, n, buf);
+    }
     kfree(buf);
     if (err)
         return err;
