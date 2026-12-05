@@ -2127,7 +2127,8 @@ static void serial_shell_start(void)
 
 static void serial_shell_poll(void)
 {
-    if (!serial_sh)
+    static bool running; /* a line can turn the desktop's loop itself (a program starting): no line inside a line */
+    if (!serial_sh || running)
         return;
     for (int i = 0; i < 256; i++) {
         int c = hal_debug_getc();
@@ -2139,7 +2140,9 @@ static void serial_shell_poll(void)
             serial_line[serial_len] = 0;
             serial_len = 0;
             stream_puts(&serial_stream, "\n");
+            running = true;
             shell_exec(serial_sh, serial_line);
+            running = false;
             stream_puts(&serial_stream, "\nserial> ");
             return;
         }

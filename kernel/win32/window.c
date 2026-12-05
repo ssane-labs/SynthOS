@@ -921,6 +921,8 @@ BOOL WINAPI w32_destroy_window(HANDLE h)
         w->bridge->win = NULL;
         wm_destroy(wm);
     }
+    kfree(w->bar);
+    w->bar = NULL;
     if (parent) {
         struct rect pa = w32_area(parent);
         struct rect local = {area.x - pa.x, area.y - pa.y, area.w, area.h};
@@ -3942,7 +3944,8 @@ static void apply_menu(struct w32_window *w)
         wm_set_menus(w->wm, NULL, 0);
         return;
     }
-    if (!w->bar && !(w->bar = w32_zalloc(sizeof(struct menu_bar))))
+    /* in kernel memory: the desktop paints the menu bar while another program's memory is mapped */
+    if (!w->bar && !(w->bar = kzalloc(sizeof(struct menu_bar))))
         return;
     struct menu_bar *bar = w->bar;
     int count = 0;
@@ -5316,6 +5319,10 @@ void w32_gui_cleanup(void)
                 w->bridge->win = NULL;
             wm_destroy(wm);
         }
+    for (struct w32_window *w = windows; w; w = w->next_all) {
+        kfree(w->bar);
+        w->bar = NULL;
+    }
     classes = NULL;
     windows = NULL;
     queue_head = queue_tail = 0;
