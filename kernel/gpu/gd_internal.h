@@ -80,7 +80,7 @@ struct gd_shader {
        not compile it; host_gen: the host context host and so_host belong to */
     int32_t host;
     uint32_t host_gen;
-    uint8_t tex_sampler[DXBC_MAX_RES];
+    uint8_t tex_sampler[DXBC_MAX_RES], unit_res[DXBC_MAX_RES]; /* see struct dxbc_tgsi */
     uint32_t used_cb, used_uav, used_srv_buf;
     bool icb;                       /* the host shader reads its immediate constant buffer from icb_buf */
     uint8_t clip_planes;            /* the clip distances the host shader writes */

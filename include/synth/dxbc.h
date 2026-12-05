@@ -157,12 +157,21 @@ void dxbc_jit_enable(bool on);
 bool dxbc_jit_enabled(void);
 int dxbc_jit_count(const struct dxbc_shader *sh);
 
-/* the shader as TGSI text for the host's renderer (virgl); tex_sampler[t]: the sampler the shader uses with t#,
-   which the renderer must have at slot t (0xff: none). False and error when it has no translation. */
+/* the components of resinfo that are an extent (width, height, depth) for a declared dimension; after them the
+   array size */
+static inline int dxbc_res_extent_dims(int dim)
+{
+    return dim == 2 || dim == 7 ? 1 : dim == 5 ? 3 : 2;
+}
+
+/* the shader as TGSI text for the host's renderer (virgl); a texture unit u pairs the view of t# unit_res[u] with the
+   sampler s# tex_sampler[u] (0xff: none), which the renderer binds at slot u. Unit t is t# with the first sampler it is
+   sampled with; each other pair of a texture and a sampler (or the same pair with and without comparison) gets a
+   unit no t# is declared at. False and error when it has no translation. */
 struct dxbc_tgsi {
     char *text;
     size_t len;
-    uint8_t tex_sampler[DXBC_MAX_RES];
+    uint8_t tex_sampler[DXBC_MAX_RES], unit_res[DXBC_MAX_RES];
     uint32_t used_cb; /* the constant buffer slots the shader reads, declared or not */
     uint32_t used_uav, used_srv_buf; /* u# and raw or structured t# the shader reaches */
     bool icb;         /* reads the immediate constant buffer, as constant buffer 14 (CONST[15]) */

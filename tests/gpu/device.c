@@ -738,6 +738,59 @@ static void draw_tests(void)
                     gd_shader_unref(ps_lod);
                 }
             }
+            /* one texture through two samplers at u = 1.25: s0 clamps to the blue texel, s1 wraps to the red one */
+            {
+                in_sig("SV_Position", 0, 1, 0, 15), in_sig("COLOR", 0, 0, 1, 15);
+                out_sig("SV_Target", 0, 0, 0, 15);
+                op(88, 3 << 11), code[n++] = 7u << 12 | 1u << 20, code[n++] = 0, code[n++] = 0x5555, end();
+                op(90, 0), code[n++] = 6u << 12 | 1u << 20, code[n++] = 0, end();
+                op(90, 0), code[n++] = 6u << 12 | 1u << 20, code[n++] = 1, end();
+                op(69, 0), dst(TEMP, 0, 15), imm4(1.25f, 0.5f, 0, 0), src(RES, 0, XYZW);
+                code[n++] = 6u << 12 | 1u << 20, code[n++] = 0, end(); /* sample r0, (1.25, .5), t0, s0 */
+                op(69, 0), dst(TEMP, 1, 15), imm4(1.25f, 0.5f, 0, 0), src(RES, 0, XYZW);
+                code[n++] = 6u << 12 | 1u << 20, code[n++] = 1, end(); /* sample r1, (1.25, .5), t0, s1 */
+                op(54, 0), dst(OUT, 0, 15), imm4(0, 0, 0, 1), end();
+                op(54, 0), dst(OUT, 0, 4), sel(TEMP, 0, 2), end();
+                op(54, 0), dst(OUT, 0, 1), sel(TEMP, 1, 0), end();
+                op(62, 0), end();
+                size = container(0, 4);
+                struct gd_shader *ps_two = gd_shader_create(blob, (uint32_t)size, e);
+                expect(ps_two != NULL, "two samplers parse");
+                if (ps_two) {
+                    struct gd_sampler clamp = smp, wrap = smp;
+                    clamp.filter = wrap.filter = 0;
+                    wrap.address_u = 1;
+                    gd_set_sampler(ctx, 0, 0, &clamp);
+                    gd_set_sampler(ctx, 0, 1, &wrap);
+                    gd_set_shader(ctx, 0, ps_two);
+                    draw_verts(tv, 6);
+                    expect(pixel(20, 30) == 0xff00ff, "a texture through two samplers");
+                    if (pixel(20, 30) != 0xff00ff)
+                        printf("  %06x\n", pixel(20, 30));
+                    gd_shader_unref(ps_two);
+                }
+            }
+            /* resinfo_rcpFloat of the 2 by 1 texture: (1 / 2, 1 / 1) */
+            {
+                in_sig("SV_Position", 0, 1, 0, 15), in_sig("COLOR", 0, 0, 1, 15);
+                out_sig("SV_Target", 0, 0, 0, 15);
+                op(88, 3 << 11), code[n++] = 7u << 12 | 1u << 20, code[n++] = 0, code[n++] = 0x5555, end();
+                op(61, 1 << 11), dst(TEMP, 0, 15), immu(0), src(RES, 0, XYZW), end(); /* resinfo_rcpFloat r0, 0, t0 */
+                op(54, 0), dst(OUT, 0, 15), imm4(0, 0, 0, 1), end();
+                op(54, 0), dst(OUT, 0, 3), src(TEMP, 0, XYZW), end();
+                op(62, 0), end();
+                size = container(0, 1);
+                struct gd_shader *ps_rcp = gd_shader_create(blob, (uint32_t)size, e);
+                expect(ps_rcp != NULL, "resinfo_rcpFloat parses");
+                if (ps_rcp) {
+                    gd_set_shader(ctx, 0, ps_rcp);
+                    draw_verts(tv, 6);
+                    expect(close_rgb(pixel(20, 30), 0x00ff80), "resinfo_rcpFloat");
+                    if (!close_rgb(pixel(20, 30), 0x00ff80))
+                        printf("  %06x\n", pixel(20, 30));
+                    gd_shader_unref(ps_rcp);
+                }
+            }
             /* uaddc, usubb and swapc: every result compared, green when all are right */
             {
                 in_sig("SV_Position", 0, 1, 0, 15), in_sig("COLOR", 0, 0, 1, 15);
@@ -766,7 +819,8 @@ static void draw_tests(void)
                     gd_shader_unref(ps_int);
                 }
             }
-            /* subroutines: call l0 writes green, callc_nz on a true condition calls l1, which adds blue */
+            /* subroutines: call l0 writes green, callc_nz on a true condition calls l1, which adds blue and returns
+               from the middle */
             {
                 const uint32_t lab = 10u << 12 | 1u << 20; /* a label operand */
                 in_sig("SV_Position", 0, 1, 0, 15), in_sig("COLOR", 0, 0, 1, 15);
@@ -779,7 +833,10 @@ static void draw_tests(void)
                 op(54, 0), dst(OUT, 0, 15), imm4(0, 1, 0, 1), end();
                 op(62, 0), end();
                 op(44, 0), code[n++] = lab, code[n++] = 1, end(); /* label l1 */
+                op(63, 0), sel(TEMP, 0, 0), end();                /* retc_z r0.x: stays */
                 op(54, 0), dst(OUT, 0, 4), immf(1), end();
+                op(63, 1 << 18), sel(TEMP, 0, 0), end(); /* retc_nz r0.x: returns before green is taken away */
+                op(54, 0), dst(OUT, 0, 2), immf(0), end();
                 op(62, 0), end();
                 size = container(0, 1);
                 struct gd_shader *ps_call = gd_shader_create(blob, (uint32_t)size, e);
@@ -787,7 +844,7 @@ static void draw_tests(void)
                 if (ps_call) {
                     gd_set_shader(ctx, 0, ps_call);
                     draw_verts(tv, 6);
-                    expect(pixel(20, 30) == 0xffff00, "call and callc run their subroutines");
+                    expect(pixel(20, 30) == 0xffff00, "call, callc and retc run their subroutines");
                     if (pixel(20, 30) != 0xffff00)
                         printf("gd: call %06x\n", pixel(20, 30));
                     gd_shader_unref(ps_call);

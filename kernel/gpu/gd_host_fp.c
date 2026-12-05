@@ -772,6 +772,7 @@ static uint32_t create_shader(struct gd_shader *s, uint32_t type, const uint16_t
         at += bytes;
     }
     memcpy(s->tex_sampler, t.tex_sampler, sizeof(s->tex_sampler));
+    memcpy(s->unit_res, t.unit_res, sizeof(s->unit_res));
     s->used_cb = t.used_cb, s->used_uav = t.used_uav, s->used_srv_buf = t.used_srv_buf;
     s->icb = t.icb, s->clip_planes = t.clip_planes, s->used_counter = t.used_counter;
     dxbc_tgsi_free(&t);
@@ -1080,25 +1081,27 @@ static bool stage_resources(struct gd_context *c, int dstage, uint32_t type, str
     }
     uint32_t views[DXBC_MAX_RES], samps[16];
     int nv = 0, ns = 0;
-    for (int t = 0; t < DXBC_MAX_RES; t++) {
-        if (!sh->res_dim[t] || (sh->srv_raw >> t & 1)) /* raw and structured ones are shader buffers */
+    for (int u = 0; u < DXBC_MAX_RES; u++) {
+        int t = s->unit_res[u]; /* the unit's texture: t# u, or another t# with a second sampler */
+        if (t == u ? !sh->res_dim[t] || (sh->srv_raw >> t & 1) /* raw and structured ones are shader buffers */
+                   : t >= DXBC_MAX_RES || s->tex_sampler[u] == 0xff)
             continue;
         struct gd_view *v = t < GD_SLOTS_SRV ? st->srv[t] : NULL;
         uint32_t h = v ? sampler_view(v) : 0;
         if (v && !h)
             return false;
-        while (nv < t)
+        while (nv < u)
             views[nv++] = 0;
         views[nv++] = h;
-        int smp = s->tex_sampler[t];
-        if (smp != 0xff && t < 16) {
+        int smp = s->tex_sampler[u];
+        if (smp != 0xff && u < 16) {
             const struct gd_sampler *ss = &st->sampler[smp];
             static const struct gd_sampler dflt = {.filter = 0x15, .address_u = 3, .address_v = 3, .address_w = 3,
                                                    .max_anisotropy = 1, .compare = 1, .border = {1, 1, 1, 1},
                                                    .min_lod = -1000, .max_lod = 1000};
-            while (ns < t)
+            while (ns < u)
                 samps[ns++] = 0;
-            samps[ns++] = sampler_state((int)type, t, st->sampler_set[smp] ? ss : &dflt);
+            samps[ns++] = sampler_state((int)type, u, st->sampler_set[smp] ? ss : &dflt);
         }
     }
     if (nv) {

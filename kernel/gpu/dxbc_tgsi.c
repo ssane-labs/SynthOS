@@ -1,8 +1,8 @@
 /* DXBC to TGSI: a Shader Model 4/5 vertex or pixel shader as the text form of Gallium's shader language, which the
    host's virgl renderer takes (virtio-gpu 3D). Registers keep their numbers: r# are TEMP[#], v# IN[#], o# OUT[#],
-   cb#[i] the uniform buffer CONST[#+1][i], t#/s# SVIEW[#]/SAMP[#]. Stages are linked by register, as Direct3D 11
-   links them: what a vertex shader writes to o3 a pixel shader reads in v3, both GENERIC[3]. What has no TGSI form
-   here (subroutines, unordered access, the other stages) fails with a reason, and the caller draws in software. */
+   cb#[i] the uniform buffer CONST[#+1][i], t# with its first s# SVIEW[#]/SAMP[#] (see tex_unit). Stages are linked
+   by register, as Direct3D 11 links them: what a vertex shader writes to o3 a pixel shader reads in v3, both
+   GENERIC[3]. What has no TGSI form here fails with a reason, and the caller draws in software. */
 
 #if defined(__x86_64__) || defined(RS_HOST)
 
@@ -514,16 +514,35 @@ static const char *const target_name[] = {"", "BUFFER", "1D", "2D", "2D", "3D", 
 static const char *const shadow_name[] = {"", "BUFFER", "SHADOW1D", "SHADOW2D", "2D", "3D", "SHADOWCUBE",
                                           "SHADOW1D_ARRAY", "SHADOW2D_ARRAY", "2D_ARRAY", "SHADOWCUBE_ARRAY"};
 
-/* texture instructions the way GL samples (virglrenderer takes TEX, TXL, TXB, TXD, TXF and TXQ, not SAMPLE*): SAMP[t]
-   is both the view at t and the sampler state the shader pairs with t#, which the backend binds at slot t. The
+/* texture instructions the way GL samples (virglrenderer takes TEX, TXL, TXB, TXD, TXF and TXQ, not SAMPLE*): SAMP[u]
+   is both a view and a sampler state, a unit of struct dxbc_tgsi the backend binds at slot u. The
    coordinate is copied to TEMP[s0], where a level, bias or depth reference goes into the component GL reads it from
    (or into TEMP[s0 + 1] for the *2 forms); the result comes through TEMP[s0 + 2] when the resource has a swizzle. */
-static const char *tex_target(const struct tg *g, int t)
+static const char *tex_target(const struct tg *g, int u)
 {
-    int dim = g->sh->res_dim[t];
+    int t = g->out->unit_res[u], dim = g->sh->res_dim[t];
     if ((dim == 4 || dim == 9) && (g->ms >> t & 1))
         return dim == 4 ? "2D_MSAA" : "2D_ARRAY_MSAA";
-    return (g->cmp_tex >> t & 1) ? shadow_name[dim] : target_name[dim];
+    return (g->cmp_tex >> u & 1) ? shadow_name[dim] : target_name[dim];
+}
+
+/* the unit t# is sampled through with s#, with or without comparison: unit t for the first pair, then one of its own */
+static int tex_unit(struct tg *g, int t, int s, bool cmp)
+{
+    uint8_t *smp = g->out->tex_sampler, *res = g->out->unit_res;
+    for (int u = 0; u < 16; u++) {
+        bool fits = cmp ? !(g->plain_tex >> u & 1) : !(g->cmp_tex >> u & 1);
+        if (res[u] == t && fits && (smp[u] == s || (u == t && smp[u] == 0xff))) {
+            smp[u] = (uint8_t)s;
+            return u;
+        }
+    }
+    for (int u = 0; u < 16; u++)
+        if (!g->sh->res_dim[u] && res[u] == u && smp[u] == 0xff) {
+            res[u] = (uint8_t)t, smp[u] = (uint8_t)s;
+            return u;
+        }
+    return -1;
 }
 
 enum { TX_SAMPLE, TX_L, TX_B, TX_C, TX_C_LZ, TX_D, TX_LD, TX_LOD, TX_G, TX_G_C, TX_G_PO, TX_G_PO_C };
@@ -544,25 +563,25 @@ static void texture(struct tg *g, const struct dxbc_ins *in, int kind)
         return (void)fail(g, "undeclared texture");
     int dim = g->sh->res_dim[t];
     bool cmp = kind == TX_C || kind == TX_C_LZ || kind == TX_G_C || kind == TX_G_PO_C;
+    int u = t; /* the unit: t# with the sampler (ld reads unit t, the view alone) */
     if (kind != TX_LD) {
         int s = smp->idx[0].imm;
         if (smp->type != T_SAMPLER || s < 0 || s >= 16)
             return (void)fail(g, "sampler operand");
-        if (g->out->tex_sampler[t] == 0xff)
-            g->out->tex_sampler[t] = (uint8_t)s;
         if (dim == 1 || dim == 4 || dim == 9)
             return (void)fail(g, "sampling a buffer or a multisampled texture");
+        if (cmp && dim == 5)
+            return (void)fail(g, "comparison on a 3D texture");
+        u = tex_unit(g, t, s, cmp);
+        if (u < 0)
+            return (void)fail(g, "more pairs of a texture and a sampler than units");
     }
-    if (cmp ? (g->plain_tex >> t & 1) : (g->cmp_tex >> t & 1))
-        return (void)fail(g, "a texture sampled with and without comparison");
-    if (cmp && (dim == 5 || dim == 1))
-        return (void)fail(g, "comparison on a 3D texture");
-    g->used_tex |= 1u << t;
+    g->used_tex |= 1u << u;
     if (cmp)
-        g->cmp_tex |= 1u << t;
+        g->cmp_tex |= 1u << u;
     else if (kind != TX_LD)
-        g->plain_tex |= 1u << t;
-    const char *target = cmp ? shadow_name[dim] : tex_target(g, t);
+        g->plain_tex |= 1u << u;
+    const char *target = cmp ? shadow_name[dim] : tex_target(g, u);
     bool four = coord_count[dim] == 4; /* cube arrays: nothing left in the coordinate for a level or reference */
     if (gather && (four || dim == 2 || dim == 7 || dim == 5))
         return (void)fail(g, "gather from a 1D, 3D or cube array texture");
@@ -649,7 +668,7 @@ static void texture(struct tg *g, const struct dxbc_ins *in, int kind)
         put(&g->code, "].xxxx");
     }
     put(&g->code, ", SAMP[");
-    putu(&g->code, (uint32_t)t);
+    putu(&g->code, (uint32_t)u);
     put(&g->code, "], ");
     put(&g->code, target);
     if (po) {
@@ -1316,8 +1335,6 @@ static void instruction(struct tg *g, int pc)
             return;
         if (res->type != T_RESOURCE || t < 0 || t >= DXBC_MAX_RES || !g->sh->res_dim[t])
             return (void)fail(g, "undeclared texture");
-        if (in->ret_type == 1)
-            return (void)fail(g, "resinfo_rcpFloat");
         g->used_tex |= 1u << t;
         struct opd d = scratch_dst(g, 2, 15), mip = scalar_of(&o[1], 0), m = scratch_dst(g, 0, 15);
         emit1(g, "MOV", false, &m, &mip);
@@ -1332,9 +1349,17 @@ static void instruction(struct tg *g, int pc)
         put(&g->code, tex_target(g, t));
         put(&g->code, "\n");
         struct opd from = temp(g->s0 + 2, "xyzw");
+        if (in->ret_type == 1) { /* _rcpFloat: the width, height and depth as reciprocals, not the array size */
+            emit1(g, "U2F", false, &d, &from);
+            int n = dxbc_res_extent_dims(g->sh->res_dim[t]);
+            for (int c = 0; c < n; c++) {
+                struct opd dc = scratch_dst(g, 2, 1 << c), sc = scalar_of(&from, c);
+                emit1(g, "RCP", false, &dc, &sc);
+            }
+        }
         for (int i = 0; i < 4; i++)
             from.swz[i] = res->swz[i];
-        emit1(g, in->ret_type == 2 ? "MOV" : "U2F", false, &o[0], &from);
+        emit1(g, in->ret_type == 0 ? "U2F" : "MOV", false, &o[0], &from);
         return;
     }
     case OP_SAMPLE_INFO: /* the rasterizer: one sample a pixel here; a multisampled texture: its own */
@@ -1903,13 +1928,14 @@ static bool declarations(struct tg *g, struct text *t)
     static const char *const ret[] = {"FLOAT", "UNORM", "SNORM", "SINT", "UINT", "FLOAT"};
     for (int r = 0; r < DXBC_MAX_RES; r++)
         if (g->used_tex & (1u << r)) {
+            int rt = g->out->unit_res[r];
             decl_reg(t, "SAMP", r, "");
             put(t, "DCL SVIEW[");
             putu(t, (uint32_t)r);
             put(t, "], ");
             put(t, tex_target(g, r));
             put(t, ", ");
-            put(t, ret[sh->res_ret[r] <= 5 ? sh->res_ret[r] : 0]);
+            put(t, ret[sh->res_ret[rt] <= 5 ? sh->res_ret[rt] : 0]);
             put(t, "\n");
         }
     for (int i = 0; i < g->nimm; i++) {
@@ -1935,6 +1961,8 @@ bool dxbc_tgsi_ms(const struct dxbc_shader *sh, const struct dxbc_shader *hs, co
 {
     memset(out, 0, sizeof(*out));
     memset(out->tex_sampler, 0xff, sizeof(out->tex_sampler));
+    for (int u = 0; u < DXBC_MAX_RES; u++)
+        out->unit_res[u] = (uint8_t)u;
     struct tg *g = kmalloc(sizeof(*g));
     if (!g) {
         memcpy(out->error, "out of memory", 14);

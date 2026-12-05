@@ -145,8 +145,10 @@ static bool put_ins(struct inline_out *o, const struct dxbc_ins *in)
     return true;
 }
 
-/* the body of label l: from after it to the next label or the end; its last instruction (a ret) is left out */
-static bool label_body(const struct dxbc_shader *sh, int l, int *from, int *to)
+/* the body of label l: from after it to the next label or the end; its last instruction (a ret) is left out. early:
+   it returns from the middle too, which works put inline as a break out of a loop around it, so long as that ret is
+   in no loop or switch of its own */
+static bool label_body(const struct dxbc_shader *sh, int l, int *from, int *to, bool *early)
 {
     for (int pc = 0; pc < sh->ncode; pc++) {
         const struct dxbc_ins *in = &sh->code[pc];
@@ -160,21 +162,45 @@ static bool label_body(const struct dxbc_shader *sh, int l, int *from, int *to)
             last--;
         if (last <= pc || sh->code[last].op != OP_RET)
             return false;
-        for (int k = pc + 1; k < last; k++) /* a return from the middle has no place once put inline */
-            if (sh->code[k].op == OP_RET || sh->code[k].op == OP_RETC)
-                return false;
+        int depth = 0;
+        *early = false;
+        for (int k = pc + 1; k < last; k++) {
+            int op = sh->code[k].op;
+            depth += op == OP_LOOP || op == OP_SWITCH ? 1 : op == OP_ENDLOOP || op == OP_ENDSWITCH ? -1 : 0;
+            if (op == OP_RET || op == OP_RETC) {
+                if (depth)
+                    return false;
+                *early = true;
+            }
+        }
         *from = pc + 1, *to = last;
         return true;
     }
     return false;
 }
 
-static bool expand(const struct dxbc_shader *sh, int from, int to, int depth, struct inline_out *o)
+static bool put_op(struct inline_out *o, int op)
+{
+    struct dxbc_ins c = {0};
+    c.op = op, c.jump = -1;
+    return put_ins(o, &c);
+}
+
+/* early: in a subroutine that returns from the middle, where ret is a break out of the loop around the body (its
+   loop and switch depth is 0 there, label_body saw to that) */
+static bool expand(const struct dxbc_shader *sh, int from, int to, int depth, bool early, struct inline_out *o)
 {
     if (depth > 32)
         return false;
     for (int pc = from; pc < to; pc++) {
         const struct dxbc_ins *in = &sh->code[pc];
+        if (early && (in->op == OP_RET || in->op == OP_RETC)) {
+            struct dxbc_ins c = *in;
+            c.op = in->op == OP_RET ? OP_BREAK : OP_BREAKC, c.jump = -1;
+            if (!put_ins(o, &c))
+                return false;
+            continue;
+        }
         if (in->op != OP_CALL && in->op != OP_CALLC) {
             if (!put_ins(o, in))
                 return false;
@@ -182,23 +208,22 @@ static bool expand(const struct dxbc_shader *sh, int from, int to, int depth, st
         }
         const struct opd *label = &in->o[in->op == OP_CALLC ? 1 : 0];
         int a, b;
+        bool inner;
         if (in->nops < (in->op == OP_CALLC ? 2 : 1) || label->type != T_LABEL ||
-            !label_body(sh, label->idx[0].imm, &a, &b))
+            !label_body(sh, label->idx[0].imm, &a, &b, &inner))
             return false;
-        struct dxbc_ins c = {0};
         if (in->op == OP_CALLC) {
+            struct dxbc_ins c = {0};
             c.op = OP_IF, c.test_nz = in->test_nz, c.jump = -1, c.nops = 1, c.o[0] = in->o[0];
             if (!put_ins(o, &c))
                 return false;
         }
-        if (!expand(sh, a, b, depth + 1, o))
+        if ((inner && !put_op(o, OP_LOOP)) || !expand(sh, a, b, depth + 1, inner, o))
             return false;
-        if (in->op == OP_CALLC) {
-            c = (struct dxbc_ins){0};
-            c.op = OP_ENDIF, c.jump = -1;
-            if (!put_ins(o, &c))
-                return false;
-        }
+        if (inner && (!put_op(o, OP_BREAK) || !put_op(o, OP_ENDLOOP)))
+            return false;
+        if (in->op == OP_CALLC && !put_op(o, OP_ENDIF))
+            return false;
     }
     return true;
 }
@@ -212,7 +237,7 @@ static bool inline_calls(struct dxbc_shader *sh)
     if (main_end == sh->ncode && !calls)
         return true;
     struct inline_out o = {0};
-    if (!expand(sh, 0, main_end, 0, &o)) {
+    if (!expand(sh, 0, main_end, 0, false, &o)) {
         kfree(o.code);
         return false;
     }
@@ -910,13 +935,14 @@ static void texture_op(struct machine *m, const struct dxbc_ins *in, unsigned ma
             if (env->lod)
                 env->lod(env->ctx, tex, s, coord, ddx, ddy, out);
             raw[0] = U(out[0]), raw[1] = U(out[1]);
-        } else if (in->op == OP_RESINFO) {
+        } else if (in->op == OP_RESINFO) { /* _rcpFloat takes the reciprocal of the extent, not the array size */
             uint32_t info[4] = {0, 0, 0, 0};
+            int extent = tex >= 0 && tex < DXBC_MAX_RES ? dxbc_res_extent_dims(m->sh->res_dim[tex]) : 3;
             if (env->info)
                 env->info(env->ctx, tex, a[l][0], info);
             for (int c = 0; c < 4; c++)
                 raw[c] = in->ret_type == 2 ? info[c]
-                         : in->ret_type == 1 && c < 3 ? U(info[c] ? 1.0f / (float)info[c] : 0)
+                         : in->ret_type == 1 && c < extent ? U(info[c] ? 1.0f / (float)info[c] : 0)
                                                       : U((float)info[c]);
         } else {
             float coord[4], ddx[4] = {0, 0, 0, 0}, ddy[4] = {0, 0, 0, 0}, lod = -1e31f, bias = 0;
