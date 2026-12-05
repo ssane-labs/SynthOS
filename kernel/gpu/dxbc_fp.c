@@ -118,7 +118,107 @@ static const uint32_t *operand(const uint32_t *p, const uint32_t *end, struct op
 static bool is_decl(int op)
 {
     return (op >= OP_DCL_RESOURCE && op <= OP_DCL_GLOBAL_FLAGS) || (op >= 143 && op <= 162) || op == 113 ||
-           op == 114 || op == 115 || op == 116 || op == OP_CUSTOMDATA || op == OP_LABEL || op == 206;
+           op == 114 || op == 115 || op == 116 || op == OP_CUSTOMDATA || op == 206;
+}
+
+/* ---- subroutines: label l# ... ret after the main program; call and callc put the body in their place (they
+   share every register, so this is what they do), callc inside an if */
+
+struct inline_out {
+    struct dxbc_ins *code;
+    int n, cap;
+};
+
+static bool put_ins(struct inline_out *o, const struct dxbc_ins *in)
+{
+    if (o->n == o->cap) {
+        int cap = o->cap ? o->cap * 2 : 256;
+        struct dxbc_ins *more = cap <= (1 << 20) ? kmalloc(sizeof(struct dxbc_ins) * (size_t)cap) : NULL;
+        if (!more)
+            return false;
+        if (o->code)
+            memcpy(more, o->code, sizeof(struct dxbc_ins) * (size_t)o->n);
+        kfree(o->code);
+        o->code = more, o->cap = cap;
+    }
+    o->code[o->n++] = *in;
+    return true;
+}
+
+/* the body of label l: from after it to the next label or the end; its last instruction (a ret) is left out */
+static bool label_body(const struct dxbc_shader *sh, int l, int *from, int *to)
+{
+    for (int pc = 0; pc < sh->ncode; pc++) {
+        const struct dxbc_ins *in = &sh->code[pc];
+        if (in->op != OP_LABEL || in->nops < 1 || in->o[0].idx[0].imm != l)
+            continue;
+        int end = pc + 1;
+        while (end < sh->ncode && sh->code[end].op != OP_LABEL)
+            end++;
+        int last = end - 1;
+        while (last > pc && sh->code[last].op == OP_NOP)
+            last--;
+        if (last <= pc || sh->code[last].op != OP_RET)
+            return false;
+        for (int k = pc + 1; k < last; k++) /* a return from the middle has no place once put inline */
+            if (sh->code[k].op == OP_RET || sh->code[k].op == OP_RETC)
+                return false;
+        *from = pc + 1, *to = last;
+        return true;
+    }
+    return false;
+}
+
+static bool expand(const struct dxbc_shader *sh, int from, int to, int depth, struct inline_out *o)
+{
+    if (depth > 32)
+        return false;
+    for (int pc = from; pc < to; pc++) {
+        const struct dxbc_ins *in = &sh->code[pc];
+        if (in->op != OP_CALL && in->op != OP_CALLC) {
+            if (!put_ins(o, in))
+                return false;
+            continue;
+        }
+        const struct opd *label = &in->o[in->op == OP_CALLC ? 1 : 0];
+        int a, b;
+        if (in->nops < (in->op == OP_CALLC ? 2 : 1) || label->type != T_LABEL ||
+            !label_body(sh, label->idx[0].imm, &a, &b))
+            return false;
+        struct dxbc_ins c = {0};
+        if (in->op == OP_CALLC) {
+            c.op = OP_IF, c.test_nz = in->test_nz, c.jump = -1, c.nops = 1, c.o[0] = in->o[0];
+            if (!put_ins(o, &c))
+                return false;
+        }
+        if (!expand(sh, a, b, depth + 1, o))
+            return false;
+        if (in->op == OP_CALLC) {
+            c = (struct dxbc_ins){0};
+            c.op = OP_ENDIF, c.jump = -1;
+            if (!put_ins(o, &c))
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool inline_calls(struct dxbc_shader *sh)
+{
+    int main_end = 0;
+    bool calls = false;
+    while (main_end < sh->ncode && sh->code[main_end].op != OP_LABEL)
+        calls |= sh->code[main_end].op == OP_CALL || sh->code[main_end].op == OP_CALLC, main_end++;
+    if (main_end == sh->ncode && !calls)
+        return true;
+    struct inline_out o = {0};
+    if (!expand(sh, 0, main_end, 0, &o)) {
+        kfree(o.code);
+        return false;
+    }
+    kfree(sh->code);
+    sh->code = o.code, sh->ncode = o.n;
+    return true;
 }
 
 static bool link_flow(struct dxbc_shader *sh)
@@ -397,6 +497,8 @@ bool dxbc_parse(struct dxbc_shader *sh, const void *blob, size_t size)
         sh->temps = 1;
     if (sh->temps > MAX_TEMPS)
         return fail(sh, "too many temporaries");
+    if (!inline_calls(sh))
+        return fail(sh, "a subroutine that cannot be put inline");
     if (!link_flow(sh))
         return fail(sh, "unbalanced flow control");
     dxbc_jit_compile(sh);

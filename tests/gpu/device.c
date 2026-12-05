@@ -766,6 +766,33 @@ static void draw_tests(void)
                     gd_shader_unref(ps_int);
                 }
             }
+            /* subroutines: call l0 writes green, callc_nz on a true condition calls l1, which adds blue */
+            {
+                const uint32_t lab = 10u << 12 | 1u << 20; /* a label operand */
+                in_sig("SV_Position", 0, 1, 0, 15), in_sig("COLOR", 0, 0, 1, 15);
+                out_sig("SV_Target", 0, 0, 0, 15);
+                op(4, 0), code[n++] = lab, code[n++] = 0, end();                     /* call l0 */
+                op(54, 0), dst(TEMP, 0, 1), immu(1), end();                          /* mov r0.x, 1 */
+                op(5, 1 << 18), sel(TEMP, 0, 0), code[n++] = lab, code[n++] = 1, end(); /* callc_nz r0.x, l1 */
+                op(62, 0), end();
+                op(44, 0), code[n++] = lab, code[n++] = 0, end(); /* label l0 */
+                op(54, 0), dst(OUT, 0, 15), imm4(0, 1, 0, 1), end();
+                op(62, 0), end();
+                op(44, 0), code[n++] = lab, code[n++] = 1, end(); /* label l1 */
+                op(54, 0), dst(OUT, 0, 4), immf(1), end();
+                op(62, 0), end();
+                size = container(0, 1);
+                struct gd_shader *ps_call = gd_shader_create(blob, (uint32_t)size, e);
+                expect(ps_call != NULL, "a pixel shader with subroutines parses");
+                if (ps_call) {
+                    gd_set_shader(ctx, 0, ps_call);
+                    draw_verts(tv, 6);
+                    expect(pixel(20, 30) == 0xffff00, "call and callc run their subroutines");
+                    if (pixel(20, 30) != 0xffff00)
+                        printf("gd: call %06x\n", pixel(20, 30));
+                    gd_shader_unref(ps_call);
+                }
+            }
             /* eval_centroid, eval_sample_index, eval_snapped, sample_info and sample_pos: one sample a pixel, so the
                color as interpolated at the centre */
             {
