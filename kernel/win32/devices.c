@@ -378,6 +378,20 @@ static uint32_t WINAPI ThemeSysSize(HANDLE theme, int index)
 
 static const struct w32_export uxtheme_exports[] = {
     W32_AS("OpenThemeData", w32_zero2),
+    /* the unnamed dark-mode calls of Windows 10 1809 and later, which programs take by ordinal without checking */
+    W32_AS("OpenNcThemeData", w32_zero2),
+    W32_AS("RefreshImmersiveColorPolicyState", w32_zero0),
+    W32_AS("GetIsImmersiveColorUsingHighContrast", w32_zero1),
+    W32_AS("ShouldAppsUseDarkMode", w32_zero0),
+    W32_AS("AllowDarkModeForWindow", w32_zero2),
+    W32_AS("SetPreferredAppMode", w32_zero1),
+    W32_AS("FlushMenuThemes", w32_zero0),
+    W32_AS("IsDarkModeAllowedForWindow", w32_zero1),
+    W32_AS("ShouldSystemUseDarkMode", w32_zero0),
+    W32_AS("IsDarkModeAllowedForApp", w32_zero0),
+    W32_AS("GetImmersiveColorFromColorSetEx", w32_zero4),
+    W32_AS("GetImmersiveUserColorSetPreference", w32_zero2),
+    W32_AS("GetImmersiveColorTypeFromName", w32_zero1),
     W32_AS("OpenThemeDataForDpi", w32_zero3),
     W32_AS("CloseThemeData", w32_zero1),
     W32_AS("IsThemeActive", w32_zero0),
@@ -717,7 +731,22 @@ W32_EXPORTS(propsys_module, "propsys.dll", propsys_exports);
 W32_EXPORTS(tbs_module, "tbs.dll", tbs_exports);
 W32_EXPORTS(ncrypt_module, "ncrypt.dll", ncrypt_exports);
 W32_EXPORTS(winspool_module, "winspool.drv", winspool_exports);
-static const char *const uxtheme_ordinals[] = {[47] = "DrawThemeBackgroundEx"};
+static const char *const uxtheme_ordinals[] = {
+    [47] = "DrawThemeBackgroundEx",
+    [49] = "OpenNcThemeData",
+    [95] = "GetImmersiveColorFromColorSetEx",
+    [96] = "GetImmersiveUserColorSetPreference",
+    [98] = "GetImmersiveColorTypeFromName",
+    [104] = "RefreshImmersiveColorPolicyState",
+    [106] = "GetIsImmersiveColorUsingHighContrast",
+    [132] = "ShouldAppsUseDarkMode",
+    [133] = "AllowDarkModeForWindow",
+    [135] = "SetPreferredAppMode",
+    [136] = "FlushMenuThemes",
+    [137] = "IsDarkModeAllowedForWindow",
+    [138] = "ShouldSystemUseDarkMode",
+    [139] = "IsDarkModeAllowedForApp",
+};
 W32_EXPORTS(uxtheme_module, "uxtheme.dll", uxtheme_exports, .ordinals = uxtheme_ordinals,
             .ordinal_count = ARRAY_SIZE(uxtheme_ordinals));
 W32_EXPORTS(dcomp_module, "dcomp.dll", dcomp_exports);

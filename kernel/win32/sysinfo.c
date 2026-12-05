@@ -425,16 +425,6 @@ static DWORD WINAPI RtlNtStatusToDosError(DWORD status)
     }
 }
 
-static DWORD WINAPI NtQuerySystemInformation(int cls, void *buf, ULONG len, ULONG *ret)
-{
-    UNUSED(cls);
-    UNUSED(buf);
-    UNUSED(len);
-    if (ret)
-        *ret = 0;
-    return 0xc0000003u;
-}
-
 static BOOL WINAPI IsWow64Process2(HANDLE process, uint16_t *machine, uint16_t *native)
 {
     UNUSED(process);
@@ -586,7 +576,6 @@ static const struct w32_export sysinfo_ntdll[] = {
     W32_FN(NtSetInformationObject),
     W32_FN(NtWriteFile),
     W32_FN(RtlNtStatusToDosError),
-    W32_FN(NtQuerySystemInformation),
 };
 
 W32_EXPORTS(sysinfo_kernel32_module, "kernel32.dll", sysinfo_kernel32);

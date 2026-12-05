@@ -1709,10 +1709,7 @@ static bool process_copy(uint64_t *a, bool write)
         rp = P(r);
         if (p != self)
             w32_process_enter(self);
-        if (p == self)
-            memcpy(write ? rp : lp, write ? lp : rp, chunk);
-        else
-            ok = w32_cross_copy(p, write ? rp : lp, write ? lp : rp, chunk, write);
+        ok = w32_cross_copy(p, write ? rp : lp, write ? lp : rp, chunk, write);
         if (ok)
             done += chunk;
     }

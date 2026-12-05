@@ -582,7 +582,7 @@ static SIZE_T WINAPI VirtualQueryEx(HANDLE process, const void *addr, struct mbi
     return r ? MIN(len, sizeof(m)) : 0;
 }
 
-/* ReadProcessMemory and WriteProcessMemory for another process: a page at a time through a kernel buffer; like
+/* ReadProcessMemory and WriteProcessMemory, for this process or another: a page at a time through a kernel buffer; like
    Windows, a write to a read-only page lifts the protection for the copy */
 bool w32_cross_copy(struct w32_process *p, void *to, const void *from, size_t n, bool write)
 {

@@ -1,6 +1,7 @@
 #include <synth/config.h>
 #if CONFIG_GUI
 #include <synth/codepage.h>
+#include <synth/log.h>
 #include <synth/string.h>
 
 #include "w32gui.h"
@@ -2490,11 +2491,16 @@ static BOOL WINAPI DeleteDC(HANDLE h)
 
 static struct gdi_obj *new_bitmap(int w, int h, void *bits, int bpp)
 {
+    w = MAX(w, 1);
+    int height = h < 0 ? -h : MAX(h, 1);
+    /* like Windows, a bitmap too large to hold fails instead of wrapping its size */
+    if (w > 0x10000 || height > 0x10000 || (uint64_t)w * (uint64_t)height * (uint64_t)MAX(bpp, 1) > 8ull << 30) {
+        klog("win32: bitmap of %d x %d at %d bits refused", w, height, bpp);
+        return NULL;
+    }
     struct gdi_obj *o = new_obj(OBJ_BITMAP);
     if (!o)
         return NULL;
-    w = MAX(w, 1);
-    int height = h < 0 ? -h : MAX(h, 1);
     o->bpp = bpp;
     size_t stride = (size_t)(((w * bpp + 31) / 32) * 4);
     if (!bits) {

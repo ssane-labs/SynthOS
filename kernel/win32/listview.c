@@ -115,6 +115,7 @@ enum {
 struct lv_col {
     char *text;
     int width, fmt, image;
+    uint64_t param; /* HDITEM lParam */
 };
 
 struct lv_item {
@@ -626,7 +627,7 @@ static LRESULT insert_col(struct w32_window *w, struct lv *s, int at, const uint
     if (s->cols)
         memcpy(cols, s->cols, sizeof(*cols) * (size_t)s->ncols);
     memmove(cols + at + 1, cols + at, sizeof(*cols) * (size_t)(s->ncols - at));
-    cols[at] = (struct lv_col){NULL, 80, 0, -1};
+    cols[at] = (struct lv_col){NULL, 80, 0, -1, 0};
     apply_col(&cols[at], p, wide);
     w32_free(s->cols);
     s->cols = cols;
@@ -933,7 +934,8 @@ static LRESULT text_width(struct w32_window *w, uintptr_t text, bool wide)
 /* SysHeader32 of a report list view: a hidden child that answers HDM_* from the list's columns */
 enum { HDM_GETITEMCOUNT = 0x1200, HDM_GETITEMA = 0x1203, HDM_SETITEMA = 0x1204, HDM_LAYOUT = 0x1205,
        HDM_GETITEMRECT = 0x1207, HDM_GETITEMW = 0x120b, HDM_SETITEMW = 0x120c, HDM_GETORDERARRAY = 0x1211,
-       HDM_SETORDERARRAY = 0x1212, HDI_WIDTH = 1, HDI_TEXT = 2, HDI_FORMAT = 4, HDI_ORDER = 0x80 };
+       HDM_SETORDERARRAY = 0x1212, HDI_WIDTH = 1, HDI_TEXT = 2, HDI_FORMAT = 4, HDI_LPARAM = 8, HDI_IMAGE = 0x20,
+       HDI_ORDER = 0x80 };
 
 static void header_item(struct lv_col *c, int i, uint8_t *p, bool wide, bool set)
 {
@@ -945,6 +947,12 @@ static void header_item(struct lv_col *c, int i, uint8_t *p, bool wide, bool set
             c->width = MAX(0, get32(p + 4));
         if (mask & HDI_FORMAT)
             c->fmt = get32(p + (x64 ? 28 : 20)) & 3;
+        if (mask & HDI_LPARAM) {
+            c->param = 0;
+            memcpy(&c->param, p + (x64 ? 32 : 24), (size_t)ptr_size());
+        }
+        if (mask & HDI_IMAGE)
+            c->image = get32(p + (x64 ? 40 : 28));
         if (mask & HDI_TEXT) {
             char *t = dup_text(get_ptr(p + 8), wide);
             if (t != CALLBACK_TEXT) {
@@ -960,6 +968,10 @@ static void header_item(struct lv_col *c, int i, uint8_t *p, bool wide, bool set
         int fmt = (c->fmt & 3) | 0x4000;
         memcpy(p + (x64 ? 28 : 20), &fmt, 4);
     }
+    if (mask & HDI_LPARAM)
+        memcpy(p + (x64 ? 32 : 24), &c->param, (size_t)ptr_size());
+    if (mask & HDI_IMAGE)
+        memcpy(p + (x64 ? 40 : 28), &c->image, 4);
     if (mask & HDI_ORDER)
         memcpy(p + (x64 ? 44 : 32), &i, 4);
     uintptr_t out = get_ptr(p + 8);
