@@ -511,9 +511,9 @@ static struct opd shift_amount(struct tg *g, const struct opd *b)
 
 /* multisampled textures are plain 2D ones (one sample, as in the software pipeline) unless g->ms has them */
 static const char *const target_name[] = {"", "BUFFER", "1D", "2D", "2D", "3D", "CUBE", "1D_ARRAY", "2D_ARRAY",
-                                          "2D_ARRAY", "CUBE_ARRAY"};
+                                          "2D_ARRAY", "CUBEARRAY"};
 static const char *const shadow_name[] = {"", "BUFFER", "SHADOW1D", "SHADOW2D", "2D", "3D", "SHADOWCUBE",
-                                          "SHADOW1D_ARRAY", "SHADOW2D_ARRAY", "2D_ARRAY", "SHADOWCUBE_ARRAY"};
+                                          "SHADOW1D_ARRAY", "SHADOW2D_ARRAY", "2D_ARRAY", "SHADOWCUBEARRAY"};
 
 /* texture instructions the way GL samples (virglrenderer takes TEX, TXL, TXB, TXD, TXF and TXQ, not SAMPLE*): SAMP[u]
    is both a view and a sampler state, a unit of struct dxbc_tgsi the backend binds at slot u. The
@@ -584,8 +584,8 @@ static void texture(struct tg *g, const struct dxbc_ins *in, int kind)
         g->plain_tex |= 1u << u;
     const char *target = cmp ? shadow_name[dim] : tex_target(g, u);
     bool four = coord_count[dim] == 4; /* cube arrays: nothing left in the coordinate for a level or reference */
-    if (gather && (four || dim == 2 || dim == 7 || dim == 5))
-        return (void)fail(g, "gather from a 1D, 3D or cube array texture");
+    if (gather && (dim == 2 || dim == 7 || dim == 5))
+        return (void)fail(g, "gather from a 1D or 3D texture");
     struct opd c = scratch_dst(g, 0, 15), cw = scratch_dst(g, 0, 8), cz = scratch_dst(g, 0, 4);
     struct opd e = scratch_dst(g, 1, 15), ex = scratch_dst(g, 1, 1), ey = scratch_dst(g, 1, 2);
     emit1(g, "MOV", false, &c, &in->o[1]);
@@ -598,9 +598,9 @@ static void texture(struct tg *g, const struct dxbc_ins *in, int kind)
         extra = four;
     } else if (gather) {
         name = "TG4";
-        if (cmp) {
+        if (cmp) { /* a cube array's reference goes where the channel would (TG4 SHADOWCUBEARRAY reads src1.x) */
             struct opd ref = scalar_of(ref_op, 0);
-            emit1(g, "MOV", false, dim == 6 || dim == 8 ? &cw : &cz, &ref);
+            emit1(g, "MOV", false, four ? &ex : dim == 6 || dim == 8 ? &cw : &cz, &ref);
         }
         if (po) { /* the offset as integers in TEMP[s0 + 3] */
             struct opd o3 = scratch_dst(g, 3, 7);
@@ -662,7 +662,11 @@ static void texture(struct tg *g, const struct dxbc_ins *in, int kind)
         putu(&g->code, (uint32_t)g->s0 + 3);
         put(&g->code, "]");
     }
-    if (gather) { /* the channel gathered: what the sampler operand selects (comparisons compare the first) */
+    if (gather && cmp && four) {
+        put(&g->code, ", TEMP[");
+        putu(&g->code, (uint32_t)g->s0 + 1);
+        put(&g->code, "].xxxx");
+    } else if (gather) { /* the channel gathered: what the sampler operand selects (comparisons compare the first) */
         int comp = cmp ? 0 : smp->swz[0] & 3;
         put(&g->code, ", IMM[");
         putu(&g->code, (uint32_t)immediate(g, (uint32_t)comp, 0, 0, 0));

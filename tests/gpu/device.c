@@ -716,6 +716,67 @@ static void draw_tests(void)
                     printf("  %06x\n", pixel(10, 30));
                 gd_shader_unref(ps_g);
             }
+            /* a cube and a cube array: two cubes of 2x2 faces, each face one color whose red is 16 (slice + 1); a
+               direction at a face's center reads that face, and gather4 there takes its four texels */
+            {
+                static uint32_t faces[12][4];
+                struct gd_init fi[12];
+                for (int f = 0; f < 12; f++) {
+                    for (int i = 0; i < 4; i++)
+                        faces[f][i] = 0xff008000u | (uint32_t)(16 * (f + 1));
+                    fi[f] = (struct gd_init){(uint64_t)(uintptr_t)faces[f], 8, 16};
+                }
+                struct gd_res_desc cd = {.dim = GD_TEX2D, .width = 2, .height = 2, .mips = 1, .array = 12,
+                                         .format = GD_R8G8B8A8_UNORM, .bind = GD_BIND_SHADER_RESOURCE,
+                                         .misc = GD_MISC_TEXTURECUBE};
+                struct gd_resource *cube = gd_resource_create(&cd, fi, &err);
+                struct gd_view *cv[2] = {NULL, NULL};
+                for (int a = 0; a < 2 && cube; a++)
+                    cv[a] = gd_view_create(cube, &(struct gd_view_desc){.kind = GD_VIEW_SRV, .dim = a ? 10u : 9u,
+                                                                        .slices = a ? 12u : 6u}, &err);
+                expect(cube && cv[0] && cv[1], "a cube array texture and its cube and cube array views");
+                /* sample (0,0,-1) of the cube: face 5; sample (0,1,0) of cube 1: slice 8; gather4 (-1,0,0) of
+                   cube 1: slice 7 */
+                static const float dir[3][4] = {{0, 0, -1, 0}, {0, 1, 0, 1}, {-1, 0, 0, 1}};
+                static const uint32_t want[3] = {0x008060, 0x008090, 0x808080};
+                static const char *what[3] = {"sampling a cube", "sampling a cube array",
+                                              "gather4 from a cube array"};
+                for (int k = 0; k < 3 && cv[0] && cv[1]; k++) {
+                    in_sig("SV_Position", 0, 1, 0, 15), in_sig("COLOR", 0, 0, 1, 15);
+                    out_sig("SV_Target", 0, 0, 0, 15);
+                    op(88, (k ? 10 : 6) << 11), code[n++] = 7u << 12 | 1u << 20, code[n++] = 1, code[n++] = 0x5555,
+                        end(); /* dcl_resource_texturecube(array) t1 */
+                    op(90, 0), code[n++] = 6u << 12 | 1u << 20, code[n++] = 0, end();
+                    op(k == 2 ? 109 : 69, 0), dst(OUT, 0, 15), imm4(dir[k][0], dir[k][1], dir[k][2], dir[k][3]);
+                    src(RES, 1, XYZW);
+                    if (k == 2)
+                        code[n++] = 2u | 2u << 2 | 6u << 12 | 1u << 20, code[n++] = 0, end(); /* s0.x: red */
+                    else
+                        code[n++] = 6u << 12 | 1u << 20, code[n++] = 0, end();
+                    op(62, 0), end();
+                    size = container(0, 1);
+                    struct gd_shader *ps_c = gd_shader_create(blob, (uint32_t)size, e);
+                    if (!ps_c) {
+                        expect(false, what[k]);
+                        continue;
+                    }
+                    uint64_t host_before = gd_host_draws();
+                    gd_set_shader(ctx, 0, ps_c);
+                    gd_set_shader_resource(ctx, 0, 1, cv[k ? 1 : 0]);
+                    draw_verts(tv, 6);
+                    expect(pixel(10, 30) == want[k] && pixel(50, 30) == want[k] &&
+                               (!host_before || gd_host_draws() > host_before), what[k]);
+                    if (pixel(10, 30) != want[k])
+                        printf("  %06x\n", pixel(10, 30));
+                    gd_set_shader_resource(ctx, 0, 1, NULL);
+                    gd_shader_unref(ps_c);
+                }
+                for (int a = 0; a < 2; a++)
+                    if (cv[a])
+                        gd_view_unref(cv[a]);
+                if (cube)
+                    gd_resource_unref(cube);
+            }
             /* lod: the texture spans the screen, two texels over 64 pixels: 2^-5 texels a pixel,
                level 0 after clamping */
             {
