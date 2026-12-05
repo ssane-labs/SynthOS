@@ -917,8 +917,8 @@ static void draw_tests(void)
         expect((tris == 16 || tris == 0) && after.shader_faults == before.shader_faults &&
                    pixel(60, 4) == 0x00ff00 && pixel(40, 20) == 0x00ff00 && pixel(4, 60) == 0,
                "a tessellated patch is drawn as 16 triangles");
-        /* stream output after tessellation: the domain shader again, in the geometry slot with a declaration; the
-           host writes its triangles' positions (in software the stream output then stays unwritten) */
+        /* stream output after tessellation: the domain shader again, in the geometry slot with a declaration; its
+           triangles' positions are written (16 of them in software, as many as the host makes on its card) */
         struct gd_shader *dso = gd_shader_create(blob, (uint32_t)size, terr);
         struct gd_so_entry tso[1] = {{0, "SV_Position", 0, 0, 4, 0}};
         uint32_t tstride = 16;
@@ -933,9 +933,12 @@ static void draw_tests(void)
             gd_set_shader(ctx, 2, NULL);
             float w[4];
             memcpy(w, gd_subresource(tsob, 0, NULL) + 16 * 47, 16); /* the last vertex */
-            if (gd_host_draws() > host_before)
-                expect(gd_so_filled(tsob) >= 16 * 3 * 16 && gd_so_filled(tsob) % 48 == 0 && w[3] == 1,
-                       "stream output after tessellation"); /* whole triangles, as many as the host makes */
+            bool host = gd_host_draws() > host_before;
+            expect((host ? gd_so_filled(tsob) >= 16 * 3 * 16 : gd_so_filled(tsob) == 16 * 3 * 16) &&
+                       gd_so_filled(tsob) % 48 == 0 && w[3] == 1,
+                   "stream output after tessellation"); /* whole triangles */
+            if (!host && gd_so_filled(tsob) != 16 * 3 * 16)
+                printf("  %u bytes\n", gd_so_filled(tsob));
         }
         if (tsob)
             gd_resource_unref(tsob);
@@ -972,6 +975,24 @@ static void draw_tests(void)
                    "a geometry shader after the domain shader");
             if (pixel(40, 20) != 0x0000ff)
                 printf("  %u triangles, pixel %06x\n", (unsigned)tris, pixel(40, 20));
+            /* the same with stream output and nothing rasterized: its triangles land in the buffer only */
+            struct gd_resource *gsob = buffer(tzero, sizeof(tzero), GD_BIND_STREAM_OUTPUT);
+            if (gsob && gd_shader_set_so(tgs, tso, 1, &tstride, 1, 0xffffffffu)) {
+                uint64_t host_before = gd_host_draws();
+                gd_clear_rtv(rtv, (const float[4]){0, 0, 0, 1});
+                gd_set_so_target(ctx, 0, gsob, 0);
+                draw_verts(tp, 3);
+                gd_set_so_target(ctx, 0, NULL, 0);
+                bool host = gd_host_draws() > host_before;
+                uint32_t filled = gd_so_filled(gsob);
+                expect((host ? filled >= 16 * 3 * 16 : filled == 16 * 3 * 16) && filled % 48 == 0 &&
+                           pixel(40, 20) == 0,
+                       "a geometry shader after the domain shader, to stream output only");
+                if (!host && filled != 16 * 3 * 16)
+                    printf("  %u bytes\n", filled);
+            }
+            if (gsob)
+                gd_resource_unref(gsob);
             gd_set_shader(ctx, 2, NULL);
             gd_shader_unref(tgs);
         }

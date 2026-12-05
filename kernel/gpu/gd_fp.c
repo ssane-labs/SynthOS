@@ -2033,7 +2033,12 @@ static void tess_draw(struct draw *d, struct rs_target *t, struct rs_state *s, u
                 goto draw;
     }
 draw:
-    if (g.ni) {
+    if (d->so) { /* stream output: whole primitives, the geometry shader's or the tessellator's */
+        static const uint8_t gs_per[6] = {3, 1, 2, 2, 3, 3};
+        uint32_t per = gs ? gs_per[gs->gs_out < 6 ? gs->gs_out : 5] : mesh.per > 0 ? (uint32_t)mesh.per : 3;
+        so_write(d, g.verts, g.floats, g.ind, g.ni, per);
+    }
+    if (g.ni && t) {
         static const enum rs_topology out_topo[6] = {RS_TRIANGLES, RS_POINTS, RS_LINES, RS_LINES, RS_TRIANGLES,
                                                      RS_TRIANGLES};
         struct rs_state ts = *s;
@@ -2117,6 +2122,31 @@ static bool stream_out(struct draw *d, enum rs_topology topo, bool indexed, uint
         kfree(idx);
     }
     return so->so->rasterized == 0; /* everything goes to stream 0 */
+}
+
+/* stream output of a tessellated draw, from the geometry shader or the domain shader made for stream output in the
+   geometry slot; false: the draw is not rasterized as well */
+static bool tess_stream_out(struct draw *d, bool indexed, uint32_t count, uint32_t start, int32_t base_vertex,
+                            uint32_t instances, uint32_t cps)
+{
+    struct gd_context *c = d->c;
+    struct gd_shader *so = c->stage[DXBC_GS].shader;
+    if (!so || !so->so || (so->sh.stage != DXBC_GS && so->sh.stage != DXBC_DS))
+        return true;
+    bool any = false;
+    for (int b = 0; b < GD_SLOTS_SO; b++)
+        any |= c->so[b] != NULL;
+    uint32_t *idx = NULL;
+    if (any && (!indexed || (idx = read_indices(c, start, &count)))) {
+        d->so = so->so;
+        for (uint32_t inst = 0; inst < instances; inst++) {
+            d->instance = inst;
+            tess_draw(d, NULL, NULL, count, start, idx, base_vertex, cps);
+        }
+        d->so = NULL;
+        kfree(idx);
+    }
+    return so->so->rasterized == 0;
 }
 
 /* the software pipeline is about to draw or dispatch: what it may read or write comes back from the host's graphics
@@ -2228,6 +2258,10 @@ void gd_draw(struct gd_context *c, bool indexed, uint32_t count, uint32_t start,
     make_env(&d->ps_env, &c->stage[DXBC_PS]);
     d->first_instance = start_instance;
     if (!tess && !stream_out(d, topo, indexed, count, start, base_vertex, instances)) {
+        kfree(d);
+        return;
+    }
+    if (tess && !tess_stream_out(d, indexed, count, start, base_vertex, instances, cps)) {
         kfree(d);
         return;
     }
