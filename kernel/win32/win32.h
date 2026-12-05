@@ -600,6 +600,8 @@ struct w32_sig {
 uint32_t w32_int_args(const void *fn);
 void w32_builtin_names(const char *module, void (*fn)(const char *name, void *arg), void *arg);
 uint32_t w64_builtin_image(const char *name, uint32_t *size);
+/* whether the 64-bit layer has a module of this (lower-case) name */
+bool w64_has_module(const char *name);
 uint32_t w32_vm_alloc_at(uint32_t base, uint32_t size);
 void w32_nt_stubs_map(void);
 #ifdef __x86_64__

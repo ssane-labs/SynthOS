@@ -893,6 +893,8 @@ sys64 | grep dcwindow
 dcwindow screen=1 memory=0
 sys64 | grep dxgi
 dxgi made=1 vendor=1414 device=8c software=1 more=1 outputs=1 umd=1 Microsoft Basic Render Driver
+sys64 | grep dinput
+dinput load=1 create=0 devices=2 kbd=0 acquire=0 state=0 events=0 mouse=0 xinput=1167
 sys64 | grep codehook
 codehook protect=1 old=20 rwx=40 result=40
 sys64 | grep sandbox

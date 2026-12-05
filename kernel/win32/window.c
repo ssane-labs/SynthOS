@@ -687,6 +687,8 @@ static HANDLE class_menu(struct w32_class *c, HANDLE inst)
                            c->menu_name ? c->menu_name : (LPCSTR)c->menu_ord) : NULL;
 }
 
+static void send_size_move(struct w32_window *w);
+
 static HANDLE create_window(DWORD ex, const char *class_name, const char *title, const void *raw_title,
                             const void *raw_class, DWORD style, int x, int y, int width, int height, HANDLE parent_h,
                             HANDLE menu, HANDLE instance, void *param, bool unicode)
@@ -816,8 +818,11 @@ static HANDLE create_window(DWORD ex, const char *class_name, const char *title,
     }
     if (w->destroyed)
         return NULL;
-    w32_send(w, WM_SIZE, 0, (LPARAM)((uint32_t)w->rect.w | (uint32_t)w->rect.h << 16));
-    w32_send(w, WM_MOVE, 0, (LPARAM)((uint32_t)(uint16_t)w->rect.x | (uint32_t)(uint16_t)w->rect.y << 16));
+    /* Windows tells an overlapped window its size when it is first shown (the program may not have its handle yet
+       while it is being created); child, pop-up and already visible windows hear it now */
+    w->need_size = !(style & (WS_CHILD | WS_POPUP | WS_VISIBLE));
+    if (!w->need_size)
+        send_size_move(w);
     if (w->menu)
         apply_menu(w);
     if (style & WS_VISIBLE) {
@@ -929,6 +934,14 @@ static BOOL WINAPI DestroyWindow(HANDLE h)
     return w32_destroy_window(h);
 }
 
+static void send_size_move(struct w32_window *w)
+{
+    w->need_size = false;
+    WPARAM how = w->wm && (w->wm->flags & WIN_MAXIMIZED) ? 2 /* SIZE_MAXIMIZED */ : 0;
+    w32_send(w, WM_SIZE, how, (LPARAM)((uint32_t)w->rect.w | (uint32_t)w->rect.h << 16));
+    w32_send(w, WM_MOVE, 0, (LPARAM)((uint32_t)(uint16_t)w->rect.x | (uint32_t)(uint16_t)w->rect.y << 16));
+}
+
 static void show(struct w32_window *w, int cmd)
 {
     bool visible = cmd != SW_HIDE;
@@ -951,6 +964,8 @@ static void show(struct w32_window *w, int cmd)
         return;
     w->visible = visible;
     w32_send(w, WM_SHOWWINDOW, visible, 0);
+    if (visible && w->need_size && !w->destroyed)
+        send_size_move(w);
     if (visible) {
         w32_invalidate(w, NULL, true);
     } else if (is_child(w)) {
@@ -2912,6 +2927,51 @@ short w32_get_key_state(int vk)
 {
     return GetKeyState(vk);
 }
+
+#ifdef SYNTH_X32
+bool w32_program_in_front(void)
+{
+    return program_in_front();
+}
+
+/* virtual key -> DirectInput code (the set 1 scancode, + 0x80 for an extended one); the ones of two keys (Shift,
+   Ctrl, Alt) give the left one here and the right one in w32_vk_dik's second answer */
+static const uint8_t vk_dik[256] = {
+    [0x08] = 0x0e, [0x09] = 0x0f, [0x0d] = 0x1c, [0x10] = 0x2a, [0x11] = 0x1d, [0x12] = 0x38, [0x13] = 0xc5,
+    [0x14] = 0x3a, [0x1b] = 0x01, [0x20] = 0x39, [0x21] = 0xc9, [0x22] = 0xd1, [0x23] = 0xcf, [0x24] = 0xc7,
+    [0x25] = 0xcb, [0x26] = 0xc8, [0x27] = 0xcd, [0x28] = 0xd0, [0x2c] = 0xb7, [0x2d] = 0xd2, [0x2e] = 0xd3,
+    ['0'] = 0x0b, ['1'] = 0x02, ['2'] = 0x03, ['3'] = 0x04, ['4'] = 0x05, ['5'] = 0x06, ['6'] = 0x07,
+    ['7'] = 0x08, ['8'] = 0x09, ['9'] = 0x0a, ['A'] = 0x1e, ['B'] = 0x30, ['C'] = 0x2e, ['D'] = 0x20,
+    ['E'] = 0x12, ['F'] = 0x21, ['G'] = 0x22, ['H'] = 0x23, ['I'] = 0x17, ['J'] = 0x24, ['K'] = 0x25,
+    ['L'] = 0x26, ['M'] = 0x32, ['N'] = 0x31, ['O'] = 0x18, ['P'] = 0x19, ['Q'] = 0x10, ['R'] = 0x13,
+    ['S'] = 0x1f, ['T'] = 0x14, ['U'] = 0x16, ['V'] = 0x2f, ['W'] = 0x11, ['X'] = 0x2d, ['Y'] = 0x15,
+    ['Z'] = 0x2c, [0x5b] = 0xdb, [0x5c] = 0xdc, [0x5d] = 0xdd, [0x60] = 0x52, [0x61] = 0x4f, [0x62] = 0x50,
+    [0x63] = 0x51, [0x64] = 0x4b, [0x65] = 0x4c, [0x66] = 0x4d, [0x67] = 0x47, [0x68] = 0x48, [0x69] = 0x49,
+    [0x6a] = 0x37, [0x6b] = 0x4e, [0x6d] = 0x4a, [0x6e] = 0x53, [0x6f] = 0xb5, [0x70] = 0x3b, [0x71] = 0x3c,
+    [0x72] = 0x3d, [0x73] = 0x3e, [0x74] = 0x3f, [0x75] = 0x40, [0x76] = 0x41, [0x77] = 0x42, [0x78] = 0x43,
+    [0x79] = 0x44, [0x7a] = 0x57, [0x7b] = 0x58, [0x90] = 0x45, [0x91] = 0x46, [0xa0] = 0x2a, [0xa1] = 0x36,
+    [0xa2] = 0x1d, [0xa3] = 0x9d, [0xa4] = 0x38, [0xa5] = 0xb8, [0xba] = 0x27, [0xbb] = 0x0d, [0xbc] = 0x33,
+    [0xbd] = 0x0c, [0xbe] = 0x34, [0xbf] = 0x35, [0xc0] = 0x29, [0xdb] = 0x1a, [0xdc] = 0x2b, [0xdd] = 0x1b,
+    [0xde] = 0x28,
+};
+
+/* whether the key of a virtual key is held now (either one of Shift, Ctrl and Alt) */
+bool w32_vk_held(int vk)
+{
+    if (vk < 0 || vk > 255 || !vk_dik[vk])
+        return false;
+    int other = vk == 0x10 ? 0x36 : vk == 0x11 ? 0x9d : vk == 0x12 ? 0xb8 : 0;
+    return hal_key_held(vk_dik[vk]) || (other && hal_key_held(other));
+}
+
+/* GetAsyncKeyState: the keys held on the keyboard now, while this program is in front (the mouse buttons always) */
+static short WINAPI GetAsyncKeyState(int vk)
+{
+    if (vk >= 1 && vk <= 6 && vk != 3)
+        return GetKeyState(vk);
+    return program_in_front() && w32_vk_held(vk) ? (short)0x8000 : 0;
+}
+#endif
 
 static int WINAPI GetSystemMetrics(int index)
 {
@@ -5321,7 +5381,12 @@ static const struct w32_export window_exports[] = {
     W32_FN(SetCapture),
     W32_FN(ReleaseCapture), W32_FN(GetCapture), W32_FN(SetFocus), W32_FN(GetFocus), W32_FN(GetCursorPos),
     W32_FN(SetCursorPos), W32_FN(ClipCursor), W32_FN(GetClipCursor), W32_FN(GetKeyState),
-    W32_AS("GetAsyncKeyState", GetKeyState), W32_FN(GetSystemMetrics),
+#ifdef SYNTH_X32
+    W32_FN(GetAsyncKeyState),
+#else
+    W32_AS("GetAsyncKeyState", GetKeyState),
+#endif
+    W32_FN(GetSystemMetrics),
     W32_FN(SystemParametersInfoA), W32_FN(SystemParametersInfoW), W32_FN(SystemParametersInfoForDpi), W32_FN(LoadCursorA),
     W32_AS("LoadCursorW", LoadCursorA), W32_FN(LoadIconA), W32_FN(LoadIconW), W32_FN(LoadImageA),
     W32_FN(LoadImageW),

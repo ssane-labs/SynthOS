@@ -1216,6 +1216,16 @@ struct w32_image *w32_load(const char *name, const char *search_dir, int *error)
         }
         return img;
     }
+#ifdef __x86_64__
+    /* a DLL only the 64-bit layer has (DirectInput, XInput, Media Foundation): its exports, no 32-bit side */
+    if (w32->win64 && w64_has_module(norm)) {
+        static const struct w32_module_def only64 = {.name = "only64"};
+        img = load_builtin(norm);
+        if (img)
+            img->builtin = &only64;
+        return img;
+    }
+#endif
     if (find_on_disk(norm, search_dir, path))
         return load_file(path, norm, error);
     *error = ERROR_MOD_NOT_FOUND;

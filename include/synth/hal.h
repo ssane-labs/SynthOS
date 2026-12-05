@@ -123,6 +123,11 @@ bool hal_cursor_move(const struct framebuffer *fb, int x, int y, bool show);
 void hal_screen_close(int index);
 int hal_key_read(int timeout_ms);
 int hal_key_modifiers(void);
+/* whether a key is held now, by its DirectInput code (the set 1 scancode, + 0x80 for an extended one) */
+bool hal_key_held(int dik);
+/* the presses and releases numbered since..: up to max codes (+ 0x100 for a release); returns the number after the
+   last one given (the count of all so far when out is empty) */
+uint32_t hal_key_changes(uint32_t since, uint16_t *out, int max);
 /* Sticky Keys: bits 0-3 the modifiers held for the next key (KEY_MOD_ bits >> 12), 4-7 those locked, 8 on;
    set -1 only asks, 0 or 1 turns it off or on */
 int hal_sticky_keys(int set);

@@ -8,6 +8,13 @@
 - **Direct3D 11** (Source 2; на Linux — Vulkan). Шейдеры DXBC Shader Model 5.0.
 - Процессор с SSE4.2/AVX, 8 ГБ памяти, видеокарта с 1 ГБ памяти и выше.
 - Сеть (UDP, Steam Datagram Relay), звук (XAudio2/WASAPI; WASAPI сделан, `audio64`), сырой ввод мыши (сделано: `WM_INPUT`, `GetRawInputData/Buffer`, `SendInput`, `ClipCursor`, `ShowCursor`).
+- Клавиатура и игровые контроллеры: `GetAsyncKeyState` по настоящему состоянию клавиш, DirectInput 8 (`dinput8.dll`: клавиатура и мышь, состояние и буфер событий) и XInput (`xinput1_4/1_3/9_1_0.dll`: контроллеров нет, `ERROR_DEVICE_NOT_CONNECTED`) — сделано для 64‑битных программ.
+
+Первая настоящая игровая программа на нашем Direct3D 11 — эмулятор PPSSPP 1.18 (64‑бит): открывает окно, DirectInput,
+XInput и Media Foundation (`MFStartup`) и рисует заставку через «Direct3D 11». Для неё же сделано: перекрытое окно
+получает `WM_SIZE`/`WM_MOVE` при первом `ShowWindow`, а не внутри `CreateWindowEx` (как в Windows: программа в
+`WM_SIZE` спрашивает `GetClientRect` у окна, дескриптор которого ещё не вернулся), операторы C++ `new`/`delete`
+из msvcrt, `LoadLibrary` для модулей, которые есть только в 64‑битном слое.
 
 ## Порядок работ
 

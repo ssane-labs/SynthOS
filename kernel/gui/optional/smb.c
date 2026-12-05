@@ -565,7 +565,7 @@ static int load_saved(struct saved *out, int max)
 
 static void store_saved(const struct saved *list, int n)
 {
-    size_t cap = (size_t)n * 700 + 64, len = 0;
+    size_t cap = (size_t)n * 700 + 128, len = 0; /* the header line is longer than 64 */
     char *text = kmalloc(cap);
     if (!text)
         return;
@@ -577,7 +577,7 @@ static void store_saved(const struct saved *list, int n)
                                  list[i].user[0] ? list[i].user : "-", list[i].domain[0] ? list[i].domain : "-",
                                  list[i].as, pw);
     }
-    vfs_write_all(CONF, text, len);
+    vfs_write_all(CONF, text, MIN(len, cap - 1));
     kfree(text);
 }
 

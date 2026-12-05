@@ -16,6 +16,16 @@ static bool sticky;
 static int latched, locked, alone, taps;
 static uint64_t tap_at;
 
+/* the keys held now, by DirectInput code (the set 1 scancode, + 0x80 for an 0xe0 one), and the last presses and
+   releases in order (the code, + 0x100 for a release), numbered from 0; for games, so only in the 64-bit kernel (the
+   32-bit one has no room left below 3.5 MiB) */
+#ifdef __x86_64__ /* the 64-bit kernel */
+static uint8_t held[256];
+#define CHANGES 128
+static uint16_t changes[CHANGES];
+static uint32_t change_count;
+#endif
+
 static const char normal_map[0x3a] = {
     0, 27, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 8, 9,
     'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n', 0, 'a', 's',
@@ -146,6 +156,15 @@ static void handle(uint8_t sc)
     uint8_t code = sc & 0x7f;
     bool ext = extended;
     extended = false;
+#ifdef __x86_64__ /* the 64-bit kernel */
+    if (!(ext && (code == 0x2a || code == 0x36))) { /* not the fake shifts around an extended key */
+        uint8_t dik = (uint8_t)(code | (ext ? 0x80 : 0));
+        if (held[dik] == release) { /* a change, not the typematic repeat */
+            changes[change_count++ % CHANGES] = (uint16_t)(dik | (release ? 0x100 : 0));
+            held[dik] = !release;
+        }
+    }
+#endif
 
     if (ext && (code == 0x5b || code == 0x5c)) {
         if (!release && !super) {
@@ -216,6 +235,24 @@ static void handle(uint8_t sc)
         push(key);
     }
 }
+
+#ifdef __x86_64__ /* the 64-bit kernel */
+bool hal_key_held(int dik)
+{
+    return dik >= 0 && dik < 256 && held[dik];
+}
+
+uint32_t hal_key_changes(uint32_t since, uint16_t *out, int max)
+{
+    uint32_t flags = cpu_irq_save(), n = change_count;
+    if (n - since > CHANGES)
+        since = n - CHANGES;
+    for (int i = 0; since != n && i < max; i++, since++)
+        out[i] = changes[since % CHANGES];
+    cpu_irq_restore(flags);
+    return since;
+}
+#endif
 
 void keyboard_scancode(uint8_t code)
 {
