@@ -39,6 +39,7 @@ struct dxbc_shader {
     int max_in_reg, max_out_reg;
     int pos_in_reg;            /* the pixel shader's SV_Position input, or -1 */
     int depth_out;             /* writes oDepth */
+    int mask_out;              /* writes oMask */
     uint8_t interp[32];        /* pixel shader inputs: D3D_INTERPOLATION_MODE (1 constant, 2 linear, 4 noperspective...) */
     bool discards;
     /* compute shaders */

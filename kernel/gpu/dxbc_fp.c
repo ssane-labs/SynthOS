@@ -340,6 +340,8 @@ bool dxbc_parse(struct dxbc_shader *sh, const void *blob, size_t size)
                 sh->max_out_reg = o.idx[0].imm > sh->max_out_reg ? o.idx[0].imm : sh->max_out_reg;
             if (o.type == T_ODEPTH || o.type == T_ODEPTH_GE || o.type == T_ODEPTH_LE)
                 sh->depth_out = 1;
+            if (o.type == T_OMASK)
+                sh->mask_out = 1;
         } else if (!is_decl(op)) {
             if (sh->ncode == cap) {
                 struct dxbc_ins *more = kmalloc(sizeof(struct dxbc_ins) * (size_t)cap * 2);
@@ -376,9 +378,12 @@ bool dxbc_parse(struct dxbc_shader *sh, const void *blob, size_t size)
                 sh->discards = true;
             if (op == OP_SYNC && (t & (1u << 11)))
                 sh->syncs = true;
-            for (int k = 0; k < in->nops; k++)
-                if (in->o[k].type == T_ODEPTH)
+            for (int k = 0; k < in->nops; k++) {
+                if (in->o[k].type == T_ODEPTH || in->o[k].type == T_ODEPTH_GE || in->o[k].type == T_ODEPTH_LE)
                     sh->depth_out = 1;
+                if (in->o[k].type == T_OMASK)
+                    sh->mask_out = 1;
+            }
         }
         p = next;
     }
@@ -1504,14 +1509,46 @@ bool dxbc_run(const struct dxbc_shader *sh, const struct dxbc_env *env, struct d
             write_dst(&m, in, &in->o[0], mask, val);
             break;
         }
-        case OP_EVAL_SNAPPED: /* the input at a sample, an offset or the centroid: with one sample, the pixel's */
+        case OP_EVAL_SNAPPED: /* the input at a sample, an offset (sixteenths of a pixel) or the centroid */
         case OP_EVAL_SAMPLE_INDEX:
-        case OP_EVAL_CENTROID:
+        case OP_EVAL_CENTROID: {
+            uint32_t all[4][4], n = m.lanes->raster_samples;
             for (int l = 0; l < 4; l++)
-                if (mask & (1u << l))
-                    read_src(&m, &in->o[1], l, false, val[l]);
+                read_src(&m, &in->o[1], l, false, all[l]);
+            for (int l = 0; l < 4; l++) {
+                if (!(mask & (1u << l)))
+                    continue;
+                float ox = 0, oy = 0; /* from the centre, in pixels */
+                uint32_t k[4] = {0, 0, 0, 0};
+                if (op != OP_EVAL_CENTROID && in->nops > 2)
+                    read_src(&m, &in->o[2], l, true, k);
+                if (op == OP_EVAL_SNAPPED) {
+                    ox = (float)((int32_t)(k[0] << 28) >> 28) / 16, oy = (float)((int32_t)(k[1] << 28) >> 28) / 16;
+                } else if (op == OP_EVAL_SAMPLE_INDEX && n > 1) {
+                    int x, y;
+                    dxbc_sample_pos(n, k[0], &x, &y);
+                    ox = (float)x / 16, oy = (float)y / 16;
+                } else if (op == OP_EVAL_CENTROID && n > 1) { /* partly covered: the covered samples' middle */
+                    uint32_t c = m.lanes->coverage[l], full = (1u << n) - 1, count = 0;
+                    if (c && (c & full) != full) {
+                        for (uint32_t i = 0; i < n; i++)
+                            if (c >> i & 1) {
+                                int x, y;
+                                dxbc_sample_pos(n, i, &x, &y);
+                                ox += (float)x / 16, oy += (float)y / 16, count++;
+                            }
+                        ox /= (float)count, oy /= (float)count;
+                    }
+                }
+                int row = l & 2, col = l & 1; /* the input changes across the quad as much as this */
+                for (int c = 0; c < 4; c++) {
+                    float dx = F(all[row | 1][c]) - F(all[row][c]), dy = F(all[2 | col][c]) - F(all[col][c]);
+                    val[l][c] = ox == 0 && oy == 0 ? all[l][c] : U(F(all[l][c]) + dx * ox + dy * oy);
+                }
+            }
             write_dst(&m, in, &in->o[0], mask, val);
             break;
+        }
         default: {
             if (memory_op(&m, in, mask, val)) {
                 bool writes = op == OP_LD_RAW || op == OP_LD_STRUCTURED || op == OP_LD_UAV_TYPED || op == OP_BUFINFO ||

@@ -350,6 +350,89 @@ static void draw_tests(void)
                    "each sample has its own depth");
             if (!close_rgb(at10 & 0xffffff, 0x800080))
                 printf("gd: %06x %06x %06x\n", at5 & 0xffffff, at10 & 0xffffff, at11 & 0xffffff);
+            /* a pixel shader that reads SV_SampleIndex runs once a sample: sample k gets red k / 3, so a covered
+               pixel resolves to half red */
+            in_sig("SV_Position", 0, 1, 0, 15), in_sig("SV_SampleIndex", 0, 10, 1, 1);
+            out_sig("SV_Target", 0, 0, 0, 15);
+            op(86, 0), dst(TEMP, 0, 1), sel(IN, 1, 0), end(); /* utof r0.x, v1.x */
+            op(56, 0), dst(OUT, 0, 1), sel(TEMP, 0, 0), immf(1.0f / 3), end();
+            op(54, 0), dst(OUT, 0, 14), imm4(0, 0, 0, 1), end();
+            op(62, 0), end();
+            char serr[64];
+            size_t ssize = container(0, 1);
+            struct gd_shader *ps_each = gd_shader_create(blob, (uint32_t)ssize, serr);
+            expect(ps_each != NULL, "a pixel shader reading SV_SampleIndex parses");
+            if (ps_each) {
+                uint64_t before = gd_host_draws();
+                gd_set_depth_target(ctx, NULL);
+                gd_clear_rtv(mrtv, (const float[4]){0, 0, 0, 1});
+                gd_set_shader(ctx, 0, ps_each);
+                quad(v, -1, -1, 1, 1, 0.5f, red);
+                draw_verts(v, 6);
+                gd_set_shader(ctx, 0, ps_color);
+                mp = gd_subresource(mrt, 0, &l);
+                memcpy(&at10, mp + 20 * l.row_pitch + 10 * 4, 4);
+                bool on_host = gd_host_draws() > before;
+                uint32_t s3[4] = {0, 0, 0, 0};
+                if (!on_host)
+                    gd_texel_fetch(msrv, (const int32_t[4]){10, 20, 0, 0}, (const int[3]){0, 0, 0}, 3, s3);
+                expect(close_rgb(at10 & 0xffffff, 0x000080) && (on_host || bitsf(s3[0]) == 1),
+                       "the pixel shader runs once a sample for SV_SampleIndex");
+                if (!close_rgb(at10 & 0xffffff, 0x000080))
+                    printf("gd: %06x%s\n", at10 & 0xffffff, on_host ? " (host)" : "");
+                gd_shader_unref(ps_each);
+            }
+            /* eval_snapped a quarter pixel right and eval_sample_index of sample 1 (6/16 right) on red rising by 1/64
+               a pixel: (eval - centre) * 64 gives 0.25 and 0.375 */
+            in_sig("SV_Position", 0, 1, 0, 15), in_sig("COLOR", 0, 0, 1, 15);
+            out_sig("SV_Target", 0, 0, 0, 15);
+            op(203, 0), dst(TEMP, 0, 15), src(IN, 1, XYZW), immv(4, 0, 0, 0), end(); /* eval_snapped */
+            op(204, 0), dst(TEMP, 1, 15), src(IN, 1, XYZW), immu(1), end();          /* eval_sample_index */
+            op(56, 0), dst(TEMP, 2, 1), sel(IN, 1, 0), immf(-64), end();
+            op(50, 0), dst(OUT, 0, 1), sel(TEMP, 0, 0), immf(64), sel(TEMP, 2, 0), end();
+            op(50, 0), dst(OUT, 0, 2), sel(TEMP, 1, 0), immf(64), sel(TEMP, 2, 0), end();
+            op(54, 0), dst(OUT, 0, 12), imm4(0, 0, 0, 1), end();
+            op(62, 0), end();
+            ssize = container(0, 3);
+            struct gd_shader *ps_off = gd_shader_create(blob, (uint32_t)ssize, serr);
+            expect(ps_off != NULL, "eval_snapped and eval_sample_index parse");
+            if (ps_off) {
+                gd_clear_rtv(mrtv, (const float[4]){0, 0, 0, 1});
+                gd_set_shader(ctx, 0, ps_off);
+                quad(v, -1, -1, 1, 1, 0.5f, red);
+                for (int i = 0; i < 6; i++)
+                    v[i].c[0] = (v[i].p[0] + 1) / 2;
+                draw_verts(v, 6);
+                gd_set_shader(ctx, 0, ps_color);
+                mp = gd_subresource(mrt, 0, &l);
+                memcpy(&at10, mp + 20 * l.row_pitch + 10 * 4, 4);
+                expect(close_rgb(at10 & 0xffffff, 0x006040), "eval_snapped and eval_sample_index off the centre");
+                if (!close_rgb(at10 & 0xffffff, 0x006040))
+                    printf("gd: %06x\n", at10 & 0xffffff);
+                gd_shader_unref(ps_off);
+            }
+            /* oMask 5: samples 0 and 2 only, so a covered pixel resolves to half its colour */
+            in_sig("SV_Position", 0, 1, 0, 15), in_sig("COLOR", 0, 0, 1, 15);
+            out_sig("SV_Target", 0, 0, 0, 15), out_sig("SV_Coverage", 0, 0, 0xffffffffu, 1);
+            op(54, 0), dst(OUT, 0, 15), src(IN, 1, XYZW), end();
+            op(54, 0), code[n++] = 1u | 15u << 12, immu(5), end(); /* mov oMask, l(5) */
+            op(62, 0), end();
+            ssize = container(0, 1);
+            struct gd_shader *ps_mask = gd_shader_create(blob, (uint32_t)ssize, serr);
+            expect(ps_mask != NULL, "a pixel shader writing oMask parses");
+            if (ps_mask) {
+                gd_clear_rtv(mrtv, (const float[4]){0, 0, 0, 1});
+                gd_set_shader(ctx, 0, ps_mask);
+                quad(v, -1, -1, 1, 1, 0.5f, red);
+                draw_verts(v, 6);
+                gd_set_shader(ctx, 0, ps_color);
+                mp = gd_subresource(mrt, 0, &l);
+                memcpy(&at10, mp + 20 * l.row_pitch + 10 * 4, 4);
+                expect(close_rgb(at10 & 0xffffff, 0x000080), "oMask keeps the samples it names");
+                if (!close_rgb(at10 & 0xffffff, 0x000080))
+                    printf("gd: oMask %06x\n", at10 & 0xffffff);
+                gd_shader_unref(ps_mask);
+            }
             gd_set_render_target(ctx, 0, rtv);
             gd_set_depth_target(ctx, dsv);
         }

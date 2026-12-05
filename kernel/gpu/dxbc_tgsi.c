@@ -34,7 +34,7 @@ struct tg {
     int nimm;
     int xbase[8];          /* x# starts at TEMP[xbase] (indexable temps follow the r#) */
     int s0;                /* scratch temps: TEMP[s0..s0+3] */
-    int depth_reg;         /* OUT[] for oDepth */
+    int depth_reg;         /* OUT[] for oDepth, and the one after it for oMask */
     int8_t sv_in[32];      /* vertex and pixel shader inputs that are system values: SV[n], or -1 */
     int face;              /* the pixel shader's SV_IsFrontFace input register (read from TEMP[s0 + 4]), or -1 */
     int clip_reg[2];       /* the output registers holding clip then cull distances, CLIPDIST[0] and [1], or -1 */
@@ -215,6 +215,11 @@ static void index_text(struct tg *g, const struct opd *o, int d, int slot, int b
 }
 
 /* the register of an operand, without swizzle or modifiers; slot: its place in the instruction (relative indices) */
+static bool is_depth(int type)
+{
+    return type == T_ODEPTH || type == T_ODEPTH_GE || type == T_ODEPTH_LE;
+}
+
 static void reg_text(struct tg *g, const struct opd *o, int slot)
 {
     struct text *t = &g->code;
@@ -290,8 +295,11 @@ static void reg_text(struct tg *g, const struct opd *o, int slot)
         put(t, "SV[0]");
         break;
     case T_ODEPTH:
+    case T_ODEPTH_GE: /* conservative depth: plain depth here */
+    case T_ODEPTH_LE:
+    case T_OMASK:
         put(t, "OUT[");
-        putu(t, (uint32_t)g->depth_reg);
+        putu(t, (uint32_t)g->depth_reg + (o->type == T_OMASK));
         put(t, "]");
         break;
     case T_XTEMP: {
@@ -389,7 +397,7 @@ static void dst_text(struct tg *g, const struct opd *o, int slot)
     struct text *t = &g->code;
     put(t, " ");
     reg_text(g, o, slot);
-    unsigned m = o->type == T_ODEPTH ? 4 : o->mask;
+    unsigned m = is_depth(o->type) ? 4 : o->type == T_OMASK ? 1 : o->mask;
     if (m != 15) {
         char s[6];
         int n = 0;
@@ -460,7 +468,7 @@ static void per_component(struct tg *g, const char *name, const struct dxbc_ins 
 {
     if (dst->type == T_NULL)
         return;
-    unsigned m = dst->type == T_ODEPTH ? 1 : dst->mask;
+    unsigned m = is_depth(dst->type) || dst->type == T_OMASK ? 1 : dst->mask;
     struct opd tmp = scratch_dst(g, 0, m);
     for (int c = 0; c < 4; c++) {
         if (!(m & (1u << c)))
@@ -470,7 +478,7 @@ static void per_component(struct tg *g, const char *name, const struct dxbc_ins 
         emit1(g, name, false, &d, &one);
     }
     struct opd from = temp(g->s0, "xyzw");
-    if (dst->type == T_ODEPTH)
+    if (is_depth(dst->type) || dst->type == T_OMASK)
         from = temp(g->s0, "xxxx");
     emit1(g, "MOV", in->sat, dst, &from);
 }
@@ -1051,7 +1059,8 @@ static void instruction(struct tg *g, int pc)
                 return;
             const struct opd *s[3] = {&o[1], &o[2], &o[3]};
             bool sat = in->sat && !dxbc_int_op(in->op);
-            if (o[0].type == T_ODEPTH) { /* oDepth is one component: through a scratch x, then to .z */
+            if (is_depth(o[0].type) || o[0].type == T_OMASK) { /* one component: through a scratch x, then to .z
+                                                                    (depth) or .x (the sample mask) */
                 struct opd d = scratch_dst(g, 3, 1), x = temp(g->s0 + 3, "xxxx");
                 emit(g, simple_ops[i].name, false, &d, s, simple_ops[i].nsrc);
                 emit1(g, "MOV", sat, &o[0], &x);
@@ -1828,6 +1837,8 @@ static bool declarations(struct tg *g, struct text *t)
     }
     if (sh->depth_out)
         decl_reg(t, "OUT", g->depth_reg, ", POSITION");
+    if (sh->mask_out && sh->stage == DXBC_PS)
+        decl_reg(t, "OUT", g->depth_reg + 1, ", SAMPLEMASK");
     for (int i = 0; i < 32; i++)
         if (g->used_buf >> i & 1)
             decl_reg(t, "BUFFER", i, "");

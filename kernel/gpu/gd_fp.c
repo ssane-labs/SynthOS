@@ -1036,7 +1036,7 @@ struct vs_input {
     bool per_instance;
 };
 
-enum { PSIN_NONE, PSIN_VARY, PSIN_POSITION, PSIN_FRONT, PSIN_ZERO };
+enum { PSIN_NONE, PSIN_VARY, PSIN_POSITION, PSIN_FRONT, PSIN_ZERO, PSIN_SAMPLE };
 
 struct ps_input {
     int kind, from; /* varying number */
@@ -1078,6 +1078,7 @@ struct draw {
     uint32_t write_any;
     bool dual_source;
     uint32_t samples; /* per pixel: the targets' (1: none) */
+    bool per_sample;  /* the pixel shader runs once a sample (SV_SampleIndex, sample interpolation) */
     /* depth and stencil */
     uint8_t *db, *dms; /* dms: sample 0's plane of a multisampled buffer, the others dplane bytes apart */
     size_t dplane;
@@ -1399,7 +1400,12 @@ static bool link_varyings(struct draw *d, uint32_t *flat, uint32_t *noperspectiv
             p->kind = PSIN_FRONT;
             continue;
         }
-        if (s->system_value == 7 || s->system_value == 10) {
+        if (s->system_value == 10) { /* SV_SampleIndex: the shader runs once a sample */
+            p->kind = PSIN_SAMPLE;
+            d->per_sample = true;
+            continue;
+        }
+        if (s->system_value == 7) {
             p->kind = PSIN_ZERO;
             continue;
         }
@@ -1409,11 +1415,12 @@ static bool link_varyings(struct draw *d, uint32_t *flat, uint32_t *noperspectiv
                 same_name(o->name, s->name) && o->index == s->index) { /* from the stream that is drawn */
                 p->kind = PSIN_VARY;
                 p->from = (int)o->reg;
-                int mode = d->ps->interp[s->reg];
+                int mode = d->ps->interp[s->reg]; /* 4, 5, 7: without perspective; 6, 7: at each sample */
                 if (mode == 1)
                     *flat |= 1u << o->reg;
-                else if (mode >= 4 && mode != 5)
+                else if (mode == 4 || mode == 5 || mode == 7)
                     *noperspective |= 1u << o->reg;
+                d->per_sample |= mode == 6 || mode == 7;
                 break;
             }
         }
@@ -1578,8 +1585,45 @@ static float biased(const struct draw *d, const struct rs_quad *q, int p)
 }
 
 /* the pixel shader over a quad: its inputs from q, its outputs in lanes->o; false: it faulted */
+/* an input of pixel p moved (ox, oy) pixels from the centre, by how it changes across the quad */
+static void at_offset(const struct rs_quad *q, int p, int from, float ox, float oy, uint32_t out[4])
+{
+    int row = p & 2, col = p & 1;
+    for (int c = 0; c < 4; c++) {
+        int f = from * 4 + c;
+        float v = q->in[p][f], dx = q->in[row | 1][f] - q->in[row][f], dy = q->in[2 | col][f] - q->in[col][f];
+        out[c] = U(v + dx * ox + dy * oy);
+    }
+}
+
+/* where an input of pixel p is taken, in pixels from the centre: sample k for sample interpolation in a run for
+   that sample, the covered samples' middle for centroid interpolation of a pixel partly covered, else the centre */
+static void input_offset(const struct draw *d, int mode, int sample, uint32_t cover, float *ox, float *oy)
+{
+    *ox = *oy = 0;
+    if (d->samples <= 1)
+        return;
+    if (sample >= 0 && (mode == 6 || mode == 7)) {
+        int x, y;
+        dxbc_sample_pos(d->samples, (uint32_t)sample, &x, &y);
+        *ox = (float)x / 16, *oy = (float)y / 16;
+        return;
+    }
+    uint32_t full = (1u << d->samples) - 1, n = 0;
+    if ((mode != 3 && mode != 5) || !cover || (cover & full) == full)
+        return;
+    for (uint32_t k = 0; k < d->samples; k++)
+        if (cover >> k & 1) {
+            int x, y;
+            dxbc_sample_pos(d->samples, k, &x, &y);
+            *ox += (float)x / 16, *oy += (float)y / 16, n++;
+        }
+    *ox /= (float)n, *oy /= (float)n;
+}
+
+/* sample: the run is for that sample alone (-1: for the pixel); cover: the samples of each pixel it is for */
 static bool ps_shade(const struct draw *d, const struct rs_quad *q, unsigned mask, void *scratch,
-                     struct dxbc_lanes *lanes)
+                     struct dxbc_lanes *lanes, int sample, const uint8_t *cover)
 {
     uint8_t *mem = scratch;
     uint32_t(*v)[4][4] = (uint32_t(*)[4][4])mem;
@@ -1589,12 +1633,26 @@ static bool ps_shade(const struct draw *d, const struct rs_quad *q, unsigned mas
         const struct ps_input *in = &d->psin[r];
         for (int l = 0; l < 4; l++) {
             uint32_t *dst = v[r][l];
+            float ox, oy;
             switch (in->kind) {
-            case PSIN_VARY: memcpy(dst, &q->in[l][in->from * 4], 16); break;
-            case PSIN_POSITION:
-                dst[0] = U((float)(q->x + (l & 1)) + 0.5f), dst[1] = U((float)(q->y + (l >> 1)) + 0.5f);
-                dst[2] = U(q->depth[l]), dst[3] = U(q->w[l] != 0 ? 1.0f / q->w[l] : 1.0f);
+            case PSIN_VARY:
+                input_offset(d, d->ps->interp[r], sample, cover ? cover[l] : 0, &ox, &oy);
+                if (ox == 0 && oy == 0)
+                    memcpy(dst, &q->in[l][in->from * 4], 16);
+                else
+                    at_offset(q, l, in->from, ox, oy, dst);
                 break;
+            case PSIN_POSITION: { /* a run for one sample: where the sample is */
+                int sx = 0, sy = 0;
+                if (sample >= 0)
+                    dxbc_sample_pos(d->samples, (uint32_t)sample, &sx, &sy);
+                float dzx = q->depth[1] - q->depth[0], dzy = q->depth[2] - q->depth[0];
+                float fx = (float)sx / 16, fy = (float)sy / 16;
+                dst[0] = U((float)(q->x + (l & 1)) + 0.5f + fx), dst[1] = U((float)(q->y + (l >> 1)) + 0.5f + fy);
+                dst[2] = U(q->depth[l] + dzx * fx + dzy * fy), dst[3] = U(q->w[l] != 0 ? 1.0f / q->w[l] : 1.0f);
+                break;
+            }
+            case PSIN_SAMPLE: dst[0] = dst[1] = dst[2] = dst[3] = sample >= 0 ? (uint32_t)sample : 0; break;
             case PSIN_FRONT: dst[0] = dst[1] = dst[2] = dst[3] = q->front ? 0xffffffffu : 0; break;
             default: dst[0] = dst[1] = dst[2] = dst[3] = 0; break;
             }
@@ -1604,7 +1662,7 @@ static bool ps_shade(const struct draw *d, const struct rs_quad *q, unsigned mas
                                  .scratch = mem + sizeof(uint32_t[MAX_REGS][4][4]) * 2,
                                  .raster_samples = d->samples > 1 ? d->samples : 0};
     for (int l = 0; l < 4; l++)
-        lanes->coverage[l] = d->samples > 1 ? q->cover[l] : 0, lanes->omask[l] = 0xffffffffu;
+        lanes->coverage[l] = d->samples > 1 && cover ? cover[l] : 0, lanes->omask[l] = 0xffffffffu;
     if (!dxbc_run(d->ps, &d->ps_env, lanes)) {
         note_fault(lanes->error);
         return false;
@@ -1656,6 +1714,9 @@ static void ms_depth(const struct draw *d, const struct rs_quad *q, int p, const
                (size_t)x * d->dbytes, d->dbytes);
 }
 
+static uint64_t ms_pass(const struct draw *d, const struct rs_quad *q, unsigned mask, void *scratch,
+                        const uint8_t *covered, int sample);
+
 static void ps_quad_ms(const struct draw *d, const struct rs_quad *q, unsigned mask, void *scratch)
 {
     bool ds = d->db && (d->depth_test || d->stencil || d->depth_write);
@@ -1674,10 +1735,30 @@ static void ps_quad_ms(const struct draw *d, const struct rs_quad *q, unsigned m
                     mask &= ~(1u << p);
             }
     uint64_t passed = 0; /* what occlusion queries count: samples */
+    bool each = d->ps && d->per_sample; /* once a sample, or once a pixel for all of its samples */
+    for (uint32_t pass = 0; pass < (each ? d->samples : 1); pass++)
+        passed += ms_pass(d, q, mask, scratch, cover, each ? (int)pass : -1);
+    if (passed)
+        __atomic_add_fetch(&stats.pixels, passed, __ATOMIC_RELAXED);
+}
+
+/* one run of the pixel shader over the quad's covered samples (sample >= 0: that sample of each pixel only) and
+   what it writes; how many samples passed */
+static uint64_t ms_pass(const struct draw *d, const struct rs_quad *q, unsigned mask, void *scratch,
+                        const uint8_t *covered, int sample)
+{
+    bool ds = d->db && (d->depth_test || d->stencil || d->depth_write);
+    uint8_t cover[4];
+    for (int p = 0; p < 4; p++) {
+        cover[p] = sample >= 0 ? (uint8_t)(covered[p] & (1u << sample)) : covered[p];
+        if (!cover[p])
+            mask &= ~(1u << p);
+    }
+    uint64_t passed = 0;
     struct dxbc_lanes lanes;
     if (d->ps) {
-        if (!mask || !ps_shade(d, q, mask, scratch, &lanes))
-            return;
+        if (!mask || !ps_shade(d, q, mask, scratch, &lanes, sample, cover))
+            return 0;
         mask &= lanes.live;
     }
     for (int p = 0; p < 4; p++) {
@@ -1718,8 +1799,7 @@ static void ps_quad_ms(const struct draw *d, const struct rs_quad *q, unsigned m
             resolve_pixel(d, rt, x, y);
         }
     }
-    if (passed)
-        __atomic_add_fetch(&stats.pixels, passed, __ATOMIC_RELAXED);
+    return passed;
 }
 
 static void ps_quad(const void *ctx, const struct rs_quad *q, unsigned mask, void *scratch)
@@ -1748,7 +1828,7 @@ static void ps_quad(const void *ctx, const struct rs_quad *q, unsigned mask, voi
         return;
     }
     struct dxbc_lanes lanes;
-    if (!ps_shade(d, q, mask, scratch, &lanes))
+    if (!ps_shade(d, q, mask, scratch, &lanes, -1, NULL))
         return;
     uint32_t (*o)[4][4] = lanes.o;
     mask &= lanes.live;
