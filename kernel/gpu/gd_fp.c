@@ -1722,6 +1722,30 @@ done:
     kfree(ind);
 }
 
+/* one primitive through the geometry shader (every instance of it): its nin vertices' output registers (regs of
+   them at each of vin) in gsv, scratch as the vertex shader's; false when the shader failed */
+static bool gs_prim(struct draw *d, struct gs_out *g, const float *const *vin, int nin, int regs_in, uint32_t prim,
+                    uint8_t *scratch, uint32_t *gsv)
+{
+    const struct dxbc_shader *gs = d->gs;
+    size_t regs = sizeof(uint32_t[MAX_REGS][4][4]) * 2;
+    for (int c = 0; c < nin; c++)
+        memcpy(gsv + (size_t)c * MAX_REGS * 4, vin[c], sizeof(float) * 4 * (size_t)regs_in);
+    uint32_t instances = gs->gs_instances ? gs->gs_instances : 1;
+    for (uint32_t inst = 0; inst < instances; inst++) {
+        struct dxbc_lanes lanes = {.v = (uint32_t(*)[4][4])scratch,
+                                   .o = (uint32_t(*)[4][4])(scratch + sizeof(uint32_t[MAX_REGS][4][4])), .live = 1,
+                                   .scratch = scratch + regs, .gsv = gsv, .gsv_regs = MAX_REGS, .prim_id = prim,
+                                   .gs_instance = inst, .emit = gs_emit, .user = g};
+        g->strip = g->nv;
+        if (!dxbc_run(gs, &d->gs_env, &lanes)) {
+            note_fault(lanes.error);
+            return false;
+        }
+    }
+    return true;
+}
+
 static void gs_draw(struct draw *d, struct rs_target *t, struct rs_state *s, enum rs_topology topo, uint32_t count,
                     uint32_t start, const uint32_t *idx, int32_t base_vertex)
 {
@@ -1754,8 +1778,7 @@ static void gs_draw(struct draw *d, struct rs_target *t, struct rs_state *s, enu
     for (uint32_t v = 0; v < nverts; v += 4)
         vs_run(d, lo + v, nverts - v < 4 ? (int)(nverts - v) : 4, verts + (size_t)v * (size_t)vfloats, scratch);
     /* the primitives, each through the geometry shader */
-    uint32_t (*o)[4][4] = (uint32_t(*)[4][4])(scratch + sizeof(uint32_t[MAX_REGS][4][4]));
-    uint32_t prim = 0, instances = gs->gs_instances ? gs->gs_instances : 1;
+    uint32_t prim = 0;
     uint32_t from = 0;
     for (uint32_t i = 0; i <= count; i++) {
         bool cut = i == count || (idx && idx[i] == 0xffffffffu);
@@ -1782,21 +1805,13 @@ static void gs_draw(struct draw *d, struct rs_target *t, struct rs_state *s, enu
                 uint32_t x = k[1];
                 k[1] = k[2], k[2] = x;
             }
+            const float *vin[6];
             for (int c = 0; c < nin; c++) {
                 uint32_t v = idx ? idx[k[c]] + (uint32_t)base_vertex : start + k[c];
-                const float *src = verts + (size_t)(v - lo) * (size_t)vfloats + 4;
-                memcpy(gsv + (size_t)c * MAX_REGS * 4, src, sizeof(float) * 4 * (size_t)d->out_n);
+                vin[c] = verts + (size_t)(v - lo) * (size_t)vfloats + 4;
             }
-            for (uint32_t inst = 0; inst < instances; inst++) {
-                struct dxbc_lanes lanes = {.v = (uint32_t(*)[4][4])scratch, .o = o, .live = 1,
-                                           .scratch = scratch + regs, .gsv = gsv, .gsv_regs = MAX_REGS,
-                                           .prim_id = prim, .gs_instance = inst, .emit = gs_emit, .user = &g};
-                g.strip = g.nv;
-                if (!dxbc_run(gs, &d->gs_env, &lanes)) {
-                    note_fault(lanes.error);
-                    goto draw;
-                }
-            }
+            if (!gs_prim(d, &g, vin, nin, d->out_n, prim, scratch, gsv))
+                goto draw;
         }
         from = i + 1;
     }
@@ -1823,7 +1838,7 @@ done:
 }
 
 /* a vertex of the tessellated mesh, from the domain shader's outputs, onto the end of g */
-static bool tess_vertex(struct gs_out *g, struct draw *d, uint32_t (*o)[4][4], int lane)
+static bool tess_vertex(struct gs_out *g, int pos_reg, int nregs, uint32_t (*o)[4][4], int lane)
 {
     if (g->nv == g->cap) {
         uint32_t cap = g->cap ? g->cap * 2 : 256;
@@ -1836,11 +1851,11 @@ static bool tess_vertex(struct gs_out *g, struct draw *d, uint32_t (*o)[4][4], i
         g->verts = v, g->cap = cap;
     }
     float *dst = g->verts + (size_t)g->nv++ * (size_t)g->floats;
-    if (d->pos_reg >= 0)
-        memcpy(dst, o[d->pos_reg][lane], 16);
+    if (pos_reg >= 0)
+        memcpy(dst, o[pos_reg][lane], 16);
     else
         memset(dst, 0, 16);
-    for (int k = 0; k < d->nvary; k++)
+    for (int k = 0; k < nregs; k++)
         memcpy(dst + 4 + k * 4, o[k][lane], 16);
     return true;
 }
@@ -1888,7 +1903,7 @@ static void tess_factors(const struct dxbc_shader *hs, const uint32_t (*pc)[4], 
 static void tess_draw(struct draw *d, struct rs_target *t, struct rs_state *s, uint32_t count, uint32_t start,
                       const uint32_t *idx, int32_t base_vertex, uint32_t cps)
 {
-    const struct dxbc_shader *hs = d->hs, *ds = d->ds;
+    const struct dxbc_shader *hs = d->hs, *ds = d->ds, *gs = d->gs;
     uint32_t patches = count / cps, lo = 0xffffffffu, hi = 0;
     for (uint32_t i = 0; i < patches * cps; i++) {
         uint32_t v = idx ? idx[i] + (uint32_t)base_vertex : start + i;
@@ -1903,14 +1918,24 @@ static void tess_draw(struct draw *d, struct rs_target *t, struct rs_state *s, u
     size_t regs = sizeof(uint32_t[MAX_REGS][4][4]) * 2, most = dxbc_scratch(d->vs);
     most = dxbc_scratch(hs) > most ? dxbc_scratch(hs) : most;
     most = dxbc_scratch(ds) > most ? dxbc_scratch(ds) : most;
+    most = gs && dxbc_scratch(gs) > most ? dxbc_scratch(gs) : most;
     size_t cp_bytes = sizeof(uint32_t) * 4 * MAX_REGS * DXBC_MAX_CP;
     float *verts = kmalloc(sizeof(float) * (size_t)vfloats * nverts);
     uint8_t *scratch = kmalloc(regs + most);
     uint32_t *icp = kzalloc(cp_bytes), *ocp = kzalloc(cp_bytes);
     uint32_t(*pcv)[4][4] = kmalloc(sizeof(uint32_t[32][4][4])), (*pc)[4] = kmalloc(sizeof(uint32_t[32][4]));
     struct gs_out g = {.d = d, .floats = 4 + d->nvary * 4};
+    /* with a geometry shader, a patch's points keep all the domain shader's output registers, for it to read */
+    int ds_regs = ds->max_out_reg + 1;
+    for (int i = 0; i < ds->nout; i++)
+        if ((int)ds->out[i].reg + 1 > ds_regs)
+            ds_regs = (int)ds->out[i].reg + 1;
+    ds_regs = ds_regs < 0 ? 0 : ds_regs > MAX_REGS ? MAX_REGS : ds_regs;
+    struct gs_out dsv = {.d = d, .floats = 4 + ds_regs * 4};
+    struct gs_out *pts = gs ? &dsv : &g;
+    uint32_t *gsv = gs ? kmalloc(sizeof(uint32_t) * 4 * MAX_REGS * 6) : NULL;
     struct tess_mesh mesh = {0};
-    if (!verts || !scratch || !icp || !ocp || !pcv || !pc)
+    if (!verts || !scratch || !icp || !ocp || !pcv || !pc || (gs && !gsv))
         goto done;
     for (uint32_t v = 0; v < nverts; v += 4)
         vs_run(d, lo + v, nverts - v < 4 ? (int)(nverts - v) : 4, verts + (size_t)v * (size_t)vfloats, scratch);
@@ -1971,7 +1996,9 @@ static void tess_draw(struct draw *d, struct rs_target *t, struct rs_state *s, u
         if (!tess_patch(&mesh, domain, hs->partitioning, hs->out_prim ? hs->out_prim : 3, edge, inside, hs->max_tess))
             continue; /* culled */
         /* the domain shader on every point of the patch */
-        uint32_t base = g.nv;
+        if (gs)
+            dsv.nv = dsv.ni = 0;
+        uint32_t base = pts->nv;
         for (uint32_t k = 0; k < mesh.npt; k += 4) {
             int n = mesh.npt - k < 4 ? (int)(mesh.npt - k) : 4;
             memset(scratch, 0, regs);
@@ -1985,8 +2012,21 @@ static void tess_draw(struct draw *d, struct rs_target *t, struct rs_state *s, u
                 goto draw;
             }
             for (int q = 0; q < n; q++)
-                if (!tess_vertex(&g, d, o, q))
+                if (gs ? !tess_vertex(&dsv, -1, ds_regs, o, q) : !tess_vertex(&g, d->pos_reg, d->nvary, o, q))
                     goto draw;
+        }
+        if (gs) { /* each primitive of the patch through the geometry shader; its primitive ID is the patch's */
+            uint32_t per = mesh.per > 0 ? (uint32_t)mesh.per : 0;
+            if (!per || per != (uint32_t)(gs->gs_in >= 1 && gs->gs_in <= 3 ? gs->gs_in : 0))
+                continue; /* the geometry shader takes another kind of primitive: D3D11 draws nothing */
+            for (uint32_t k = 0; k + per <= (uint32_t)mesh.nind && !g.full; k += per) {
+                const float *vin[3];
+                for (uint32_t c = 0; c < per; c++)
+                    vin[c] = dsv.verts + (size_t)mesh.ind[k + c] * (size_t)dsv.floats + 4;
+                if (!gs_prim(d, &g, vin, (int)per, ds_regs, p, scratch, gsv))
+                    goto draw;
+            }
+            continue;
         }
         for (uint32_t k = 0; k < mesh.nind; k++)
             if (!tess_index(&g, base + mesh.ind[k]))
@@ -1994,10 +2034,15 @@ static void tess_draw(struct draw *d, struct rs_target *t, struct rs_state *s, u
     }
 draw:
     if (g.ni) {
+        static const enum rs_topology out_topo[6] = {RS_TRIANGLES, RS_POINTS, RS_LINES, RS_LINES, RS_TRIANGLES,
+                                                     RS_TRIANGLES};
         struct rs_state ts = *s;
         ts.vs = gs_fetch;
         d->gso = &g;
-        enum rs_topology topo = mesh.per == 1 ? RS_POINTS : mesh.per == 2 ? RS_LINES : RS_TRIANGLES;
+        enum rs_topology topo = gs                ? out_topo[gs->gs_out < 6 ? gs->gs_out : 5]
+                                : mesh.per == 1 ? RS_POINTS
+                                : mesh.per == 2 ? RS_LINES
+                                                : RS_TRIANGLES;
         int n = rs_draw(t, &ts, topo, g.ni, g.ind, 0);
         stats.triangles += n > 0 ? (uint64_t)n : 0;
         d->gso = NULL;
@@ -2010,8 +2055,11 @@ done:
     kfree(ocp);
     kfree(pcv);
     kfree(pc);
+    kfree(gsv);
     kfree(g.verts);
     kfree(g.ind);
+    kfree(dsv.verts);
+    kfree(dsv.ind);
 }
 
 /* the indices from start on, as 32-bit numbers (the 16-bit restart index as 0xffffffff); count: as many as there are */
@@ -2143,11 +2191,6 @@ void gd_draw(struct gd_context *c, bool indexed, uint32_t count, uint32_t start,
     struct gd_shader *gs = c->stage[DXBC_GS].shader;
     d->gs = gs && gs->sh.stage == DXBC_GS ? &gs->sh : NULL;
     if (tess) {
-        if (d->gs) { /* a geometry shader after the domain shader: not yet */
-            stats.skipped++;
-            kfree(d);
-            return;
-        }
         d->hs = &hs->sh, d->ds = &ds->sh;
         make_env(&d->hs_env, &c->stage[DXBC_HS]);
         make_env(&d->ds_env, &c->stage[DXBC_DS]);

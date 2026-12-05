@@ -941,6 +941,40 @@ static void draw_tests(void)
             gd_resource_unref(tsob);
         if (dso)
             gd_shader_unref(dso);
+        /* a geometry shader after the domain shader: each tessellated triangle passes through it, coloured red */
+        in_sig("SV_Position", 0, 1, 0, 15), in_sig("COLOR", 0, 0, 1, 15);
+        out_sig("SV_Position", 0, 1, 0, 15), out_sig("COLOR", 0, 0, 1, 15);
+        op(93, 3 << 11), end();          /* dcl_inputprimitive triangle */
+        op(92, 5 << 11), end();          /* dcl_outputtopology trianglestrip */
+        op(94, 0), code[n++] = 3, end(); /* dcl_maxout 3 */
+        for (uint32_t i = 0; i < 3; i++) {
+            op(54, 0), dst(OUT, 0, 15); /* mov o0, v[i][0] */
+            code[n++] = 2u | 1u << 2 | (uint32_t)XYZW << 4 | (uint32_t)IN << 12 | 2u << 20, code[n++] = i, code[n++] = 0;
+            end();
+            op(54, 0), dst(OUT, 1, 15), imm4(1, 0, 0, 1), end();
+            op(19, 0), end(); /* emit */
+        }
+        op(62, 0), end();
+        size_t gsize = container(2, 1);
+        struct gd_shader *tgs = gd_shader_create(blob, (uint32_t)gsize, terr);
+        expect(tgs != NULL, "a geometry shader for after tessellation parses");
+        if (tgs) {
+            gd_clear_rtv(rtv, (const float[4]){0, 0, 0, 1});
+            gd_clear_dsv(dsv, 3, 1.0f, 0);
+            gd_set_shader(ctx, 2, tgs);
+            gd_get_stats(&before);
+            draw_verts(tp, 3);
+            gd_get_stats(&after);
+            tris = after.triangles - before.triangles;
+            expect((tris == 16 || tris == 0) && after.shader_faults == before.shader_faults &&
+                       after.skipped == before.skipped && pixel(60, 4) == 0x0000ff && pixel(40, 20) == 0x0000ff &&
+                       pixel(4, 60) == 0,
+                   "a geometry shader after the domain shader");
+            if (pixel(40, 20) != 0x0000ff)
+                printf("  %u triangles, pixel %06x\n", (unsigned)tris, pixel(40, 20));
+            gd_set_shader(ctx, 2, NULL);
+            gd_shader_unref(tgs);
+        }
         gd_set_shader(ctx, 3, NULL);
         gd_set_shader(ctx, 4, NULL);
         gd_set_topology(ctx, 4);
