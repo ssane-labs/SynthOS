@@ -9,7 +9,7 @@
 
 #include "win32.h"
 
-#ifdef SYNTH_X32 /* the 32-bit kernel keeps the stubs in sysdlls.c */
+#if defined(SYNTH_X32) || defined(SYNTH_W32SIG) /* the 32-bit kernel keeps the stubs in sysdlls.c */
 
 struct x32k_net_info {
     uint32_t ip, mask, gateway, dns;
@@ -150,8 +150,10 @@ static DWORD WINAPI GetAdaptersAddresses(DWORD family, DWORD flags, void *reserv
 {
     UNUSED(reserved);
     enum { SKIP_UNICAST = 1, SKIP_DNS = 8, GATEWAYS = 0x80 };
-    struct x32k_net_info nets[4];
+    struct x32k_net_info nets[5];
     int n = family == 23 ? 0 : interfaces(nets, 4);
+    if (family != 23) /* Windows lists its loopback interface too */
+        nets[n++] = (struct x32k_net_info){.ip = 0x7f000001u, .mask = 0xff000000u, .up = 1, .configured = 1};
     bool x64 = w32->win64;
     uint32_t head = x64 ? 448 : 376, uni = x64 ? 64 : 48, gw = x64 ? 32 : 24;
     uint32_t one =
@@ -197,15 +199,19 @@ static DWORD WINAPI GetAdaptersAddresses(DWORD family, DWORD flags, void *reserv
         put_ptr(a + 8 + 6 * ps, w); /* DnsSuffix */
         w += wide_copy(w, "");
         put_ptr(a + 8 + 7 * ps, w); /* Description */
-        w += wide_copy(w, nets[i].wireless ? "SynthOS Wi-Fi adapter" : "SynthOS Ethernet adapter");
+        bool loop = nets[i].ip == 0x7f000001u;
+        uint32_t type = loop ? 24 : nets[i].wireless ? 71 : 6;
+        w += wide_copy(w, loop               ? "Software Loopback Interface 1"
+                          : nets[i].wireless ? "SynthOS Wi-Fi adapter"
+                                             : "SynthOS Ethernet adapter");
         put_ptr(a + 8 + 8 * ps, w); /* FriendlyName */
-        wide_copy(w, nets[i].wireless ? "Wi-Fi" : "Ethernet");
+        wide_copy(w, loop ? "Loopback Pseudo-Interface 1" : nets[i].wireless ? "Wi-Fi" : "Ethernet");
         uint8_t *p = a + 8 + 9 * ps; /* PhysicalAddress */
         memcpy(p, nets[i].mac, 6);
-        put32(p + 8, 6);
+        put32(p + 8, loop ? 0 : 6);
         put32(p + 12, 0x80 | 0x40 | (nets[i].dhcp ? 4 : 0) | 1); /* IPv4, register DNS, DHCP */
         put32(p + 16, 1500);
-        put32(p + 20, nets[i].wireless ? 71 : 6);
+        put32(p + 20, type);
         put32(p + 24, nets[i].up && nets[i].ip ? 1 : 2);
         put32(p + 28, (uint32_t)i + 1); /* Ipv6IfIndex */
         uint8_t *speeds = a + (x64 ? 184 : 144);
@@ -218,7 +224,7 @@ static DWORD WINAPI GetAdaptersAddresses(DWORD family, DWORD flags, void *reserv
             put_ptr(a + (x64 ? 208 : 164), g);
         }
         put32(a + (x64 ? 216 : 168), 25); /* Ipv4Metric */
-        uint64_t luid = (uint64_t)(nets[i].wireless ? 71 : 6) << 48 | (uint64_t)(i + 1) << 24;
+        uint64_t luid = (uint64_t)type << 48 | (uint64_t)(i + 1) << 24;
         memcpy(a + (x64 ? 224 : 176), &luid, 8);
         put32(a + (x64 ? 248 : 192), 1);               /* CompartmentId */
         memcpy(a + (x64 ? 252 : 196), nets[i].mac, 6); /* NetworkGuid */

@@ -904,7 +904,7 @@ static uint32_t WINAPI not_supported3(uint32_t a, uint32_t b, uint32_t c)
     return ERROR_NOT_SUPPORTED;
 }
 
-#ifndef SYNTH_X32
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG)
 static uint32_t WINAPI not_supported5(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e)
 {
     UNUSED(a);
@@ -943,7 +943,7 @@ static const struct w32_export iphlpapi_exports[] = {
     W32_AS("GetIfTable2Ex", not_supported2),
     W32_AS("GetIfTable2", not_supported1),
     W32_AS("ConvertInterfaceLuidToNameW", not_supported3),
-#ifndef SYNTH_X32 /* adapters.c answers these in the 64-bit kernel */
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* adapters.c answers these in the 64-bit kernel */
     W32_AS("GetAdaptersAddresses", not_supported5),
     W32_AS("GetAdaptersInfo", not_supported2),
     W32_AS("GetNetworkParams", not_supported2),
