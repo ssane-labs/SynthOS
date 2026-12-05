@@ -15,6 +15,7 @@ enum {
     W64F_MATH = 64,
     W64F_FILE = 128,
     W64F_SPLIT0 = 1 << 16,
+    W64F_LOGGED = 1 << 17, /* a missing function said so once */
     W64F_INOUT = 1 << 19,
 };
 

@@ -44,6 +44,14 @@ void hal_debug_write(const char *s, size_t n)
     serial_write(s, n);
 }
 
+static bool debug_claimed;
+
+int hal_debug_getc(void)
+{
+    debug_claimed = true;
+    return serial_getc();
+}
+
 static char net_unknown[128];
 
 /* network controllers that no driver took, for Settings > Network: "8086:15f3 Ethernet" */
@@ -101,7 +109,7 @@ int hal_key_read(int timeout_ms)
         if (key != KEY_NONE)
             return key;
         key = keyboard_read();
-        if (key == KEY_NONE)
+        if (key == KEY_NONE && !debug_claimed)
             key = serial_key();
         if (key != KEY_NONE)
             return key;

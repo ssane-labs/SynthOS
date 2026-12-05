@@ -535,6 +535,11 @@ void w32_block(void)
     if (now - polled >= 20) {
         polled = now;
         input_poll();
+        if (input_break_pending() && !w32->detached && !w32->exiting) { /* Ctrl+C ends a program stuck in a wait */
+            w32->exiting = true;
+            w32->exit_code = STATUS_CONTROL_C_EXIT;
+            w32_exit(STATUS_CONTROL_C_EXIT);
+        }
     }
     if (now != net_polled) {
         net_polled = now;
@@ -1474,6 +1479,7 @@ static bool signaled(HANDLE h, struct w32_object *o)
     case WH_THREAD: return o->child ? o->child->done : o->thread->done;
     case WH_PROCESS: return !o->child || o->child->done;
     case WH_TIMER: return o->due && hal_ticks_ms() >= o->due;
+    case WH_STDIN: return !stream_is_console(w32->ctx->in) || w32_console_peek();
     default: return true;
     }
 }

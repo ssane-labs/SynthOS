@@ -328,6 +328,7 @@ void w32_console_write_raw(int kind, const char *s, size_t n)
 {
     struct stream *out = kind == WH_STDERR ? w32->ctx->err : w32->ctx->out;
     if (stream_is_console(out)) {
+        w32_console_scan(s, n);
         uint8_t saved = con_attr();
         con_set_attr(w32->console_attr);
         con_write(s, n);
@@ -375,6 +376,9 @@ long w32_console_read(char *buf, size_t n)
     struct stream *in = w32->ctx->in;
     if (!stream_is_console(in))
         return stream_read(in, buf, n);
+    size_t answered = w32_console_reply_take(buf, n);
+    if (answered)
+        return (long)answered;
     if (line_pos >= line_len) {
         long got = stream_getline(in, line_buffer, sizeof(line_buffer) - 2);
         if (input_break_pending() && !w32->detached) {

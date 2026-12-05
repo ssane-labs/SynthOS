@@ -2075,12 +2075,95 @@ static bool pumping;
 
 #define DRAG_FRAME_MS 8
 
+/* A shell on the debug serial port beside the desktop, for machines tested without a keyboard or a screen (QEMU):
+   on when a drive mounted at the start has a file named synthos-serial-shell at its root, as putting it there needs
+   the hands on the machine that its serial port does. Each byte is echoed; each line runs between two turns of the
+   desktop, and after it the prompt "serial> " says the next can come. Only in the 64-bit kernel: the 32-bit one has
+   no room to spare below 3.5 MiB. */
+#ifdef __x86_64__
+static struct shell *serial_sh;
+static char serial_line[1024];
+static size_t serial_len;
+
+static long serial_write(struct stream *st, const void *buf, size_t n)
+{
+    UNUSED(st);
+    const char *c = buf;
+    for (size_t i = 0; i < n; i++)
+        hal_debug_write(c[i] == '\n' ? "\r\n" : &c[i], c[i] == '\n' ? 2 : 1);
+    return (long)n;
+}
+
+static long serial_read(struct stream *st, void *buf, size_t n)
+{
+    UNUSED(st), UNUSED(buf), UNUSED(n);
+    return 0;
+}
+
+static const struct stream_ops serial_ops = {serial_read, serial_write, NULL};
+static struct stream serial_stream = {&serial_ops, NULL, STREAM_STATIC};
+
+static void serial_shell_start(void)
+{
+    static const char *const drives[] = {"/mnt/hdb", "/mnt/hdc", "/mnt/hdd", "/mnt/usb0", "/mnt/usb1"};
+    if (serial_sh)
+        return;
+    for (size_t i = 0; i < ARRAY_SIZE(drives); i++) {
+        char path[64];
+        ksnprintf(path, sizeof(path), "%s/synthos-serial-shell", drives[i]);
+        if (!vfs_exists(path))
+            continue;
+        if (!(serial_sh = shell_create()))
+            return;
+        serial_sh->in = &serial_stream, serial_sh->out = &serial_stream, serial_sh->err = &serial_stream;
+        klog("desktop: a shell on the serial port (%s)", path);
+        stream_puts(&serial_stream, "\nserial> ");
+        return;
+    }
+}
+
+static void serial_shell_poll(void)
+{
+    if (!serial_sh)
+        return;
+    for (int i = 0; i < 256; i++) {
+        int c = hal_debug_getc();
+        if (c < 0)
+            return;
+        if (c == '\r' || c == '\n') {
+            if (!serial_len)
+                continue;
+            serial_line[serial_len] = 0;
+            serial_len = 0;
+            stream_puts(&serial_stream, "\n");
+            shell_exec(serial_sh, serial_line);
+            stream_puts(&serial_stream, "\nserial> ");
+            return;
+        }
+        if (serial_len + 1 < sizeof(serial_line)) { /* echoed: a sender can wait for it before the next byte */
+            serial_line[serial_len++] = (char)c;
+            char e = (char)c;
+            hal_debug_write(&e, 1);
+        }
+    }
+}
+#else
+static void serial_shell_start(void)
+{
+}
+
+static void serial_shell_poll(void)
+{
+}
+#endif
+
 static void pump(int timeout_ms)
 {
     if (pumping)
         return;
     pumping = true;
     input_pump_mark();
+    serial_shell_poll();
     bool busy = false;
     for (int i = 0; i < 64; i++) {
         int key = hal_key_read(0);
@@ -2301,6 +2384,7 @@ int gui_run(struct shell *sh)
         chromium_auto_arm();
     }
     con_reset();
+    serial_shell_start();
 
     shell_repl(sh);
 

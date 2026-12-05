@@ -1,5 +1,6 @@
 #include <synth/codepage.h>
 #include <synth/console.h>
+#include <synth/fmt.h>
 #include <synth/hal.h>
 #include <synth/input.h>
 #include <synth/string.h>
@@ -402,6 +403,91 @@ static DWORD WINAPI GetLargestConsoleWindowSize(HANDLE h)
 
 static W32_STATE int pending_key = KEY_NONE;
 
+/* a terminal answers the queries a program writes (device attributes, cursor position, colours) on its input;
+   programs that ask wait for the answer, so the console gives it */
+static W32_STATE char reply[64];
+static W32_STATE uint8_t reply_len, reply_pos;
+static W32_STATE char query[24];
+static W32_STATE uint8_t query_len;
+
+static void answer(const char *s)
+{
+    if (reply_pos >= reply_len)
+        reply_pos = reply_len = 0;
+    size_t n = strlen(s);
+    if (reply_len + n <= sizeof(reply)) {
+        memcpy(reply + reply_len, s, n);
+        reply_len = (uint8_t)(reply_len + n);
+    }
+}
+
+static void query_done(void)
+{
+    char out[24];
+    query[query_len] = 0;
+    if (!strcmp(query, "[c") || !strcmp(query, "[0c"))
+        answer("\x1b[?1;0c");
+    else if (!strcmp(query, "[>c") || !strcmp(query, "[>0c"))
+        answer("\x1b[>0;10;1c");
+    else if (!strcmp(query, "[6n")) {
+        int x, y;
+        con_flush();
+        con_cursor(&x, &y);
+        ksnprintf(out, sizeof(out), "\x1b[%d;%dR", y + 1, x + 1);
+        answer(out);
+    } else if (!strcmp(query, "[5n"))
+        answer("\x1b[0n");
+    else if (!strcmp(query, "]10;?") || !strcmp(query, "]11;?")) {
+        ksnprintf(out, sizeof(out), "\x1b]%s;rgb:%s\x1b\\", query[2] == '0' ? "10" : "11",
+                 query[2] == '0' ? "cccc/cccc/cccc" : "0000/0000/0000");
+        answer(out);
+    }
+    query_len = 0;
+}
+
+size_t w32_console_reply_take(char *buf, size_t n)
+{
+    size_t k = MIN(n, (size_t)(reply_len - reply_pos));
+    memcpy(buf, reply + reply_pos, k);
+    reply_pos = (uint8_t)(reply_pos + k);
+    return k;
+}
+
+void w32_console_scan(const char *s, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == 0x1b) {
+            if (query_len == 1 && query[0] == ']')
+                query_done(); /* an OSC ends with ESC \ */
+            query_len = 1;
+            query[0] = 0;
+            continue;
+        }
+        if (!query_len)
+            continue;
+        if (query_len == 1 && !query[0]) {
+            if (c != '[' && c != ']') {
+                query_len = 0;
+                continue;
+            }
+            query[0] = c;
+            continue;
+        }
+        if (query[0] == ']' && c == 7) {
+            query_done();
+            continue;
+        }
+        if (query_len >= sizeof(query) - 1) {
+            query_len = 0;
+            continue;
+        }
+        query[query_len++] = c;
+        if (query[0] == '[' && c >= 0x40 && c <= 0x7e)
+            query_done();
+    }
+}
+
 int w32_console_getkey(bool wait)
 {
     if (pending_key != KEY_NONE) {
@@ -409,6 +495,8 @@ int w32_console_getkey(bool wait)
         pending_key = KEY_NONE;
         return k;
     }
+    if (reply_pos < reply_len)
+        return (uint8_t)reply[reply_pos++];
     for (;;) {
         int key = input_getkey(wait ? 100 : 0);
         if (input_break_pending() || key == KEY_CTRL('c')) {

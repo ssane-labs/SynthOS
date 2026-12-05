@@ -270,6 +270,46 @@ static void w32_missing(const char *what)
 }
 W32_GATE(w32_missing);
 
+/* what a function this system lacks gives back: the caller sees a failure it can handle, as from a Windows stub */
+uint32_t w32_missing_result(const char *module, const char *symbol)
+{
+    static const char *const hresult[] = {"Co", "Ole", "Ro", "Windows", "Dll", "SHCreate", "Stg", "SafeArray",
+                                          "Var", "D3D", "DXGI", "DWrite", "MF", "CreateDXGI", "Wic"};
+    w32_set_error(ERROR_CALL_NOT_IMPLEMENTED);
+    if (!str_ncasecmp(module, "ntdll", 5) && (!strncmp(symbol, "Nt", 2) || !strncmp(symbol, "Zw", 2)))
+        return 0xc0000002u; /* STATUS_NOT_IMPLEMENTED */
+    if (!strncmp(symbol, "Reg", 3) || !strncmp(symbol, "Net", 3) || !strncmp(symbol, "SHReg", 5) ||
+        !strncmp(symbol, "SHDelete", 8))
+        return ERROR_CALL_NOT_IMPLEMENTED;
+    for (size_t i = 0; i < ARRAY_SIZE(hresult); i++)
+        if (!strncmp(symbol, hresult[i], strlen(hresult[i])))
+            return 0x80004001u; /* E_NOTIMPL */
+    return 0;
+}
+
+/* a C runtime function returns to a caller that pops its own arguments, so a missing one can just fail */
+static uint32_t w32_missing_soft(const char *what)
+{
+    const char *bang = strchr(what, '!');
+    char module[64];
+    size_t n = bang ? MIN((size_t)(bang - what), sizeof(module) - 1) : 0;
+    memcpy(module, what, n);
+    module[n] = 0;
+    klog("win32: %s is missing, the call fails", what);
+    return w32_missing_result(module, bang ? bang + 1 : what);
+}
+W32_GATE(w32_missing_soft);
+
+static bool caller_pops(const char *module)
+{
+    static const char *const crt[] = {"msvcr", "msvcp", "ucrtbase", "api-ms-win-crt-", "vcruntime", "libwinpthread",
+                                      "libgcc", "libstdc++", "concrt"};
+    for (size_t i = 0; i < ARRAY_SIZE(crt); i++)
+        if (!str_ncasecmp(module, crt[i], strlen(crt[i])))
+            return true;
+    return false;
+}
+
 static void *missing_stub(const char *module, const char *symbol)
 {
     char name[128];
@@ -278,25 +318,35 @@ static void *missing_stub(const char *module, const char *symbol)
     uint8_t *code = w32_alloc(16);
     if (!saved || !code)
         return NULL;
+    bool soft = caller_pops(module);
     uint32_t text = (uint32_t)(uintptr_t)saved;
     code[0] = 0x68;
     memcpy(code + 1, &text, 4);
 #ifdef __x86_64__
     /* call [gate]: w32_missing is 64-bit code, the program reaches it through its call gate stub */
-    static uint32_t gate;
-    if (!gate)
-        gate = (uint32_t)(uintptr_t)w32_guest_addr((const void *)w32_missing);
-    uint32_t at = (uint32_t)(uintptr_t)&gate;
+    static uint32_t gates[2];
+    if (!gates[soft])
+        gates[soft] = (uint32_t)(uintptr_t)w32_guest_addr(soft ? (const void *)w32_missing_soft
+                                                                : (const void *)w32_missing);
+    uint32_t at = (uint32_t)(uintptr_t)&gates[soft];
     code[5] = 0xff;
     code[6] = 0x15;
     memcpy(code + 7, &at, 4);
-    code[11] = 0xcc;
+    size_t end = 11;
 #else
     code[5] = 0xe8;
-    int32_t rel = (int32_t)((uintptr_t)w32_missing - (uintptr_t)(code + 10));
+    int32_t rel = (int32_t)((uintptr_t)(soft ? (void *)w32_missing_soft : (void *)w32_missing) -
+                            (uintptr_t)(code + 10));
     memcpy(code + 6, &rel, 4);
-    code[10] = 0xcc;
+    size_t end = 10;
 #endif
+    if (soft) { /* add esp, 4; ret */
+        code[end++] = 0x83;
+        code[end++] = 0xc4;
+        code[end++] = 0x04;
+        code[end] = 0xc3;
+    } else
+        code[end] = 0xcc;
     return code;
 }
 

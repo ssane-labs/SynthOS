@@ -150,6 +150,8 @@ void hal_net_init(void);
 /* network controllers found without a driver ("8086:15f3 Ethernet, ..."), empty when there are none */
 const char *hal_net_unsupported(void);
 void hal_debug_write(const char *s, size_t n);
+/* a byte from the debug serial port, or -1 when none is waiting; once called, keyboard reads leave the port alone */
+int hal_debug_getc(void);
 void hal_set_idle(void (*fn)(void));
 uint64_t hal_ticks_ms(void);
 void hal_profile_start(uint32_t *buf, uint32_t cap);

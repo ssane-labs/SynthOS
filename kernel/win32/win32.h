@@ -574,6 +574,10 @@ void w32_console_write(int handle_kind, const char *s, size_t n);
 void w32_console_write_raw(int handle_kind, const char *s, size_t n);
 int w32_console_getkey(bool wait);
 bool w32_console_peek(void);
+/* notes the terminal queries in console output, to answer them on the console input */
+void w32_console_scan(const char *s, size_t n);
+/* the answers still waiting to be read, for a plain read of the console */
+size_t w32_console_reply_take(char *buf, size_t n);
 bool w32_key_info(int key, WORD *vk, WORD *scan, WCHAR *ch, DWORD *state);
 const char *w32_getenv(const char *name);
 int w32_putenv(const char *name, const char *value);
@@ -676,6 +680,8 @@ typedef va_list w32_va_list;
 #endif
 bool w32_is_system_dll(const char *name);
 const char *w32_builtin_ordinal_name(const char *module, uint32_t ordinal);
+/* the failure a function this system lacks gives back (an NTSTATUS, an HRESULT, an error code or 0) */
+uint32_t w32_missing_result(const char *module, const char *symbol);
 
 
 enum w32_engine w32_browser_engine(const char *path);

@@ -159,10 +159,15 @@ static void release_file(uint64_t v)
 
 #define OUT_UNSET 0xfeedf00du
 
-static NORETURN void missing(struct w64_stub *s)
+/* every 64-bit caller pops its own arguments, so a function this system lacks just fails, the way a stub does */
+static uint64_t missing(struct w64_stub *s)
 {
-    ksnprintf(w32->message, sizeof(w32->message), "%s!%s is not supported yet (64-bit)", s->module, s->name);
-    w32_exit(STATUS_ENTRYPOINT_NOT_FOUND);
+    if (!(s->flags & W64F_LOGGED)) {
+        s->flags |= W64F_LOGGED;
+        klog("win64: %s!%s is missing, the call fails", s->module, s->name);
+    }
+    uint32_t r = w32_missing_result(s->module, s->name);
+    return r & 0x80000000u ? w64_sx(r) : r;
 }
 
 static uint64_t dispatch(struct w64_stub *s, uint64_t *a, const uint64_t *f)
@@ -172,7 +177,7 @@ static uint64_t dispatch(struct w64_stub *s, uint64_t *a, const uint64_t *f)
     if (s->fn)
         return s->fn(a, f, s->target);
     if (!s->target)
-        missing(s);
+        return missing(s);
     if (s->flags & W64F_MATH)
         return w64_math(s->target, (int)(s->flags >> 8 & 0xff), a, f);
     uint32_t args[MAX_ARGS];
