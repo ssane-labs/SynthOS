@@ -88,7 +88,9 @@ struct dxbc_env {
     /* the four texels bilinear filtering would use, one component of each (gather4) */
     void (*gather)(void *ctx, int texture, int sampler, const float coord[4], const int offset[3], int component,
                    const float *ref, float out[4]);
-    void (*load)(void *ctx, int texture, const int32_t coord[4], const int offset[3], uint32_t out[4]);
+    /* sample: of a multisampled texture (ld2dms), or -1 */
+    void (*load)(void *ctx, int texture, const int32_t coord[4], const int offset[3], int sample, uint32_t out[4]);
+    uint32_t (*samples)(void *ctx, int texture); /* a multisampled texture's samples a pixel (sample_info), or 1 */
     /* the level of detail sampling would use: clamped, and as worked out (lod) */
     void (*lod)(void *ctx, int texture, int sampler, const float coord[4], const float ddx[4], const float ddy[4],
                 float out[2]);
@@ -134,12 +136,18 @@ struct dxbc_lanes {
     int ocp_regs;
     float domain[4][4];
     uint32_t cp_id[4], phase_id[4];
+    /* pixel shaders when multisampling: the samples each lane covers (SV_Coverage; 0: one, covered), the oMask
+       each wrote (set to all ones before the run), and the rasterizer's samples a pixel (0: one) */
+    uint32_t coverage[4], omask[4], raster_samples;
 };
 
 bool dxbc_parse(struct dxbc_shader *sh, const void *blob, size_t size);
 void dxbc_free(struct dxbc_shader *sh);
 /* the memory one run needs for its temporary registers */
 size_t dxbc_scratch(const struct dxbc_shader *sh);
+/* where sample k of n lies from the pixel centre, in sixteenths of a pixel (the D3D11 standard pattern; 0 when
+   there is no such sample) */
+void dxbc_sample_pos(uint32_t n, uint32_t k, int *x, int *y);
 /* runs the shader on the live lanes; false and lanes->error on a fault */
 bool dxbc_run(const struct dxbc_shader *sh, const struct dxbc_env *env, struct dxbc_lanes *lanes);
 /* compiling straight runs of arithmetic to machine code when shaders are parsed (on by default); how many

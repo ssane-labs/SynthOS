@@ -169,7 +169,7 @@ static void expect(int ok, const char *what)
 
 int main(int argc, char **argv)
 {
-    struct rs_target t = {color, W, depth, W, W, H};
+    struct rs_target t = {color, W, depth, W, W, H, 1, {{0}}};
     make_cube();
     rs_clear(&t, 0xff101018, true, 1.0f, true);
 

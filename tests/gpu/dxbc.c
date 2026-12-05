@@ -81,9 +81,9 @@ static int run(int stage, int temps, const struct dxbc_env *env, unsigned live)
     return result;
 }
 
-static void load(void *ctx, int texture, const int32_t coord[4], const int offset[3], uint32_t out[4])
+static void load(void *ctx, int texture, const int32_t coord[4], const int offset[3], int sample, uint32_t out[4])
 {
-    (void)ctx, (void)offset;
+    (void)ctx, (void)offset, (void)sample;
     out[0] = (uint32_t)(coord[0] * 100 + coord[1]), out[1] = (uint32_t)texture, out[2] = out[3] = 0;
 }
 

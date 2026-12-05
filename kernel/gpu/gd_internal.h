@@ -25,9 +25,23 @@ struct gd_resource {
     uintptr_t user_va;
     void *user_space;
     uint8_t *shadow; /* buffers with a view: what the host has, to send only the changed bytes of a dirty page */
+    /* multisampled 2D textures drawn in software: data holds the resolved picture (the samples' average; integer
+       formats and depth: sample 0), ms the samples, plane after plane for each subresource. ms_valid (per
+       subresource): the planes hold what was drawn; otherwise every sample is the resolved picture */
+    uint8_t *ms, *ms_valid;
+    size_t ms_plane, ms_alloc;
 };
 
 enum { HOST_SAME, HOST_CPU_NEWER, HOST_GPU_NEWER };
+
+/* multisampling in software (gd.c): the samples per pixel (1: none); sample k of a subresource to read (the
+   resolved picture while the samples are not kept), or to draw into (made and filled first; false: no memory);
+   gd_ms_forget: the resolved pictures were written another way, so they are what every sample holds again */
+uint32_t gd_res_samples(const struct gd_resource *r);
+const uint8_t *gd_ms_read(const struct gd_resource *r, uint32_t sub, uint32_t k);
+bool gd_ms_prepare(struct gd_resource *r, uint32_t sub);
+uint8_t *gd_ms_plane(struct gd_resource *r, uint32_t sub, uint32_t k);
+void gd_ms_forget(struct gd_resource *r);
 
 /* what a view looks at, as the shader sees it */
 enum { VD_BUFFER = 1, VD_1D, VD_1D_ARRAY, VD_2D, VD_2D_ARRAY, VD_3D, VD_CUBE, VD_CUBE_ARRAY };
@@ -262,7 +276,7 @@ void gd_lod(const struct gd_view *v, const struct gd_sampler *s, const float coo
             const float ddy[4], float out[2]);
 void gd_gather(const struct gd_view *v, const struct gd_sampler *s, const float coord[4], const int offset[3],
                int component, const float *ref, float out[4]);
-void gd_texel_fetch(const struct gd_view *v, const int32_t coord[4], const int offset[3], uint32_t out[4]);
+void gd_texel_fetch(const struct gd_view *v, const int32_t coord[4], const int offset[3], int sample, uint32_t out[4]);
 void gd_view_size(const struct gd_view *v, uint32_t mip, uint32_t out[4]);
 
 #endif

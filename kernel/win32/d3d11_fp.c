@@ -857,7 +857,9 @@ static uint64_t map_sub(struct cobj *o, uint32_t sub, struct gd_layout *l)
 static uint64_t create_resource(struct cobj *dev, uint32_t kind, struct gd_res_desc *d, uint64_t init, uint64_t out)
 {
     uint32_t samples = d->samples ? d->samples : 1;
-    d->samples = samples; /* on the host's card multisampled; here one sample, the resolved picture */
+    d->samples = samples; /* multisampled on the host's card, or in software with each sample kept */
+    if (samples > 1)
+        d->mips = 1;
     if (d->dim != GD_BUFFER && !d->mips)
         d->mips = mip_count(d->width, d->height, d->dim == GD_TEX3D ? d->depth : 1);
     uint32_t subs = d->dim == GD_BUFFER ? 1 : d->mips * (d->dim == GD_TEX3D ? 1 : MAX(d->array, 1u));
@@ -1158,7 +1160,7 @@ static bool view_desc_in(uint32_t kind, const uint32_t *v, struct gd_view_desc *
     default:
         return false;
     }
-    if (dim == 6 || dim == 7) /* multisampled: one sample here, so a plain 2D view */
+    if (dim == 6 || dim == 7) /* multisampled: a 2D view; the resource says how many samples */
         g->dim = dim == 6 ? 4 : 5;
     return true;
 }
@@ -1633,7 +1635,7 @@ static uint64_t m_format_support(struct cobj *dev, uint64_t *a, const uint64_t *
     return s ? S_OK : E_FAIL;
 }
 
-/* multisampled targets are drawn with one sample, so a program that asks for 2, 4 or 8 gets them */
+/* 2, 4 and 8 samples: on the host's card, and in software with the D3D11 standard sample positions */
 static uint64_t m_ms_levels(struct cobj *dev, uint64_t *a, const uint64_t *f)
 {
     struct gd_format fm;

@@ -518,8 +518,8 @@ static void read_src(struct machine *m, const struct opd *o, int lane, bool inte
     case T_OCPID: raw[0] = raw[1] = raw[2] = raw[3] = m->lanes->cp_id[lane]; break;
     case T_FORKID:
     case T_JOINID: raw[0] = raw[1] = raw[2] = raw[3] = m->lanes->phase_id[lane]; break;
-    case T_COVERAGE: /* multisampling is drawn with one sample: it is covered */
-        raw[0] = raw[1] = raw[2] = raw[3] = 1;
+    case T_COVERAGE: /* the samples the primitive covers; one sample: it is covered */
+        raw[0] = raw[1] = raw[2] = raw[3] = m->lanes->coverage[lane] ? m->lanes->coverage[lane] : 1;
         break;
     case T_ICB: {
         int32_t i = index_of(m, &o->idx[0], lane);
@@ -582,8 +582,10 @@ static void write_dst(struct machine *m, const struct dxbc_ins *in, const struct
             m->lanes->depth[l] = in->sat ? (f < 0 ? 0 : f > 1 ? 1 : f) : f;
             continue;
         }
-        if (o->type == T_OMASK) { /* the one sample there is: without it the pixel is not written */
-            if (!(val[l][0] & 1))
+        if (o->type == T_OMASK) { /* without any of the pixel's samples it is not written */
+            uint32_t n = m->lanes->raster_samples, all = n > 1 && n < 32 ? (1u << n) - 1 : 1;
+            m->lanes->omask[l] = val[l][0];
+            if (!(val[l][0] & all))
                 m->alive &= ~(1u << l), m->lanes->live &= ~(1u << l);
             continue;
         }
@@ -757,9 +759,16 @@ static void texture_op(struct machine *m, const struct dxbc_ins *in, unsigned ma
         uint32_t raw[4] = {0, 0, 0, 0};
         if (!(mask & (1u << l)))
             continue;
-        if (in->op == OP_LD || in->op == OP_LD_MS) { /* one sample: every sample index loads it */
+        if (in->op == OP_LD || in->op == OP_LD_MS) {
+            int sample = -1;
+            if (in->op == OP_LD_MS) { /* no levels: the sample instead */
+                uint32_t k[4] = {0, 0, 0, 0};
+                if (in->nops > 3)
+                    read_src(m, &in->o[3], l, true, k);
+                sample = (int)(k[0] & 31), a[l][3] = 0;
+            }
             if (env->load)
-                env->load(env->ctx, tex, (const int32_t *)a[l], offset, raw);
+                env->load(env->ctx, tex, (const int32_t *)a[l], offset, sample, raw);
         } else if (in->op == OP_GATHER4 || in->op == OP_GATHER4_C || in->op == OP_GATHER4_PO ||
                    in->op == OP_GATHER4_PO_C) {
             bool po = in->op == OP_GATHER4_PO || in->op == OP_GATHER4_PO_C;
@@ -1117,6 +1126,14 @@ struct run_state {
 
 #define STATE_BYTES ((sizeof(struct run_state) + 63) & ~(size_t)63)
 
+void dxbc_sample_pos(uint32_t n, uint32_t k, int *x, int *y)
+{
+    static const int8_t two[2][2] = {{4, 4}, {-4, -4}}, four[4][2] = {{-2, -6}, {6, -2}, {-6, 2}, {2, 6}},
+                        eight[8][2] = {{1, -3}, {-1, 3}, {5, 1}, {-3, -5}, {-5, 5}, {-7, -1}, {3, 7}, {7, -7}};
+    const int8_t *p = n == 2 && k < 2 ? two[k] : n == 4 && k < 4 ? four[k] : n == 8 && k < 8 ? eight[k] : NULL;
+    *x = p ? p[0] : 0, *y = p ? p[1] : 0;
+}
+
 size_t dxbc_scratch(const struct dxbc_shader *sh)
 {
     size_t n = (size_t)sh->temps;
@@ -1464,13 +1481,29 @@ bool dxbc_run(const struct dxbc_shader *sh, const struct dxbc_env *env, struct d
             texture_op(&m, in, mask, val);
             write_dst(&m, in, &in->o[0], mask, val);
             break;
-        case OP_SAMPLE_INFO: /* samples per pixel: one (float, or uint with _uint) */
-        case OP_SAMPLE_POS:  /* where a sample lies from the pixel centre: on it */
-            for (int l = 0; l < 4; l++)
+        case OP_SAMPLE_INFO: /* samples a pixel (float, or uint with _uint) */
+        case OP_SAMPLE_POS: { /* where a sample lies from the pixel centre, in pixels */
+            uint32_t n = in->o[1].type == T_RASTERIZER ? m.lanes->raster_samples
+                         : m.env->samples                   ? m.env->samples(m.env->ctx, in->o[1].idx[0].imm)
+                                                            : 1;
+            n = n ? n : 1;
+            for (int l = 0; l < 4; l++) {
                 for (int c = 0; c < 4; c++)
-                    val[l][c] = op == OP_SAMPLE_POS || c ? 0 : (in->ret_type & 1) ? 1 : U(1.0f);
+                    val[l][c] = 0;
+                if (op == OP_SAMPLE_INFO) {
+                    val[l][0] = (in->ret_type & 1) ? n : U((float)n);
+                    continue;
+                }
+                uint32_t k[4] = {0, 0, 0, 0};
+                if (in->nops > 2)
+                    read_src(&m, &in->o[2], l, true, k);
+                int x = 0, y = 0;
+                dxbc_sample_pos(n, k[0], &x, &y);
+                val[l][0] = U((float)x / 16), val[l][1] = U((float)y / 16);
+            }
             write_dst(&m, in, &in->o[0], mask, val);
             break;
+        }
         case OP_EVAL_SNAPPED: /* the input at a sample, an offset or the centroid: with one sample, the pixel's */
         case OP_EVAL_SAMPLE_INDEX:
         case OP_EVAL_CENTROID:

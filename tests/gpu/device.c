@@ -141,7 +141,7 @@ static void sample_tests(void)
     expect(info[0] == 2 && info[1] == 2 && info[3] == 2, "resinfo: size and levels");
     int32_t at[4] = {1, 1, 0, 0};
     uint32_t t[4];
-    gd_texel_fetch(v, at, off, t);
+    gd_texel_fetch(v, at, off, -1, t);
     expect(near(bitsf(t[2]), 1, 0.01f) && near(bitsf(t[0]), 1, 0.01f), "ld reads the texel");
     gd_view_unref(v);
     gd_resource_unref(r);
@@ -295,6 +295,70 @@ static void draw_tests(void)
     quad(v, -1, -1, 0, 1, 0.3f, blue);
     draw_verts(v, 6);
     expect(pixel(10, 20) == 0xff0000 && pixel(50, 20) == 0x0000ff, "and shows what is in front, half the screen");
+
+    /* four samples a pixel: a red quad whose right side runs through the centres of column 10 covers two of that
+       column's samples (the two left of the centre), so the resolved picture is half red there; then a blue quad
+       behind it fills the samples the depth test lets through */
+    {
+        struct gd_res_desc md = {.dim = GD_TEX2D, .width = W, .height = H, .mips = 1, .array = 1, .samples = 4,
+                                 .format = GD_R8G8B8A8_UNORM, .bind = GD_BIND_RENDER_TARGET | GD_BIND_SHADER_RESOURCE};
+        struct gd_resource *mrt = gd_resource_create(&md, NULL, &err);
+        md.format = GD_D24_UNORM_S8_UINT, md.bind = GD_BIND_DEPTH_STENCIL;
+        struct gd_resource *mds = gd_resource_create(&md, NULL, &err);
+        struct gd_view *mrtv = mrt ? gd_view_create(mrt, &(struct gd_view_desc){.kind = GD_VIEW_RTV}, &err) : NULL;
+        struct gd_view *mdsv = mds ? gd_view_create(mds, &(struct gd_view_desc){.kind = GD_VIEW_DSV}, &err) : NULL;
+        struct gd_view *msrv =
+            mrt ? gd_view_create(mrt, &(struct gd_view_desc){.kind = GD_VIEW_SRV, .dim = 6}, &err) : NULL;
+        expect(mrtv && mdsv && msrv, "multisampled targets");
+        if (mrtv && mdsv && msrv) {
+            uint64_t host_before = gd_host_draws();
+            gd_set_render_target(ctx, 0, mrtv);
+            gd_set_depth_target(ctx, mdsv);
+            gd_clear_rtv(mrtv, (const float[4]){0, 0, 0, 1});
+            gd_clear_dsv(mdsv, 3, 1.0f, 0);
+            quad(v, -1, -1, 10.5f / W * 2 - 1, 1, 0.5f, red);
+            draw_verts(v, 6);
+            struct gd_layout l;
+            const uint8_t *mp = gd_subresource(mrt, 0, &l);
+            uint32_t at5, at10, at11;
+            memcpy(&at5, mp + 20 * l.row_pitch + 5 * 4, 4);
+            memcpy(&at10, mp + 20 * l.row_pitch + 10 * 4, 4);
+            memcpy(&at11, mp + 20 * l.row_pitch + 11 * 4, 4);
+            bool host = gd_host_draws() > host_before;
+            expect((at5 & 0xffffff) == 0x0000ff && close_rgb(at10 & 0xffffff, 0x000080) && (at11 & 0xffffff) == 0,
+                   "a multisampled edge resolves to the share of samples covered");
+            if (!close_rgb(at10 & 0xffffff, 0x000080))
+                printf("gd: %06x %06x %06x%s\n", at5 & 0xffffff, at10 & 0xffffff, at11 & 0xffffff,
+                       host ? " (host)" : "");
+            if (!host) { /* the samples themselves, as ld2dms reads them */
+                uint32_t s0[4], s1[4], s2[4];
+                const int zero[3] = {0, 0, 0};
+                gd_texel_fetch(msrv, (const int32_t[4]){10, 20, 0, 0}, zero, 0, s0);
+                gd_texel_fetch(msrv, (const int32_t[4]){10, 20, 0, 0}, zero, 1, s1);
+                gd_texel_fetch(msrv, (const int32_t[4]){10, 20, 0, 0}, zero, 2, s2);
+                expect(bitsf(s0[0]) == 1 && bitsf(s1[0]) == 0 && bitsf(s2[0]) == 1,
+                       "the samples left of the centre are red, the others not");
+            }
+            quad(v, -1, -1, 1, 1, 0.6f, blue);
+            draw_verts(v, 6);
+            mp = gd_subresource(mrt, 0, &l);
+            memcpy(&at5, mp + 20 * l.row_pitch + 5 * 4, 4);
+            memcpy(&at10, mp + 20 * l.row_pitch + 10 * 4, 4);
+            memcpy(&at11, mp + 20 * l.row_pitch + 11 * 4, 4);
+            expect((at5 & 0xffffff) == 0x0000ff && close_rgb(at10 & 0xffffff, 0x800080) &&
+                       (at11 & 0xffffff) == 0xff0000,
+                   "each sample has its own depth");
+            if (!close_rgb(at10 & 0xffffff, 0x800080))
+                printf("gd: %06x %06x %06x\n", at5 & 0xffffff, at10 & 0xffffff, at11 & 0xffffff);
+            gd_set_render_target(ctx, 0, rtv);
+            gd_set_depth_target(ctx, dsv);
+        }
+        gd_view_unref(mrtv);
+        gd_view_unref(mdsv);
+        gd_view_unref(msrv);
+        gd_resource_unref(mrt);
+        gd_resource_unref(mds);
+    }
 
     /* culling: the same quad wound the other way is a back face */
     struct vert back[6];

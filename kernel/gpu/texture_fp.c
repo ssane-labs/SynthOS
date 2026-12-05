@@ -896,7 +896,7 @@ void gd_gather(const struct gd_view *v, const struct gd_sampler *s, const float 
     }
 }
 
-void gd_texel_fetch(const struct gd_view *v, const int32_t coord[4], const int offset[3], uint32_t out[4])
+void gd_texel_fetch(const struct gd_view *v, const int32_t coord[4], const int offset[3], int sample, uint32_t out[4])
 {
     out[0] = out[1] = out[2] = out[3] = 0;
     if (!v || !v->r)
@@ -926,6 +926,13 @@ void gd_texel_fetch(const struct gd_view *v, const int32_t coord[4], const int o
         return;
     if (x < 0 || y < 0 || z < 0 || x >= l.w || y >= l.h || z >= l.d)
         return;
+    if (sample >= 0 && gd_res_samples(r) > 1) { /* the sample, while they are kept */
+        if ((uint32_t)sample >= gd_res_samples(r))
+            return;
+        l.base = gd_ms_read(r, v->d.first_mip + (v->d.first_slice + slice) * r->d.mips, (uint32_t)sample);
+        if (!l.base)
+            return;
+    }
     uint32_t block, bytes = gd_format_bytes(l.format, &block);
     const uint8_t *p = l.base + (size_t)z * l.lay->slice_pitch + (size_t)(y / (int)block) * l.lay->row_pitch +
                        (size_t)(x / (int)block) * bytes;

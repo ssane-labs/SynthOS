@@ -318,11 +318,23 @@ static void draw_tri_in_tile(struct draw *d, const struct tri *t, int x0, int y0
                 int px = x + (p & 1), py = y + (p >> 1);
                 int64_t cx = (int64_t)px * SUB + SUB / 2, cy = (int64_t)py * SUB + SUB / 2;
                 bool in = px < x1 && py < y1 && px >= d->cminx && py >= d->cminy; /* x1, y1: this tile's end */
+                bool centre = in;
                 for (int i = 0; i < 3; i++) {
                     e[p][i] = edge(t, i, cx, cy);
-                    in = in && e[p][i] + t->bias[i] >= 0;
+                    centre = centre && e[p][i] + t->bias[i] >= 0;
                 }
-                if (in)
+                q.cover[p] = centre;
+                if (tg->samples > 1 && in) { /* each sample on its own: SUB is sixteen steps a pixel */
+                    q.cover[p] = 0;
+                    for (int k = 0; k < tg->samples && k < 8; k++) {
+                        int64_t sx = cx + tg->spos[k][0] * (SUB / 16), sy = cy + tg->spos[k][1] * (SUB / 16);
+                        bool at = true;
+                        for (int i = 0; i < 3 && at; i++)
+                            at = edge(t, i, sx, sy) + t->bias[i] >= 0;
+                        q.cover[p] |= (uint8_t)(at << k);
+                    }
+                }
+                if (q.cover[p])
                     mask |= 1u << p;
             }
             if (!mask)

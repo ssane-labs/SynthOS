@@ -24,13 +24,18 @@ struct rs_target {
     float *depth;    /* 0..1, or NULL */
     int depth_stride;
     int w, h;
+    /* multisampling: samples per pixel (0 or 1: one, at the centre) and where each lies from the centre, in
+       sixteenths of a pixel; a triangle covers a pixel when it covers any of its samples */
+    int samples;
+    int8_t spos[8][2];
 };
 
 /* four pixels: (x, y), (x+1, y), (x, y+1), (x+1, y+1); a pixel outside the triangle still has its inputs so that
    the shader can take differences across the quad (ddx, ddy, the mip level) */
 struct rs_quad {
     int x, y;
-    bool front; /* the triangle faces the viewer */
+    bool front;       /* the triangle faces the viewer */
+    uint8_t cover[4]; /* the samples of each pixel the primitive covers (bit k: sample k; one sample: bit 0) */
     float depth[4];
     float w[4]; /* the clip-space w */
     float in[4][RS_MAX_VARY * 4];

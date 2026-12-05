@@ -136,7 +136,7 @@ static void paint(struct window *w, struct canvas *c)
         return;
     uint64_t now = hal_ticks_ms();
     float t = (float)(now - d->start) / 1000.0f;
-    struct rs_target tg = {c->px, c->stride, d->depth, c->w, c->w, c->h};
+    struct rs_target tg = {c->px, c->stride, d->depth, c->w, c->w, c->h, 1, {{0}}};
     rs_clear(&tg, 0xff0c0d12, true, 1.0f, true);
     struct rs_stats a, b;
     rs_get_stats(&a);

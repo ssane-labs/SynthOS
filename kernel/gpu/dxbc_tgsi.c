@@ -1328,7 +1328,7 @@ static void instruction(struct tg *g, int pc)
         emit1(g, in->ret_type == 2 ? "MOV" : "U2F", false, &o[0], &from);
         return;
     }
-    case OP_SAMPLE_INFO: /* the host draws one sample a pixel, as the software pipeline does */
+    case OP_SAMPLE_INFO: /* the rasterizer: one sample a pixel here; a multisampled texture: its own */
     case OP_SAMPLE_POS: {
         if (o[0].type == T_NULL)
             return;

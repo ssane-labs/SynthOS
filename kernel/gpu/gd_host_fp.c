@@ -334,7 +334,7 @@ static uint32_t resolved(struct gd_resource *r)
     struct virtio_res3d d = {.target = target_of(r), .format = format,
                              .bind = depth ? B_DEPTH_STENCIL : B_RENDER_TARGET | B_SAMPLER_VIEW, .w = r->d.width,
                              .h = r->d.height, .depth = 1, .array = r->d.array, .levels = 1};
-    uint32_t id = virtio_gpu_resource_3d(H.gpu, H.ctx, &d, NULL, 0);
+    uint32_t id = virtio_gpu_resource_3d(H.gpu, H.ctx, &d, r->data, r->alloc); /* the transfer lands in r's memory */
     if (!id)
         return 0;
     cmd(C_BLIT, 0, 21);
@@ -625,6 +625,7 @@ void gd_host_cpu(struct gd_resource *r, bool write)
         flush(false);
         transfer(r, false);
         r->where = HOST_SAME;
+        gd_ms_forget(r); /* the host's resolved picture is what each sample holds now */
         if (r->shadow)
             memcpy(r->shadow, r->data + r->off[0], r->d.width);
     }

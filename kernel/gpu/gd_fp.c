@@ -167,11 +167,68 @@ void gd_resource_ref(struct gd_resource *r)
         __atomic_add_fetch(&r->refs, 1, __ATOMIC_RELAXED);
 }
 
+uint32_t gd_res_samples(const struct gd_resource *r)
+{
+    uint32_t n = r ? r->d.samples : 1;
+    return r && r->d.dim == GD_TEX2D && r->d.mips == 1 && (n == 2 || n == 4 || n == 8) ? n : 1;
+}
+
+const uint8_t *gd_ms_read(const struct gd_resource *r, uint32_t sub, uint32_t k)
+{
+    uint32_t n = gd_res_samples(r);
+    if (sub >= r->subs)
+        return NULL;
+    if (n == 1 || !r->ms || !r->ms_valid[sub] || k >= n)
+        return r->data + r->off[sub];
+    return r->ms + ((size_t)sub * n + k) * r->ms_plane;
+}
+
+uint8_t *gd_ms_plane(struct gd_resource *r, uint32_t sub, uint32_t k)
+{
+    uint32_t n = gd_res_samples(r);
+    return r->ms && sub < r->subs && k < n ? r->ms + ((size_t)sub * n + k) * r->ms_plane : NULL;
+}
+
+bool gd_ms_prepare(struct gd_resource *r, uint32_t sub)
+{
+    uint32_t n = gd_res_samples(r);
+    if (n == 1 || sub >= r->subs)
+        return false;
+    if (!r->ms) {
+        size_t plane = ((size_t)r->lay[0].size + 15) & ~(size_t)15, bytes = plane * n * r->subs;
+        size_t alloc = (bytes + 4095) & ~(size_t)4095;
+        uint8_t *ms = bytes <= MAX_BYTES ? kmalloc_pages(alloc) : NULL, *valid = kzalloc(r->subs);
+        if (!ms || !valid) {
+            if (ms)
+                kfree_pages(ms);
+            kfree(valid);
+            return false;
+        }
+        r->ms = ms, r->ms_valid = valid, r->ms_plane = plane, r->ms_alloc = alloc;
+    }
+    if (!r->ms_valid[sub]) { /* every sample starts as the resolved picture */
+        gd_host_cpu(r, false);
+        for (uint32_t k = 0; k < n; k++)
+            memcpy(gd_ms_plane(r, sub, k), r->data + r->off[sub], r->lay[sub].size);
+        r->ms_valid[sub] = 1;
+    }
+    return true;
+}
+
+void gd_ms_forget(struct gd_resource *r)
+{
+    if (r && r->ms_valid)
+        memset(r->ms_valid, 0, r->subs);
+}
+
 void gd_resource_unref(struct gd_resource *r)
 {
     if (!r || __atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL))
         return;
     gd_host_forget_resource(r);
+    if (r->ms)
+        kfree_pages(r->ms);
+    kfree(r->ms_valid);
     kfree_pages(r->data);
     kfree(r->lay);
     kfree(r->off);
@@ -211,6 +268,8 @@ uint8_t *gd_subresource_mapped(struct gd_resource *r, uint32_t sub, struct gd_la
     if (layout)
         *layout = r->lay[sub];
     gd_host_mapped(r);
+    if (r->ms_valid) /* the program may write the resolved picture */
+        r->ms_valid[sub] = 0;
     return r->data + r->off[sub];
 }
 
@@ -234,6 +293,8 @@ void gd_update(struct gd_resource *r, uint32_t sub, const struct gd_box *box, co
     bool direct = gd_host_can_update(r);
     if (!direct)
         gd_host_cpu(r, true);
+    if (r->ms_valid)
+        r->ms_valid[sub] = 0;
     const struct gd_layout *l = &r->lay[sub];
     uint8_t *base = r->data + r->off[sub];
     if (r->d.dim == GD_BUFFER) {
@@ -292,6 +353,21 @@ size_t gd_update_size(struct gd_resource *r, uint32_t sub, const struct gd_box *
            (size_t)(bx1 - bx0) * bytes;
 }
 
+/* a whole subresource copied: its samples go with it (a multisampled resource is only copied whole) */
+static void ms_copied(struct gd_resource *dst, uint32_t dsub, const struct gd_resource *src, uint32_t ssub)
+{
+    uint32_t n = gd_res_samples(dst);
+    if (n == 1)
+        return;
+    if (n == gd_res_samples(src) && src->ms && src->ms_valid[ssub] && gd_ms_prepare(dst, dsub) &&
+        src->lay[ssub].size == dst->lay[dsub].size) {
+        for (uint32_t k = 0; k < n; k++)
+            memcpy(gd_ms_plane(dst, dsub, k), gd_ms_read(src, ssub, k), dst->lay[dsub].size);
+    } else if (dst->ms_valid) {
+        dst->ms_valid[dsub] = 0;
+    }
+}
+
 void gd_copy_resource(struct gd_resource *dst, struct gd_resource *src)
 {
     if (!dst || !src || dst == src || gd_host_copy(dst, -1, 0, 0, 0, src, -1, NULL))
@@ -300,6 +376,8 @@ void gd_copy_resource(struct gd_resource *dst, struct gd_resource *src)
     gd_host_cpu(dst, true);
     if (dst->size == src->size && dst->subs == src->subs) {
         memcpy(dst->data, src->data, dst->size);
+        for (uint32_t i = 0; i < dst->subs; i++)
+            ms_copied(dst, i, src, i);
         return;
     }
     for (uint32_t i = 0; i < dst->subs && i < src->subs; i++)
@@ -314,6 +392,7 @@ void gd_copy_region(struct gd_resource *dst, uint32_t dst_sub, uint32_t x, uint3
         return;
     gd_host_cpu(src, false);
     gd_host_cpu(dst, true);
+    ms_copied(dst, dst_sub, src, src_sub);
     const struct gd_layout *sl = &src->lay[src_sub], *dl = &dst->lay[dst_sub];
     uint8_t *sb = src->data + src->off[src_sub], *db = dst->data + dst->off[dst_sub];
     if (src->d.dim == GD_BUFFER || dst->d.dim == GD_BUFFER) {
@@ -463,6 +542,15 @@ static uint8_t *target_of(struct gd_view *v, uint32_t slice, struct gd_layout *l
     return gd_subresource(r, v->d.first_mip + (v->d.first_slice + slice) * r->d.mips, l);
 }
 
+/* slice s of a multisampled view was cleared whole: each sample is what the resolved picture now holds */
+static void ms_cleared(struct gd_view *v, uint32_t s)
+{
+    struct gd_resource *r = v->r;
+    uint32_t sub = v->d.first_mip + (v->d.first_slice + s) * r->d.mips;
+    if (r->ms_valid && sub < r->subs)
+        r->ms_valid[sub] = 0;
+}
+
 void gd_clear_rtv(struct gd_view *v, const float color[4])
 {
     if (!v || v->r->d.dim == GD_BUFFER || gd_host_clear_rtv(v, color))
@@ -481,6 +569,7 @@ void gd_clear_rtv(struct gd_view *v, const float color[4])
         uint8_t *p = target_of(v, s, &l);
         if (!p)
             continue;
+        ms_cleared(v, s);
         for (uint32_t y = 0; y < l.height; y++) {
             uint8_t *row = p + (size_t)y * l.row_pitch;
             if (bytes == 4) {
@@ -507,14 +596,22 @@ void gd_clear_dsv(struct gd_view *v, uint32_t flags, float depth, uint32_t stenc
         uint8_t *p = target_of(v, s, &l);
         if (!p)
             continue;
-        for (uint32_t y = 0; y < l.height; y++)
-            for (uint32_t x = 0; x < l.width; x++) {
-                uint8_t *t = p + (size_t)y * l.row_pitch + (size_t)x * bytes;
-                if (flags & 1)
-                    gd_depth_write(f, t, depth);
-                if (flags & 2)
-                    gd_stencil_write(f, t, stencil);
-            }
+        if ((flags & 3) == 3)
+            ms_cleared(v, s);
+        struct gd_resource *r = v->r;
+        uint32_t sub = v->d.first_mip + (v->d.first_slice + s) * r->d.mips, n = gd_res_samples(r);
+        bool keep = r->ms_valid && sub < r->subs && r->ms_valid[sub]; /* depth or stencil only: each sample too */
+        for (uint32_t k = 0; k <= (keep ? n : 0); k++) {
+            uint8_t *base = k ? gd_ms_plane(r, sub, k - 1) : p;
+            for (uint32_t y = 0; y < l.height; y++)
+                for (uint32_t x = 0; x < l.width; x++) {
+                    uint8_t *t = base + (size_t)y * l.row_pitch + (size_t)x * bytes;
+                    if (flags & 1)
+                        gd_depth_write(f, t, depth);
+                    if (flags & 2)
+                        gd_stencil_write(f, t, stencil);
+                }
+        }
     }
 }
 
@@ -947,6 +1044,8 @@ struct ps_input {
 
 struct target {
     uint8_t *base;
+    uint8_t *ms;  /* multisampled: sample 0's plane, the others plane bytes apart; or NULL */
+    size_t plane;
     uint32_t pitch, format, bytes, w, h;
     int cls;
     struct gd_blend_target blend;
@@ -978,8 +1077,10 @@ struct draw {
     int nrt;
     uint32_t write_any;
     bool dual_source;
+    uint32_t samples; /* per pixel: the targets' (1: none) */
     /* depth and stencil */
-    uint8_t *db;
+    uint8_t *db, *dms; /* dms: sample 0's plane of a multisampled buffer, the others dplane bytes apart */
+    size_t dplane;
     uint32_t dpitch, dformat, dbytes;
     bool depth_test, depth_write, stencil;
     float bias, slope_bias, bias_clamp;
@@ -1025,10 +1126,17 @@ static void env_lod(void *ctx, int texture, int sampler, const float coord[4], c
     gd_lod(v, s, coord, ddx, ddy, out);
 }
 
-static void env_load(void *ctx, int texture, const int32_t coord[4], const int offset[3], uint32_t out[4])
+static void env_load(void *ctx, int texture, const int32_t coord[4], const int offset[3], int sample, uint32_t out[4])
 {
     const struct stage *st = ctx;
-    gd_texel_fetch(texture >= 0 && texture < GD_SLOTS_SRV ? st->srv[texture] : NULL, coord, offset, out);
+    gd_texel_fetch(texture >= 0 && texture < GD_SLOTS_SRV ? st->srv[texture] : NULL, coord, offset, sample, out);
+}
+
+static uint32_t env_samples(void *ctx, int texture)
+{
+    const struct stage *st = ctx;
+    const struct gd_view *v = texture >= 0 && texture < GD_SLOTS_SRV ? st->srv[texture] : NULL;
+    return v ? gd_res_samples(v->r) : 1;
 }
 
 static void env_info(void *ctx, int texture, uint32_t mip, uint32_t out[4])
@@ -1096,6 +1204,7 @@ static void make_env(struct dxbc_env *e, const struct stage *st)
     e->gather = env_gather;
     e->lod = env_lod;
     e->load = env_load;
+    e->samples = env_samples;
     e->info = env_info;
     e->buffer = env_buffer;
     e->uav_load = env_uav_load;
@@ -1423,10 +1532,10 @@ static float stored_depth(uint32_t f, float z)
 }
 
 /* the depth and stencil tests of one pixel; writes what passing or failing them changes */
-static bool depth_stencil(const struct draw *d, int x, int y, float z, bool front)
+static bool depth_stencil_at(const struct draw *d, uint8_t *base, int x, int y, float z, bool front)
 {
     z = stored_depth(d->dformat, z);
-    uint8_t *p = d->db + (size_t)y * d->dpitch + (size_t)x * d->dbytes;
+    uint8_t *p = base + (size_t)y * d->dpitch + (size_t)x * d->dbytes;
     const struct gd_depth *ds = &d->c->depth;
     bool pass = true;
     if (d->stencil) {
@@ -1447,6 +1556,11 @@ static bool depth_stencil(const struct draw *d, int x, int y, float z, bool fron
     return pass;
 }
 
+static bool depth_stencil(const struct draw *d, int x, int y, float z, bool front)
+{
+    return depth_stencil_at(d, d->db, x, y, z, front);
+}
+
 static float biased(const struct draw *d, const struct rs_quad *q, int p)
 {
     float z = q->depth[p];
@@ -1463,9 +1577,158 @@ static float biased(const struct draw *d, const struct rs_quad *q, int p)
     return fclamp(z, d->min_z, d->max_z);
 }
 
+/* the pixel shader over a quad: its inputs from q, its outputs in lanes->o; false: it faulted */
+static bool ps_shade(const struct draw *d, const struct rs_quad *q, unsigned mask, void *scratch,
+                     struct dxbc_lanes *lanes)
+{
+    uint8_t *mem = scratch;
+    uint32_t(*v)[4][4] = (uint32_t(*)[4][4])mem;
+    uint32_t(*o)[4][4] = (uint32_t(*)[4][4])(mem + sizeof(uint32_t[MAX_REGS][4][4]));
+    memset(o, 0, sizeof(uint32_t[MAX_REGS][4][4]));
+    for (int r = 0; r <= d->ps->max_in_reg && r < MAX_REGS; r++) {
+        const struct ps_input *in = &d->psin[r];
+        for (int l = 0; l < 4; l++) {
+            uint32_t *dst = v[r][l];
+            switch (in->kind) {
+            case PSIN_VARY: memcpy(dst, &q->in[l][in->from * 4], 16); break;
+            case PSIN_POSITION:
+                dst[0] = U((float)(q->x + (l & 1)) + 0.5f), dst[1] = U((float)(q->y + (l >> 1)) + 0.5f);
+                dst[2] = U(q->depth[l]), dst[3] = U(q->w[l] != 0 ? 1.0f / q->w[l] : 1.0f);
+                break;
+            case PSIN_FRONT: dst[0] = dst[1] = dst[2] = dst[3] = q->front ? 0xffffffffu : 0; break;
+            default: dst[0] = dst[1] = dst[2] = dst[3] = 0; break;
+            }
+        }
+    }
+    *lanes = (struct dxbc_lanes){.v = v, .o = o, .live = 15, .helper = 15 & ~mask,
+                                 .scratch = mem + sizeof(uint32_t[MAX_REGS][4][4]) * 2,
+                                 .raster_samples = d->samples > 1 ? d->samples : 0};
+    for (int l = 0; l < 4; l++)
+        lanes->coverage[l] = d->samples > 1 ? q->cover[l] : 0, lanes->omask[l] = 0xffffffffu;
+    if (!dxbc_run(d->ps, &d->ps_env, lanes)) {
+        note_fault(lanes->error);
+        return false;
+    }
+    return true;
+}
+
+/* where the depth of sample k of pixel p lies: the plane through the quad's depths, at the sample's position */
+static float sample_depth(const struct draw *d, const struct rs_quad *q, int p, uint32_t k)
+{
+    int sx, sy;
+    dxbc_sample_pos(d->samples, k, &sx, &sy);
+    float dzx = q->depth[1] - q->depth[0], dzy = q->depth[2] - q->depth[0];
+    return fclamp(biased(d, q, p) + (dzx * (float)sx + dzy * (float)sy) / 16, d->min_z, d->max_z);
+}
+
+/* a multisampled target's resolved picture at (x, y): the samples' average; integers: sample 0 */
+static void resolve_pixel(const struct draw *d, const struct target *t, int x, int y)
+{
+    size_t at = (size_t)y * t->pitch + (size_t)x * t->bytes;
+    if (t->cls != FC_FLOAT) {
+        memcpy(t->base + at, t->ms + at, t->bytes);
+        return;
+    }
+    float sum[4] = {0, 0, 0, 0};
+    for (uint32_t k = 0; k < d->samples; k++) {
+        uint32_t raw[4];
+        gd_texel_load(t->format, t->ms + k * t->plane + at, 0, 0, raw);
+        for (int c = 0; c < 4; c++)
+            sum[c] += F(raw[c]);
+    }
+    uint32_t out[4];
+    for (int c = 0; c < 4; c++)
+        out[c] = U(sum[c] / (float)d->samples);
+    gd_texel_store(t->format, t->base + at, out, 15);
+}
+
+/* the depth and stencil tests of the samples in *cover of pixel p; clears the ones that fail */
+static void ms_depth(const struct draw *d, const struct rs_quad *q, int p, const float *z, uint8_t *cover)
+{
+    int x = q->x + (p & 1), y = q->y + (p >> 1);
+    for (uint32_t k = 0; k < d->samples; k++)
+        if ((*cover >> k & 1) &&
+            !depth_stencil_at(d, d->dms ? d->dms + k * d->dplane : d->db, x, y,
+                              z ? *z : sample_depth(d, q, p, k), q->front))
+            *cover &= (uint8_t)~(1u << k);
+    if (d->dms) /* the resolved depth is sample 0's */
+        memcpy(d->db + (size_t)y * d->dpitch + (size_t)x * d->dbytes, d->dms + (size_t)y * d->dpitch +
+               (size_t)x * d->dbytes, d->dbytes);
+}
+
+static void ps_quad_ms(const struct draw *d, const struct rs_quad *q, unsigned mask, void *scratch)
+{
+    bool ds = d->db && (d->depth_test || d->stencil || d->depth_write);
+    uint8_t cover[4];
+    uint32_t all = (1u << d->samples) - 1;
+    for (int p = 0; p < 4; p++) {
+        cover[p] = (uint8_t)(q->cover[p] & d->c->sample_mask & all);
+        if (!cover[p])
+            mask &= ~(1u << p);
+    }
+    if (d->early && ds)
+        for (int p = 0; p < 4; p++)
+            if (mask & (1u << p)) {
+                ms_depth(d, q, p, NULL, &cover[p]);
+                if (!cover[p])
+                    mask &= ~(1u << p);
+            }
+    uint64_t passed = 0; /* what occlusion queries count: samples */
+    struct dxbc_lanes lanes;
+    if (d->ps) {
+        if (!mask || !ps_shade(d, q, mask, scratch, &lanes))
+            return;
+        mask &= lanes.live;
+    }
+    for (int p = 0; p < 4; p++) {
+        if (!(mask & (1u << p)))
+            continue;
+        if (d->ps) {
+            cover[p] &= (uint8_t)lanes.omask[p];
+            if (d->c->blend.alpha_to_coverage) { /* as many samples as the alpha says */
+                float a = fclamp(F(lanes.o[0][p][3]), 0, 1);
+                uint32_t keep = (uint32_t)(a * (float)d->samples + 0.5f);
+                cover[p] &= (uint8_t)((1u << keep) - 1);
+            }
+        }
+        if (!d->early && ds) {
+            float z = d->ps && d->ps->depth_out ? fclamp(lanes.depth[p], d->min_z, d->max_z) : 0;
+            ms_depth(d, q, p, d->ps && d->ps->depth_out ? &z : NULL, &cover[p]);
+        }
+        if (!cover[p])
+            continue;
+        int x = q->x + (p & 1), y = q->y + (p >> 1);
+        for (uint32_t k = 0; k < d->samples; k++)
+            passed += cover[p] >> k & 1;
+        for (int t = 0; d->ps && t < d->nrt; t++) {
+            const struct target *rt = &d->rt[t];
+            if (!rt->base || x >= (int)rt->w || y >= (int)rt->h)
+                continue;
+            const uint32_t *src1 = d->dual_source && t == 0 ? lanes.o[1][p] : NULL;
+            if (!rt->ms) {
+                write_color(d, rt, x, y, lanes.o[t][p], src1);
+                continue;
+            }
+            struct target one = *rt;
+            for (uint32_t k = 0; k < d->samples; k++)
+                if (cover[p] >> k & 1) {
+                    one.base = rt->ms + k * rt->plane;
+                    write_color(d, &one, x, y, lanes.o[t][p], src1);
+                }
+            resolve_pixel(d, rt, x, y);
+        }
+    }
+    if (passed)
+        __atomic_add_fetch(&stats.pixels, passed, __ATOMIC_RELAXED);
+}
+
 static void ps_quad(const void *ctx, const struct rs_quad *q, unsigned mask, void *scratch)
 {
     const struct draw *d = ctx;
+    if (d->samples > 1) {
+        ps_quad_ms(d, q, mask, scratch);
+        return;
+    }
     bool ds = d->db && (d->depth_test || d->stencil || d->depth_write);
     if (d->early && ds) {
         for (int p = 0; p < 4; p++)
@@ -1484,30 +1747,10 @@ static void ps_quad(const void *ctx, const struct rs_quad *q, unsigned mask, voi
             __atomic_add_fetch(&stats.pixels, passed, __ATOMIC_RELAXED);
         return;
     }
-    uint8_t *mem = scratch;
-    uint32_t (*v)[4][4] = (uint32_t(*)[4][4])mem, (*o)[4][4] = (uint32_t(*)[4][4])(mem + sizeof(uint32_t[MAX_REGS][4][4]));
-    memset(o, 0, sizeof(uint32_t[MAX_REGS][4][4]));
-    for (int r = 0; r <= d->ps->max_in_reg && r < MAX_REGS; r++) {
-        const struct ps_input *in = &d->psin[r];
-        for (int l = 0; l < 4; l++) {
-            uint32_t *dst = v[r][l];
-            switch (in->kind) {
-            case PSIN_VARY: memcpy(dst, &q->in[l][in->from * 4], 16); break;
-            case PSIN_POSITION:
-                dst[0] = U((float)(q->x + (l & 1)) + 0.5f), dst[1] = U((float)(q->y + (l >> 1)) + 0.5f);
-                dst[2] = U(q->depth[l]), dst[3] = U(q->w[l] != 0 ? 1.0f / q->w[l] : 1.0f);
-                break;
-            case PSIN_FRONT: dst[0] = dst[1] = dst[2] = dst[3] = q->front ? 0xffffffffu : 0; break;
-            default: dst[0] = dst[1] = dst[2] = dst[3] = 0; break;
-            }
-        }
-    }
-    struct dxbc_lanes lanes = {.v = v, .o = o, .live = 15, .helper = 15 & ~mask,
-                               .scratch = mem + sizeof(uint32_t[MAX_REGS][4][4]) * 2};
-    if (!dxbc_run(d->ps, &d->ps_env, &lanes)) {
-        note_fault(lanes.error);
+    struct dxbc_lanes lanes;
+    if (!ps_shade(d, q, mask, scratch, &lanes))
         return;
-    }
+    uint32_t (*o)[4][4] = lanes.o;
     mask &= lanes.live;
     if (d->c->blend.alpha_to_coverage) /* one sample: coverage is all or nothing */
         for (int p = 0; p < 4; p++)
@@ -1532,6 +1775,20 @@ static void ps_quad(const void *ctx, const struct rs_quad *q, unsigned mask, voi
         __atomic_add_fetch(&stats.pixels, passed, __ATOMIC_RELAXED);
 }
 
+/* a multisampled target view's sample 0 plane (the others plane bytes apart), ready to draw into; NULL: one sample,
+   or no memory for the samples */
+static uint8_t *target_samples(struct gd_view *v, size_t *plane)
+{
+    struct gd_resource *r = v->r;
+    if (gd_res_samples(r) == 1)
+        return NULL;
+    uint32_t sub = v->d.first_mip + v->d.first_slice * r->d.mips;
+    if (!gd_ms_prepare(r, sub))
+        return NULL;
+    *plane = r->ms_plane;
+    return gd_ms_plane(r, sub, 0);
+}
+
 static bool layout_target(struct gd_view *v, struct target *t)
 {
     struct gd_layout l;
@@ -1541,6 +1798,7 @@ static bool layout_target(struct gd_view *v, struct target *t)
     uint32_t block;
     t->base = p, t->pitch = l.row_pitch, t->format = v->format, t->bytes = gd_format_bytes(v->format, &block);
     t->w = l.width, t->h = l.height, t->cls = gd_format_class(v->format);
+    t->ms = target_samples(v, &t->plane);
     return t->bytes && block == 1;
 }
 
@@ -2330,6 +2588,8 @@ void gd_draw(struct gd_context *c, bool indexed, uint32_t count, uint32_t start,
             w = (int)d->rt[i].w;
         if (!h || (int)d->rt[i].h < h)
             h = (int)d->rt[i].h;
+        if (d->rt[i].ms)
+            d->samples = gd_res_samples(c->rtv[i]->r);
     }
     d->dual_source = d->nrt > 0 && d->rt[0].blend.enable && dual_source(&d->rt[0].blend);
     if (c->dsv && gd_format_depth(c->dsv->format)) {
@@ -2339,6 +2599,8 @@ void gd_draw(struct gd_context *c, bool indexed, uint32_t count, uint32_t start,
             uint32_t block;
             d->db = p, d->dpitch = l.row_pitch, d->dformat = c->dsv->format;
             d->dbytes = gd_format_bytes(d->dformat, &block);
+            if ((d->dms = target_samples(c->dsv, &d->dplane)))
+                d->samples = gd_res_samples(c->dsv->r);
             if (!w || (int)l.width < w)
                 w = (int)l.width;
             if (!h || (int)l.height < h)
@@ -2416,7 +2678,12 @@ void gd_draw(struct gd_context *c, bool indexed, uint32_t count, uint32_t start,
         s.sx = c->scissor.left, s.sy = c->scissor.top;
         s.sw = c->scissor.right - c->scissor.left, s.sh = c->scissor.bottom - c->scissor.top;
     }
-    struct rs_target t = {NULL, 0, NULL, 0, w, h};
+    struct rs_target t = {NULL, 0, NULL, 0, w, h, (int)d->samples, {{0}}};
+    for (uint32_t k = 0; k < d->samples && k < 8; k++) {
+        int sx, sy;
+        dxbc_sample_pos(d->samples, k, &sx, &sy);
+        t.spos[k][0] = (int8_t)sx, t.spos[k][1] = (int8_t)sy;
+    }
     /* the indices, as 32-bit numbers; strips are cut at the restart index */
     uint32_t *idx = NULL;
     if (indexed && !(idx = read_indices(c, start, &count))) {
