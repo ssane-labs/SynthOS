@@ -473,6 +473,29 @@ static struct w32_object *server_object(HANDLE h)
     return o;
 }
 
+/* NtCreateNamedPipeFile's pipe; one without a name gets a name no other has */
+HANDLE w32_npipe_create(const char *name, DWORD open_mode)
+{
+    static uint32_t unnamed;
+    char made[48];
+    if (!name) {
+        ksnprintf(made, sizeof(made), "\\\\.\\pipe\\unnamed.%u", ++unnamed);
+        name = made;
+    }
+    return create_named_pipe(name, open_mode);
+}
+
+/* the other end of a pipe server, opened relative to it (an empty name with the server as the root) */
+HANDLE w32_npipe_client(HANDLE server)
+{
+    struct w32_object *o = server_object(server);
+    if (!o)
+        return INVALID_HANDLE_VALUE;
+    char name[sizeof(o->npipe->name) + 10];
+    ksnprintf(name, sizeof(name), "\\\\.\\pipe\\%s", o->npipe->name);
+    return w32_npipe_open(name);
+}
+
 #define STATUS_PENDING 0x103u
 #define STATUS_CANCELLED 0xc0000120u
 #define STATUS_PIPE_BROKEN 0xc000014bu

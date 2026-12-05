@@ -8,6 +8,8 @@ enum esc_state {
     ESC_NONE,
     ESC_START,
     ESC_CSI,
+    ESC_OSC,     /* a string command (a title, a colour query): up to BEL or ESC \ */
+    ESC_CHARSET, /* ESC ( or ESC ): one character set letter follows */
 };
 
 static struct display *disp;
@@ -367,7 +369,11 @@ static void feed(uint8_t ch)
             memset(esc_params, 0, sizeof(esc_params));
             return;
         }
-        esc = ESC_NONE;
+        esc = ch == ']' ? ESC_OSC : ch == '(' || ch == ')' ? ESC_CHARSET : ESC_NONE;
+        return;
+    }
+    if (esc == ESC_OSC || esc == ESC_CHARSET) {
+        esc = ch == 0x1b && esc == ESC_OSC ? ESC_START : esc == ESC_OSC && ch != 7 ? ESC_OSC : ESC_NONE;
         return;
     }
     if (esc == ESC_CSI) {

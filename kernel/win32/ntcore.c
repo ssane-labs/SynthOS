@@ -9,6 +9,7 @@
 #define STATUS_TIMEOUT 0x102u
 #define STATUS_INVALID_PARAMETER 0xc000000du
 #define STATUS_NO_TOKEN 0xc000007cu
+#define STATUS_NO_MEMORY 0xc0000017u
 
 struct unicode_string {
     uint16_t length, max_length;
@@ -62,6 +63,15 @@ static DWORD failed(void)
     return status_of(w32_error());
 }
 
+static bool is_pipe_root(const WCHAR *p)
+{
+    static const char root[] = "\\\\.\\pipe\\";
+    for (size_t k = 0; root[k]; k++)
+        if (p[k] != (WCHAR)root[k])
+            return false;
+    return !p[9];
+}
+
 /* "\??\C:\path" and "\DosDevices\C:\path" are the native spellings of a Win32 path; "\Device\NamedPipe\x" is
    "\\.\pipe\x" */
 static const WCHAR *object_path(const struct object_attributes *attr, WCHAR *buf, size_t cap)
@@ -97,10 +107,26 @@ static DWORD WINAPI NtCreateFile(HANDLE *out, DWORD access, const struct object_
     UNUSED(alloc);
     UNUSED(ea);
     UNUSED(ea_len);
+    struct w32_object *root = attr ? w32_handle_get(attr->root) : NULL;
+    if (root && root->type == WH_PIPE && out && (!attr->name || !attr->name->length)) {
+        HANDLE h = w32_npipe_client(attr->root); /* the client end of an unnamed pipe */
+        if (h == INVALID_HANDLE_VALUE)
+            return failed();
+        *out = h;
+        if (io)
+            *io = (struct io_status){0, 1};
+        return 0;
+    }
     WCHAR buf[PATH_MAX_LEN + 16];
     const WCHAR *path = object_path(attr, buf, ARRAY_SIZE(buf));
     if (!path || !out)
         return STATUS_INVALID_PARAMETER;
+    if (is_pipe_root(path)) { /* the pipe file system itself: unnamed pipes are made relative to it */
+        *out = w32_handle_new(WH_NULL);
+        if (io)
+            *io = (struct io_status){0, 1};
+        return *out ? 0 : STATUS_NO_MEMORY;
+    }
     static const DWORD how[] = {2, 3, 1, 4, 5, 2};
     if (disposition > 5)
         return STATUS_INVALID_PARAMETER;
@@ -124,6 +150,46 @@ static DWORD WINAPI NtCreateFile(HANDLE *out, DWORD access, const struct object_
     *out = h;
     if (io)
         *io = (struct io_status){0, !existed ? 2 : disposition == 0 ? 0 : disposition >= 4 ? 3 : 1};
+    return 0;
+}
+
+/* NtCreateNamedPipeFile(handle, access, attributes, iosb, share, disposition, options, type, read mode, completion,
+   instances, inbound quota, outbound quota, timeout): a pipe server; without a name (relative to the pipe root) an
+   unnamed one, whose client end is opened with the server as the root */
+static DWORD WINAPI NtCreateNamedPipeFile(HANDLE *out, DWORD access, const struct object_attributes *attr,
+                                          struct io_status *io, ULONG share, ULONG disposition, ULONG options,
+                                          ULONG type, ULONG read_mode, ULONG completion, ULONG instances,
+                                          ULONG in_quota, ULONG out_quota, const int64_t *timeout)
+{
+    if (!out || !attr)
+        return STATUS_INVALID_PARAMETER;
+    DWORD mode = (access & 0x80000001u ? 1 : 0) | (access & 0x40000002u ? 2 : 0) | (options & 0x30 ? 0 : 0x40000000u) |
+                 (disposition == 2 ? 0x00080000u : 0);
+    char *name = NULL;
+    if (attr->name && attr->name->length) {
+        WCHAR buf[PATH_MAX_LEN + 16];
+        const WCHAR *path = object_path(attr, buf, ARRAY_SIZE(buf));
+        name = path ? w32_narrow(path) : NULL;
+        if (!name)
+            return STATUS_INVALID_PARAMETER;
+        struct w32_object *root = w32_handle_get(attr->root);
+        if (root && root->type == WH_NULL) { /* a name relative to the pipe root */
+            char *full = w32_alloc(strlen(name) + 10);
+            if (full) {
+                memcpy(full, "\\\\.\\pipe\\", 9);
+                memcpy(full + 9, name, strlen(name) + 1);
+            }
+            w32_free(name);
+            name = full;
+        }
+    }
+    HANDLE h = w32_npipe_create(name, mode);
+    w32_free(name);
+    if (h == INVALID_HANDLE_VALUE)
+        return failed();
+    *out = h;
+    if (io)
+        *io = (struct io_status){0, 2}; /* FILE_CREATED */
     return 0;
 }
 
@@ -484,6 +550,8 @@ static const struct w32_export ntcore_exports[] = {
     W32_FN(LdrGetProcedureAddress),
     W32_FN(NtCreateFile),
     W32_AS("ZwCreateFile", NtCreateFile),
+    W32_FN(NtCreateNamedPipeFile),
+    W32_AS("ZwCreateNamedPipeFile", NtCreateNamedPipeFile),
     W32_FN(NtOpenFile),
     W32_AS("ZwOpenFile", NtOpenFile),
     W32_FN(NtQueryAttributesFile),

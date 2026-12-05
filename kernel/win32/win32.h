@@ -465,6 +465,8 @@ struct w32_object *w32_handle_get_in(struct w32_process *p, HANDLE h);
 struct w32_process *w32_process_by_pid(uint32_t pid);
 uint32_t w32_current_pid(void);
 HANDLE w32_npipe_open(const char *name);
+HANDLE w32_npipe_create(const char *name, DWORD open_mode);
+HANDLE w32_npipe_client(HANDLE server);
 bool w32_is_pipe_name(const char *name);
 void w32_section_release(struct w32_section *s);
 void *w32_map_section(HANDLE h, uint32_t offset, uint32_t bytes);
@@ -578,6 +580,8 @@ bool w32_console_peek(void);
 void w32_console_scan(const char *s, size_t n);
 /* the answers still waiting to be read, for a plain read of the console */
 size_t w32_console_reply_take(char *buf, size_t n);
+/* a read of the console with line input off: the keys as they come */
+DWORD w32_console_read_raw(char *buf, DWORD n);
 bool w32_key_info(int key, WORD *vk, WORD *scan, WCHAR *ch, DWORD *state);
 const char *w32_getenv(const char *name);
 int w32_putenv(const char *name, const char *value);

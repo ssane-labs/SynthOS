@@ -2928,7 +2928,7 @@ short w32_get_key_state(int vk)
     return GetKeyState(vk);
 }
 
-#ifdef SYNTH_X32
+#if defined(SYNTH_X32) || defined(SYNTH_W32SIG) /* the signature tool looks at the i386 build of it too */
 bool w32_program_in_front(void)
 {
     return program_in_front();
@@ -5381,7 +5381,7 @@ static const struct w32_export window_exports[] = {
     W32_FN(SetCapture),
     W32_FN(ReleaseCapture), W32_FN(GetCapture), W32_FN(SetFocus), W32_FN(GetFocus), W32_FN(GetCursorPos),
     W32_FN(SetCursorPos), W32_FN(ClipCursor), W32_FN(GetClipCursor), W32_FN(GetKeyState),
-#ifdef SYNTH_X32
+#if defined(SYNTH_X32) || defined(SYNTH_W32SIG)
     W32_FN(GetAsyncKeyState),
 #else
     W32_AS("GetAsyncKeyState", GetKeyState),

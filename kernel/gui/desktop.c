@@ -1286,7 +1286,10 @@ static bool start_program(const char *path, char *args, const char *dir)
         str_copy(cwd, dir, sizeof(cwd));
     else
         path_dirname(path, cwd, sizeof(cwd));
-    return session && w32_start(session, path, argc, argv, cwd) == 0;
+    int rc = session ? w32_start(session, path, argc, argv, cwd) : E_BUSY;
+    if (rc)
+        klog("desktop: %s did not start (%d)", path, rc);
+    return rc == 0;
 }
 
 /* a program the desktop talks to through its standard input and output (a browser engine) */

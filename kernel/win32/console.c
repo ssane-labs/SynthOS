@@ -122,7 +122,7 @@ static DWORD read_line(char *buf, DWORD n)
     return got < 0 ? 0 : (DWORD)got;
 }
 
-static DWORD read_raw(char *buf, DWORD n)
+DWORD w32_console_read_raw(char *buf, DWORD n)
 {
     DWORD got = 0;
     while (got < n) {
@@ -146,7 +146,7 @@ static BOOL WINAPI ReadConsoleA(HANDLE h, char *buf, DWORD n, DWORD *read, void 
     UNUSED(control);
     UNUSED(h);
     DWORD got = (w32->input_mode & ENABLE_LINE_INPUT) || !stream_is_console(w32->ctx->in) ? read_line(buf, n)
-                                                                                         : read_raw(buf, n);
+                                                                                         : w32_console_read_raw(buf, n);
     if (read)
         *read = got;
     return TRUE;
@@ -458,7 +458,7 @@ void w32_console_scan(const char *s, size_t n)
     for (size_t i = 0; i < n; i++) {
         char c = s[i];
         if (c == 0x1b) {
-            if (query_len == 1 && query[0] == ']')
+            if (query_len && query[0] == ']')
                 query_done(); /* an OSC ends with ESC \ */
             query_len = 1;
             query[0] = 0;
@@ -510,6 +510,8 @@ int w32_console_getkey(bool wait)
 
 static bool peek_key(void)
 {
+    if (reply_pos < reply_len)
+        return true;
     if (pending_key == KEY_NONE)
         pending_key = w32_console_getkey(false);
     return pending_key != KEY_NONE;

@@ -262,7 +262,9 @@ def main():
     source, out, flags = sys.argv[1], sys.argv[2], sys.argv[3:]
     with open(source, errors='replace') as f:
         text = f.read()
-    t32 = ir(source, 'i686-unknown-none-elf', flags)
+    # SYNTH_W32SIG: code only the 64-bit kernel has (#if defined(SYNTH_X32) || defined(SYNTH_W32SIG)) shows its
+    # i386 signatures too
+    t32 = ir(source, 'i686-unknown-none-elf', flags + ['-DSYNTH_W32SIG'])
     t64 = ir(source, 'x86_64-linux-gnux32', flags)
     f32, f64 = functions(t32), functions(t64)
     size32, size64 = struct_sizes(t32, 4), struct_sizes(t64, 8)

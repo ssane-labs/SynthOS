@@ -379,6 +379,8 @@ long w32_console_read(char *buf, size_t n)
     size_t answered = w32_console_reply_take(buf, n);
     if (answered)
         return (long)answered;
+    if (!(w32->input_mode & 0x2)) /* ENABLE_LINE_INPUT off */
+        return (long)w32_console_read_raw(buf, (DWORD)n);
     if (line_pos >= line_len) {
         long got = stream_getline(in, line_buffer, sizeof(line_buffer) - 2);
         if (input_break_pending() && !w32->detached) {
