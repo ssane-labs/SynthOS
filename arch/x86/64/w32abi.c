@@ -1,7 +1,9 @@
 #include <synth/config.h>
 #if CONFIG_WIN32
 #include <synth/exec.h>
+#include <synth/gui.h>
 #include <synth/inflate.h>
+#include <synth/picture.h>
 #include <synth/string.h>
 #include <synth/winshell.h>
 #include <synth/vfs.h>
@@ -60,6 +62,24 @@ int x32k_inflate_into(const void *in, uint32_t in_len, void *out, uint32_t out_c
         *out_len = (uint32_t)n;
     if (used)
         *used = (uint32_t)u;
+    return r;
+}
+
+uint32_t x32k_utf8_next(uint32_t *s)
+{
+    const char *p = (const char *)(uintptr_t)*s;
+    uint32_t c = utf8_next(&p);
+    *s = (uint32_t)(uintptr_t)p;
+    return c;
+}
+
+int x32k_png_encode(const uint32_t *px, int w, int h, int stride, uint32_t *out, uint32_t *len)
+{
+    uint8_t *data = NULL;
+    size_t n = 0;
+    int r = png_encode(px, w, h, stride, &data, &n);
+    *out = (uint32_t)(uintptr_t)data;
+    *len = (uint32_t)n;
     return r;
 }
 
