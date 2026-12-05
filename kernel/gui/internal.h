@@ -65,6 +65,7 @@ enum glass_kind {
     GLASS_WINDOW,
     GLASS_OVERLAY,
     GLASS_CONTROL,
+    GLASS_SHEET, /* a whole window made of glass */
 };
 
 struct glass_look {
@@ -155,7 +156,7 @@ int gui_glass_effect(void);
 int obscura_page(const char *address, const char *js, bool changes, char **out, uint32_t timeout_ms);
 
 struct glass_preview {
-    int effect, strength, edge, frost;
+    int effect, strength, edge, frost, clarity;
 };
 extern const struct glass_preview *glass_preview;
 
@@ -170,6 +171,40 @@ struct settings_preview {
 };
 int gui_glass_edge(void);
 int gui_glass_frost(void);
+int gui_glass_clarity(void);
+int gui_glass_tint(void);
+int gui_glass_vibrancy(void);
+
+/* How windows, their buttons and the controls inside them are drawn: the settings of Appearance > Windows and
+   Buttons (winstyle.c). Every field has a setting of the same meaning; -1 radius is the window's own. */
+enum wm_material { WM_OPAQUE, WM_GLASS };
+enum wm_edge { WE_HALO, WE_ACCENT, WE_LIGHT, WE_NONE };
+enum wm_lights { WL_CAPSULE, WL_DOTS, WL_SYMBOLS };
+enum wm_controls { WC_GLASS, WC_SOFT, WC_FLAT, WC_OUTLINE };
+enum wm_shape { WS_PILL, WS_ROUNDED, WS_SQUARE };
+struct wstyle {
+    int material, opacity, edge, edge_width, edge_span, edge_shape, radius, shadow, border, title_align, lights,
+        controls, shape;
+};
+extern struct wstyle wstyle;
+void gui_restyle(void);
+
+/* packs (pack.c): the settings of a whole look in one step */
+void pack_rescan(void);
+int pack_count(void);
+bool pack_info_get(int i, const char **name, const char **about, bool *builtin, bool *user);
+bool pack_active(int pack);
+int pack_apply(int pack);
+bool pack_undo(void);
+bool pack_can_undo(void);
+int pack_save(const char *name);
+int pack_import(const char *path);
+int pack_remove(int pack);
+int pack_find(const char *name);
+void wm_restyle(void);
+void gfx_blit_round_alpha(struct canvas *c, struct rect dst, const struct canvas *src, int radius, bool blend_alpha,
+                          int alpha);
+
 #ifndef ABS
 #define ABS(v) ((v) < 0 ? -(v) : (v))
 #endif

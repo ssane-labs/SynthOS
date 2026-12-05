@@ -234,6 +234,23 @@ static bool want_dark(void)
     return look_current()->dark;
 }
 
+/* "#rrggbb" */
+static bool hex_color(const char *text, uint32_t *out)
+{
+    if (text[0] != '#' || strlen(text) != 7)
+        return false;
+    uint32_t v = 0;
+    for (int i = 1; i < 7; i++) {
+        char ch = text[i];
+        int d = ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1;
+        if (d < 0)
+            return false;
+        v = v << 4 | (uint32_t)d;
+    }
+    *out = 0xff000000u | v;
+    return true;
+}
+
 void gui_style_refresh(void)
 {
     const struct gui_look *look = look_current();
@@ -247,6 +264,9 @@ void gui_style_refresh(void)
     for (size_t i = 0; i < ARRAY_SIZE(accents); i++)
         if (!strcmp(accent_setting, accents[i].name))
             accent = dark ? accents[i].dark : accents[i].light;
+    uint32_t custom;
+    if (accent_setting[0] == '#' && hex_color(accent_setting, &custom))
+        accent = custom;
     for (int i = 0; i < 16; i++)
         style.palette[i] = palette_color(i);
     style.accent = accent;
@@ -2422,8 +2442,10 @@ static int set_accent(struct shell *sh, const char *value)
 {
     UNUSED(sh);
     bool known = !strcmp(value, "auto");
+    uint32_t custom;
     for (size_t i = 0; i < ARRAY_SIZE(accents); i++)
         known |= !strcmp(value, accents[i].name);
+    known |= hex_color(value, &custom);
     if (!known)
         return E_INVAL;
     str_copy(accent_setting, value, sizeof(accent_setting));
@@ -2431,8 +2453,8 @@ static int set_accent(struct shell *sh, const char *value)
     return 0;
 }
 
-static const struct setting s_accent = {"accent", "auto|blue|purple|pink|red|orange|yellow|green|graphite",
-                                        "desktop accent color", get_accent, set_accent};
+static const struct setting s_accent = {"accent", "auto|blue|purple|pink|red|orange|yellow|green|graphite|#rrggbb",
+                                        "desktop accent color: a name, or any color as #rrggbb", get_accent, set_accent};
 SETTING(s_accent);
 
 static void get_glass(char *buf, size_t cap)
@@ -2509,7 +2531,7 @@ static const struct setting s_strength = {"glassstrength", "0..100",
 SETTING(s_strength);
 
 static const char *const glass_effects[] = {"regular", "clear", "tinted", "smoky", "prism", "halo"};
-static int glass_effect = GLASS_FX_HALO, glass_edge = 50, glass_frost = 50;
+static int glass_effect = GLASS_FX_HALO, glass_edge = 50, glass_frost = 50, glass_clarity = 20;
 
 int gui_glass_effect(void)
 {
@@ -2524,6 +2546,22 @@ int gui_glass_edge(void)
 int gui_glass_frost(void)
 {
     return glass_frost;
+}
+
+int gui_glass_clarity(void)
+{
+    return glass_clarity;
+}
+
+/* a setting changed how windows or controls are drawn: every window repaints, the glass looks again */
+void gui_restyle(void)
+{
+    if (!active)
+        return;
+    wm_restyle();
+    glass_invalidate_all();
+    wm_foreach(invalidate_one, NULL);
+    wm_damage_all();
 }
 
 static void glass_changed(void)
@@ -2600,6 +2638,22 @@ static int set_frost(struct shell *sh, const char *value)
 static const struct setting s_frost = {"glassfrost", "0..100", "how much the glass blurs what is behind (50 normal)",
                                        get_frost, set_frost};
 SETTING(s_frost);
+
+static void get_clarity(char *buf, size_t cap)
+{
+    ksnprintf(buf, cap, "%d", glass_clarity);
+}
+
+static int set_clarity(struct shell *sh, const char *value)
+{
+    UNUSED(sh);
+    return set_percent(value, &glass_clarity);
+}
+
+static const struct setting s_clarity = {"glassclarity", "0..100",
+                                         "how crisp the rim of liquid glass is: 0 keeps the frost even to the edge (20 normal)",
+                                         get_clarity, set_clarity};
+SETTING(s_clarity);
 
 static void get_autostart(char *buf, size_t cap)
 {

@@ -577,7 +577,9 @@ static bool framed(const struct window *w)
 /* a window that fills its area has square corners, so it meets the menu bar and the screen edges with no gap */
 static int corner(const struct window *w)
 {
-    return w->flags & (WIN_MAXIMIZED | WIN_FULLSCREEN) ? 0 : w->radius;
+    if (w->flags & (WIN_MAXIMIZED | WIN_FULLSCREEN))
+        return 0;
+    return wstyle.radius >= 0 && framed(w) ? wstyle.radius : w->radius;
 }
 
 struct rect wm_client_rect(const struct window *w)
@@ -587,17 +589,29 @@ struct rect wm_client_rect(const struct window *w)
     return (struct rect){w->frame.x, w->frame.y + TITLE_HEIGHT, w->frame.w, w->frame.h - TITLE_HEIGHT};
 }
 
-/* Windows have no shadow; only menus and other floating panels keep a small one. */
+/* Windows have no shadow unless Appearance > Windows asks for one; menus and other floating panels keep a small one. */
 static bool shadowed(const struct window *w)
 {
-    return !(w->flags & WIN_NOSHADOW) && floating(w);
+    if (w->flags & WIN_NOSHADOW)
+        return false;
+    return floating(w) || (wstyle.shadow && framed(w) && !(w->flags & (WIN_MAXIMIZED | WIN_FULLSCREEN)));
+}
+
+static int shadow_size(const struct window *w)
+{
+    return floating(w) ? 8 : wstyle.shadow > 1 ? SHADOW * 2 : SHADOW;
+}
+
+static int shadow_dy(const struct window *w)
+{
+    return floating(w) ? 2 : wstyle.shadow > 1 ? SHADOW_DY * 2 : SHADOW_DY;
 }
 
 static struct rect outer_rect(const struct window *w)
 {
     if (!shadowed(w))
         return w->frame;
-    int size = floating(w) ? 8 : SHADOW, dy = floating(w) ? 2 : SHADOW_DY;
+    int size = shadow_size(w), dy = shadow_dy(w);
     struct rect s = {w->frame.x - size, w->frame.y + dy - size, w->frame.w + 2 * size, w->frame.h + 2 * size};
     return rect_union(s, w->frame);
 }
@@ -665,6 +679,18 @@ static void restack(void)
     int normal = 0, high = 0;
     for (struct window *w = bottom; w; w = w->above) {
         w->z = floating(w) ? 2000 + 2 * high++ : 10 + 2 * normal++;
+        /* a window made of glass has the glass registered whether its app asked for one or not */
+        if (!w->glass && wstyle.material == WM_GLASS && framed(w)) {
+            w->glass = kzalloc(sizeof(*w->glass));
+            if (w->glass) {
+                w->glass->frame = w->frame;
+                glass_register(w->glass);
+            }
+        } else if (w->glass && wstyle.material != WM_GLASS && !(w->flags & WIN_GLASS)) {
+            glass_unregister(w->glass);
+            kfree(w->glass);
+            w->glass = NULL;
+        }
         if (w->glass) {
             w->glass->z = w->z;
             glass_set_frame(w->glass, w->frame);
@@ -846,7 +872,6 @@ struct ghost {
 
 static struct ghost *ghosts;
 static bool animations = true;
-static bool halo_windows = true;
 
 static void draw_window(struct canvas *c, struct window *w);
 
@@ -873,7 +898,7 @@ static bool snapshot(struct window *w, struct canvas *snap, int margin)
 
 static int ghost_margin(const struct window *w)
 {
-    return shadowed(w) ? SHADOW + SHADOW_DY : 0;
+    return shadowed(w) ? shadow_size(w) + shadow_dy(w) : 0;
 }
 
 /* How long each animation lasts at normal speed; "animspeed" scales them all. */
@@ -2082,18 +2107,49 @@ static void draw_more(struct canvas *c, struct window *w)
    lights up, coral for close and the accent for the others. */
 static int light_at_point(struct window *w);
 
-/* the capsule at x (its left edge), centred on cy; hot: the light under the pointer, grow: how lit it is (0..1024) */
+/* a glyph of one control, centred on (cx, cy): 0 close, 1 minimize, 2 zoom */
+static void light_glyph(struct canvas *c, int i, int cx, int cy, uint32_t g)
+{
+    if (i == 0) {
+        gfx_thick_line(c, cx - 3, cy - 3, cx + 3, cy + 3, 2, g);
+        gfx_thick_line(c, cx - 3, cy + 3, cx + 3, cy - 3, 2, g);
+    } else if (i == 1) {
+        gfx_fill(c, (struct rect){cx - 4, cy, 8, 2}, g);
+    } else {
+        for (int k = 0; k < 4; k++) {
+            gfx_fill(c, (struct rect){cx - 4, cy - 4 + k, 4 - k, 1}, g);
+            gfx_fill(c, (struct rect){cx + k + 1, cy + 3 - k, 4 - k, 1}, g);
+        }
+        gfx_thick_line(c, cx - 2, cy + 2, cx + 2, cy - 2, 1, g);
+    }
+}
+
+/* the capsule at x (its left edge), centred on cy; hot: the light under the pointer, grow: how lit it is (0..1024).
+   lightstyle: a capsule of glass, three coloured dots or the bare marks */
 static void paint_lights(struct canvas *c, const struct window *w, int x, int cy, int hot, int grow, bool active,
                          bool hover)
 {
     int n = show_minimize ? 3 : 2;
     struct rect cap = {x, cy - CAPSULE_H / 2, n * CAPSULE_CELL, CAPSULE_H};
-    gfx_round(c, cap, CAPSULE_H / 2, ALPHA(style.text, hover ? 26 : active ? 16 : 9));
+    if (wstyle.lights == WL_CAPSULE)
+        gfx_round(c, cap, CAPSULE_H / 2, ALPHA(style.text, hover ? 26 : active ? 16 : 9));
     for (int i = 0; i < 3; i++) {
         if (!light_shown(i))
             continue;
         int cx = x + CAPSULE_CELL / 2 + light_slot(i) * CAPSULE_CELL;
         bool on = light_enabled(w, i);
+        if (wstyle.lights == WL_DOTS) { /* round and coloured while the window is in front, grey behind it */
+            static const uint32_t dot[3] = {RGB(255, 95, 87), RGB(254, 188, 46), RGB(40, 200, 64)};
+            uint32_t fill = !on || !active ? ALPHA(style.text, !on ? 28 : 56) : dot[i];
+            if (pressed_light == i && drag_win == w && on)
+                fill = color_shade(fill, -40);
+            gfx_circle(c, cx, cy, 6, fill);
+            if (on && active)
+                gfx_ring(c, cx, cy, 6, ALPHA(0, 50));
+            if (hover && on)
+                light_glyph(c, i, cx, cy, ALPHA(0, 150));
+            continue;
+        }
         uint32_t g = ALPHA(style.text, !on ? 40 : active || hover ? 170 : 80);
         if (i == hot && on && grow > 0) {
             uint32_t fill = i == 0 ? RGB(255, 94, 98) : style.accent;
@@ -2103,18 +2159,7 @@ static void paint_lights(struct canvas *c, const struct window *w, int x, int cy
             gfx_round(c, cell, cell.h / 2, ALPHA(fill, grow * 255 / 1024));
             g = color_mix(g | 0xff000000u, RGB(255, 255, 255), grow * 255 / 1024);
         }
-        if (i == 0) {
-            gfx_thick_line(c, cx - 3, cy - 3, cx + 3, cy + 3, 2, g);
-            gfx_thick_line(c, cx - 3, cy + 3, cx + 3, cy - 3, 2, g);
-        } else if (i == 1) {
-            gfx_fill(c, (struct rect){cx - 4, cy, 8, 2}, g);
-        } else {
-            for (int k = 0; k < 4; k++) {
-                gfx_fill(c, (struct rect){cx - 4, cy - 4 + k, 4 - k, 1}, g);
-                gfx_fill(c, (struct rect){cx + k + 1, cy + 3 - k, 4 - k, 1}, g);
-            }
-            gfx_thick_line(c, cx - 2, cy + 2, cx + 2, cy - 2, 1, g);
-        }
+        light_glyph(c, i, cx, cy, g);
     }
 }
 
@@ -2186,29 +2231,46 @@ static void draw_file_drag(struct canvas *c)
     }
 }
 
-/* The halo line along the top of the focused window: the SynthOS colors, faded at the corners. */
-static void draw_halo(struct canvas *c, struct window *w)
+/* The line of light along the top of the focused window (or all around it), in the colors Appearance > Windows
+   picked: the SynthOS halo, the accent or white; it fades toward the corners unless told to run the whole width. */
+static uint32_t edge_tone(int u)
+{
+    switch (wstyle.edge) {
+    case WE_ACCENT:
+        return style.accent | 0xff000000u;
+    case WE_LIGHT:
+        return 0xffffffffu;
+    default:
+        return gfx_halo_tone(u);
+    }
+}
+
+static void draw_edge(struct canvas *c, struct window *w)
 {
     struct rect f = w->frame;
     int r = corner(w);
-    int y = f.y;
-    if (y < c->clip.y || y >= c->clip.y + c->clip.h)
+    if (wstyle.edge_shape) {
+        bool light = wstyle.edge == WE_LIGHT;
+        uint32_t top = ALPHA(edge_tone(100), light ? (style.dark ? 90 : 220) : style.dark ? 210 : 180);
+        uint32_t bottom = ALPHA(edge_tone(700), light ? (style.dark ? 30 : 120) : style.dark ? 150 : 120);
+        for (int k = 0; k < wstyle.edge_width; k++)
+            gfx_round_frame_gradient(c, rect_inset(f, k), MAX(r - k, 0), top, bottom);
         return;
-    uint32_t *row = c->px + y * c->stride;
-    int x0 = MAX(f.x + r, c->clip.x), x1 = MIN(f.x + f.w - r, c->clip.x + c->clip.w);
-    int span = MAX(f.w - 2 * r, 1);
-    for (int x = x0; x < x1; x++) {
-        int u = (x - f.x - r) * 1024 / span;
-        int a = MIN(MIN(u, 1024 - u) * 6, 1024) * (style.dark ? 200 : 170) / 1024;
-        row[x] = color_mix(row[x] | 0xff000000u, gfx_halo_tone(u), a);
     }
-    if (y + 1 < c->clip.y + c->clip.h)
+    int span = MAX(f.w - 2 * r, 1);
+    int x0 = MAX(f.x + r, c->clip.x), x1 = MIN(f.x + f.w - r, c->clip.x + c->clip.w);
+    for (int k = 0; k <= wstyle.edge_width; k++) {
+        int y = f.y + k;
+        if (y < c->clip.y || y >= c->clip.y + c->clip.h)
+            continue;
+        int base = k < wstyle.edge_width ? (style.dark ? 200 : 170) : 60;
+        uint32_t *row = c->px + y * c->stride;
         for (int x = x0; x < x1; x++) {
             int u = (x - f.x - r) * 1024 / span;
-            int a = MIN(MIN(u, 1024 - u) * 6, 1024) * 60 / 1024;
-            uint32_t *p = &c->px[(y + 1) * c->stride + x];
-            *p = color_mix(*p | 0xff000000u, gfx_halo_tone(u), a);
+            int a = wstyle.edge_span ? base : MIN(MIN(u, 1024 - u) * 6, 1024) * base / 1024;
+            row[x] = color_mix(row[x] | 0xff000000u, edge_tone(u), a);
         }
+    }
 }
 
 /* Titles sit on the left, right after the controls. */
@@ -2216,7 +2278,16 @@ static struct rect title_rect(const struct window *w, int y, int h)
 {
     struct rect cap = capsule_rect(w);
     int x = cap.x + cap.w + 12;
+    if (wstyle.title_align) { /* centred on the window, clear of the buttons on both sides */
+        int side = MAX(cap.w + 24, 56);
+        return (struct rect){w->frame.x + side, y, MAX(w->frame.w - 2 * side, 0), h};
+    }
     return (struct rect){x, y, MAX(w->frame.x + w->frame.w - 48 - x, 0), h};
+}
+
+static enum text_align title_align(void)
+{
+    return wstyle.title_align ? ALIGN_CENTER : ALIGN_LEFT;
 }
 
 static void draw_full_title(struct canvas *c, struct window *w)
@@ -2228,7 +2299,7 @@ static void draw_full_title(struct canvas *c, struct window *w)
     gfx_fill(c, (struct rect){w->frame.x, y + TITLE_HEIGHT - 1, w->frame.w, 1}, style.separator);
     if (!(w->flags & WIN_NOTITLE))
         gfx_text_box(c, title_rect(w, y, TITLE_HEIGHT), &font_bold, w->title,
-                     active ? ALPHA(style.text, 220) : style.tertiary, ALIGN_LEFT);
+                     active ? ALPHA(style.text, 220) : style.tertiary, title_align());
     if (has_lights(w))
         draw_lights(c, w);
     if (has_more(w))
@@ -2239,48 +2310,82 @@ static void draw_window(struct canvas *c, struct window *w)
 {
     struct rect f = w->frame;
     bool active = w == focus || floating(w);
-    if (shadowed(w))
-        gfx_drop_shadow(c, f, corner(w), 8, style.dark ? 90 : 34, 2);
+    int radius = corner(w);
+    if (shadowed(w)) {
+        if (floating(w))
+            gfx_drop_shadow(c, f, radius, 8, style.dark ? 90 : 34, 2);
+        else
+            gfx_drop_shadow(c, f, radius, shadow_size(w),
+                            (style.dark ? (active ? 150 : 80) : (active ? 70 : 34)) * (wstyle.shadow > 1 ? 4 : 3) / 3,
+                            shadow_dy(w));
+    }
     struct rect cr = wm_client_rect(w);
     bool titled = framed(w) && !(w->flags & WIN_FULLSIZE);
+    /* a window of glass: the frosted picture of what lies behind shows through the whole window, as much as the
+       opacity setting leaves */
+    bool sheet = wstyle.material == WM_GLASS && framed(w) && w->glass && style.glass != GLASS_SOLID &&
+                 !(w->flags & (WIN_FULLSCREEN | WIN_MAXIMIZED | WIN_OWNCONTROLS));
+    int alpha = sheet ? wstyle.opacity * 255 / 100 : 255;
     if (w->glass && style.glass != GLASS_SOLID) {
         struct glass_look look;
-        glass_look_for(&look, w->flags & WIN_OVERLAY ? GLASS_OVERLAY : w->flags & WIN_POPUP ? GLASS_MENU : GLASS_WINDOW,
-                       corner(w));
+        glass_look_for(&look,
+                       sheet                    ? GLASS_SHEET
+                       : w->flags & WIN_OVERLAY ? GLASS_OVERLAY
+                       : w->flags & WIN_POPUP   ? GLASS_MENU
+                                                : GLASS_WINDOW,
+                       radius);
         glass_draw(c, w->glass, &look);
     } else if (w->glass) {
-        gfx_round(c, f, corner(w), style.sidebar | 0xff000000u);
+        gfx_round(c, f, radius, style.sidebar | 0xff000000u);
     }
     struct canvas src = w->surface, body = *c;
     if (titled) {
         struct canvas t = *c;
         t.clip = rect_intersect(c->clip, (struct rect){f.x, f.y, f.w, TITLE_HEIGHT});
-        gfx_round(&t, f, corner(w), active ? style.titlebar : style.titlebar_inactive);
+        uint32_t bar = active ? style.titlebar : style.titlebar_inactive;
+        gfx_round(&t, f, radius, sheet ? ALPHA(bar, alpha) : bar);
         gfx_fill(c, (struct rect){f.x, f.y + TITLE_HEIGHT - 1, f.w, 1}, style.separator);
         src.px -= TITLE_HEIGHT * src.stride;
         src.h += TITLE_HEIGHT;
         body.clip = rect_intersect(c->clip, cr);
     }
-    gfx_blit_round(&body, f, &src, corner(w), w->glass != NULL || (w->flags & WIN_TRANSLUCENT));
+    if (sheet)
+        gfx_blit_round_alpha(&body, f, &src, radius, true, alpha);
+    else
+        gfx_blit_round(&body, f, &src, radius, w->glass != NULL || (w->flags & WIN_TRANSLUCENT));
     if (framed(w)) {
         if (!(w->flags & WIN_NOTITLE)) {
             struct rect tr = title_rect(w, f.y, title_band(w));
             if (w->flags & WIN_FULLSIZE)
                 tr.w = 0;
-            gfx_text_box(c, tr, &font_bold, w->title, active ? ALPHA(style.text, 220) : style.tertiary, ALIGN_LEFT);
+            gfx_text_box(c, tr, &font_bold, w->title, active ? ALPHA(style.text, 220) : style.tertiary, title_align());
         }
         if (has_lights(w))
             draw_lights(c, w);
         if (has_more(w))
             draw_more(c, w);
     }
-    if (!(w->flags & (WIN_OVERLAY | WIN_BARE | WIN_FULLSCREEN | WIN_MAXIMIZED))) {
-        gfx_round_frame(c, f, corner(w), style.dark ? ALPHA(0, 200) : ALPHA(0, 36));
-        if (style.dark)
-            gfx_round_frame_gradient(c, rect_inset(f, 1), MAX(corner(w) - 1, 0), ALPHA(0xffffffffu, 24), ALPHA(0xffffffffu, 7));
+    if (!(w->flags & (WIN_OVERLAY | WIN_BARE | WIN_FULLSCREEN | WIN_MAXIMIZED)) && !(framed(w) && wstyle.border == 1)) {
+        if (framed(w) && wstyle.border == 2) {
+            gfx_round_frame(c, f, radius, ALPHA(style.accent, active ? 230 : 120));
+        } else {
+            gfx_round_frame(c, f, radius, style.dark ? ALPHA(0, 200) : ALPHA(0, 36));
+            if (style.dark)
+                gfx_round_frame_gradient(c, rect_inset(f, 1), MAX(radius - 1, 0), ALPHA(0xffffffffu, 24),
+                                         ALPHA(0xffffffffu, 7));
+        }
     }
-    if (w == focus && framed(w) && !(w->flags & (WIN_FULLSCREEN | WIN_MAXIMIZED)) && halo_windows)
-        draw_halo(c, w);
+    if (w == focus && framed(w) && !(w->flags & (WIN_FULLSCREEN | WIN_MAXIMIZED)) && wstyle.edge != WE_NONE)
+        draw_edge(c, w);
+}
+
+/* a setting that changes how windows look: glass behind each of them is added or taken away, then all is redrawn */
+void wm_restyle(void)
+{
+    if (!screen_count)
+        return;
+    restack();
+    wm_damage_all();
 }
 
 void wm_crossfade(void)
@@ -3666,23 +3771,6 @@ static int set_speed_anim(struct shell *sh, const char *value)
 static const struct setting s_anim_speed = {"animspeed", "10..200", "speed of window animations in percent",
                                             get_speed_anim, set_speed_anim};
 SETTING(s_anim_speed);
-
-static void get_halo_line(char *buf, size_t cap)
-{
-    setting_flag_get(halo_windows, buf, cap);
-}
-
-static int set_halo_line(struct shell *sh, const char *value)
-{
-    UNUSED(sh);
-    int e = setting_flag(value, &halo_windows);
-    wm_damage_all();
-    return e;
-}
-
-static const struct setting s_halo_line = {"windowhalo", "on|off", "a line of the SynthOS colors along the focused window",
-                                           get_halo_line, set_halo_line};
-SETTING(s_halo_line);
 
 bool wm_animations(void)
 {

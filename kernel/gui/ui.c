@@ -192,7 +192,42 @@ void ui_label(struct ui *ui, struct rect r, const char *text, const struct ui_fo
    the panels, so it changes with the glass level and effect chosen in Appearance. */
 void ui_glass(struct canvas *c, struct rect r, int radius, uint32_t tint, int lift)
 {
-    glass_control(c, r, radius, GLASS_CONTROL, tint, lift);
+    if (wstyle.shape != WS_PILL)
+        radius = MIN(radius, wstyle.shape == WS_ROUNDED ? 8 : 3);
+    if (wstyle.controls == WC_GLASS) {
+        glass_control(c, r, radius, GLASS_CONTROL, tint, lift);
+        return;
+    }
+    if (r.w < 4 || r.h < 4 || rect_empty(rect_intersect(r, c->clip)))
+        return;
+    radius = MIN(radius, MIN(r.w, r.h) / 2);
+    /* the other styles: no lens, only a fill and a line. A groove (no tint, pushed in) is a shade darker than the
+       window; a tint is the accent of a primary button or a switch that is on */
+    bool groove = !tint && lift <= -6;
+    uint32_t base = tint ? (tint | 0xff000000u)
+                    : groove ? color_mix(style.window | 0xff000000u, style.text | 0xff000000u, style.dark ? 30 : 22)
+                             : (style.control | 0xff000000u);
+    if (!groove)
+        base = color_shade(base, lift);
+    switch (wstyle.controls) {
+    case WC_SOFT:
+        gfx_round(c, r, radius, ALPHA(base, tint ? 235 : groove ? 200 : 150));
+        gfx_round_frame(c, r, radius, style.dark ? ALPHA(0xffffffffu, 30) : ALPHA(0xffffffffu, 150));
+        break;
+    case WC_FLAT:
+        gfx_round(c, r, radius, base);
+        gfx_round_frame(c, r, radius, style.dark ? ALPHA(0xffffffffu, 22) : ALPHA(0, 26));
+        break;
+    default: /* outline */
+        if (tint)
+            gfx_round(c, r, radius, base);
+        else if (lift > 0)
+            gfx_round(c, r, radius, style.hover);
+        else if (groove)
+            gfx_round(c, r, radius, ALPHA(style.text, 14));
+        gfx_round_frame(c, r, radius, tint ? ALPHA(0, 40) : ALPHA(style.text, groove ? 70 : 130));
+        break;
+    }
 }
 
 void ui_glass_face(struct canvas *c, struct rect r, uint32_t tint, bool hot, bool pressed)
