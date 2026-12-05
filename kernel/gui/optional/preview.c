@@ -574,7 +574,7 @@ static void draw_screen(const struct mini *m, struct canvas *c, struct rect s, u
         return;
     c = &clip;
     /* the glass of this picture: its choices, not necessarily the ones in use */
-    struct glass_preview gp = {m->effect, m->strength, m->edge, m->frost};
+    struct glass_preview gp = {m->effect, m->strength, m->edge, m->frost, gui_glass_clarity()};
     const struct glass_preview *saved_gp = glass_preview;
     bool saved_dark = style.dark;
     int saved_glass = style.glass;

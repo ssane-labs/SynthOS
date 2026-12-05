@@ -425,7 +425,7 @@ struct render_job {
     const struct glass_look *look;
     struct rect f;
     uint32_t *dst;
-    int stride, radius, band, band16, refract, inner, lift, cw;
+    int stride, radius, band, band16, refract, inner, lift, cw, clarity;
     unsigned tint_a, sat;
     bool sdf;
     const struct geo *geo;
@@ -441,7 +441,7 @@ static void render_rows(void *ctx, int from, int to)
     struct rect f = j->f;
     uint32_t *dst = j->dst;
     int stride = j->stride, radius = j->radius, band = j->band, band16 = j->band16, refract = j->refract, inner = j->inner, lift = j->lift;
-    int cw = j->cw;
+    int cw = j->cw, clarity = j->clarity;
     unsigned tint_a = j->tint_a, sat = j->sat;
     bool sdf = j->sdf;
     const struct geo *geo = j->geo;
@@ -504,7 +504,9 @@ static void render_rows(void *ctx, int from, int to)
             int spec = 0, ta = (int)tint_a, shade = 0;
             if (band && d < band16) {
                 int i = MAX(d, 0) * 64 / band16;
-                ta = ta * (112 + i * 2) >> 8;
+                /* the rim is a little clearer than the middle, as much as "Edge clarity" says: at 0 the frost and the
+                   tint are the same all the way to the edge */
+                ta = ta * (256 - (256 - (112 + i * 2)) * clarity / 100) >> 8;
                 int k = refract * refract_lut[i] / 255;
                 int dx = nx * k >> 8, dy = ny * k >> 8;
                 int sx = x * 256 + 128, sy = y * 256 + 128;
@@ -516,8 +518,12 @@ static void render_rows(void *ctx, int from, int to)
                 } else {
                     p = sample(g, sx + dx, sy + dy);
                 }
-                if (g->sharp.px)
-                    p = color_mix(bilerp(r0, r1, &cols[x - f.x], ry->t), p, 255 - i * 4);
+                if (g->sharp.px) {
+                    /* the crisp copy of the picture only shows through at the rim, as far as the clarity allows; the rest
+                       is the frosted copy, bent by the same lens, so the blur does not thin out toward the edge */
+                    uint32_t frosted = sample_from(&g->small, g->src, g->scale, sx + dx, sy + dy);
+                    p = color_mix(frosted, p, (255 - i * 4) * clarity / 100);
+                }
                 int light = (-nx * 181 - ny * 181) >> 8;
                 int dir = light > 0 ? light * light >> 8 : (light * light >> 8) * 5 / 8;
                 spec = rim_lut[i] * (look->rim * (64 + dir * 3 / 4) >> 8) >> 8;
@@ -570,6 +576,7 @@ static void render(struct glass *g, const struct glass_look *look, struct rect f
     int refract = look->refract * 256;
     int inner = band + radius;
     int lift = look->brightness;
+    int clarity = CLAMP(glass_preview ? glass_preview->clarity : gui_glass_clarity(), 0, 100);
     if (look->tint && !style.dark && g->luma < 150)
         lift += (150 - g->luma) * 3 / 4;
     else if (look->tint && style.dark && g->luma > 120)
@@ -600,8 +607,8 @@ static void render(struct glass *g, const struct glass_look *look, struct rect f
                 cover[y * cw + x] = (uint16_t)CLAMP(look->shape(f.x + x - 2, f.y + y - 2, look->shape_ctx), 0, 256);
             }
         }
-    struct render_job j = {g, look, f, dst, stride, radius, band, band16, refract, inner, lift, cw, tint_a, sat, sdf, geo, cols, rows,
-                           cover};
+    struct render_job j = {g, look, f, dst, stride, radius, band, band16, refract, inner, lift, cw, clarity, tint_a, sat, sdf, geo,
+                           cols, rows, cover};
     hal_parallel(render_rows, &j, f.h, MAX(2, 8192 / MAX(f.w, 1)));
     kfree(cover);
     kfree(cols);
@@ -893,6 +900,19 @@ void glass_look_for(struct glass_look *look, enum glass_kind kind, int radius)
         look->dispersion = look->liquid;
         look->outline = dark ? ALPHA(0, 80) : ALPHA(0, 34);
         break;
+    case GLASS_SHEET: /* a whole window made of glass: a gentle lens at the rim, frost all over */
+        look->tint = ALPHA(color_mix(dark ? RGB(30, 30, 36) : RGB(250, 250, 252), style.tint | 0xff000000u, dark ? 40 : 24),
+                           look->liquid ? (dark ? 120 : 96) : (dark ? 160 : 140));
+        look->solid_color = style.window | 0xff000000u;
+        look->scale = 6;
+        look->blur = 4;
+        look->band = 20;
+        look->refract = 20;
+        look->rim = look->liquid ? 120 : 40;
+        look->saturation = 300;
+        look->dispersion = look->liquid;
+        look->outline = 0;
+        break;
     case GLASS_OVERLAY:
         look->tint = dark ? RGBA(0, 0, 0, 90) : RGBA(0, 0, 0, 40);
         look->solid_color = dark ? RGB(20, 20, 24) : RGB(90, 90, 100);
@@ -907,6 +927,18 @@ void glass_look_for(struct glass_look *look, enum glass_kind kind, int radius)
     apply_strength(look);
     if (kind != GLASS_WINDOW && kind != GLASS_OVERLAY && !look->solid)
         apply_effect(look, kind);
+    if (!look->solid && kind != GLASS_OVERLAY && kind != GLASS_WINDOW) {
+        /* glasstint and glassvibrancy: how milky the glass is and how vivid the picture seen through it */
+        int t = glass_preview ? 50 : gui_glass_tint(), v = glass_preview ? 50 : gui_glass_vibrancy();
+        if (t != 50) {
+            unsigned a = look->tint >> 24;
+            look->tint = with_alpha(look->tint, (int)(t < 50 ? a * (unsigned)t / 50 : a + (255 - a) * (unsigned)(t - 50) / 100));
+        }
+        if (v != 50)
+            look->saturation = look->saturation * (v + 25) / 75;
+    }
+    if (kind == GLASS_SHEET)
+        look->halo = false; /* the line along a window is the window's own (windowedge) */
 }
 
 /* ---- the same glass on controls: buttons, switches, sliders, lists ---- */

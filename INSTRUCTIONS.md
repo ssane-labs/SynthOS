@@ -295,7 +295,23 @@ SynthOS 1.2 «Nebula» — рабочая система:
   преломляется у кромки, как в толстом стекле; сила эффекта — Настройки → Appearance → Liquid Glass effect
   (`config glassstrength 0..100`, 70 — обычная); там же **эффект стекла**: Regular, Clear (прозрачнее),
   Tinted (с цветом акцента), Smoky (дымчатое), Prism (радужная кромка) — `config glasseffect`, **яркость
-  краёв** (`config glassedge 0..100`, 50 — обычная) и **матовость** (`config glassfrost 0..100`);
+  краёв** (`config glassedge 0..100`, 50 — обычная) и **матовость** (`config glassfrost 0..100`), **чёткость края** (`config glassclarity 0..100`, 20 — обычная:
+  чем выше, тем резче картинка в кромке; размытие к краю окна больше не ослабевает), **оттенок** и **яркость
+  красок** (`config glasstint`, `config glassvibrancy`);
+* **стиль окон и кнопок** (Настройки → Appearance → Windows и Controls): материал окна — непрозрачный или
+  стекло (`config windowmaterial opaque|glass`, `windowopacity 40..100`), линия света по краю
+  (`config windowedge halo|accent|light|none` — «радужную» можно убрать совсем, `windowedgewidth 1..3`,
+  `windowedgespan fade|full`, `windowedgeshape top|outline`), `windowshadow none|soft|strong`,
+  `windowborder default|none|accent`, `windowradius auto|0..32`, `titlealign left|center`, кнопки окна
+  `lightstyle capsule|dots|symbols`, элементы управления `controlstyle glass|soft|flat|outline` и
+  `controlshape pill|rounded|square`; акцент принимает и свой цвет `config accent #rrggbb`;
+* **паки оформления** (Настройки → Appearance → Packs, команда `pack list|apply <имя>|undo|save <имя>|import
+  <файл>|remove <имя>`): пак — текстовый файл `<имя>.pack` со строками `имя значение` любых настроек вида
+  `config`; встроенные SynthOS, Liquid Everything, Frosted Calm, Flat Matte, Neon, Paper и Minimal есть всегда, свои паки — в
+  `/home/packs` (или `/etc/packs` для всех); `pack apply` запоминает прежние значения, `pack undo` их
+  возвращает;
+* **Настройки собраны по темам**: в боковой панели 11 разделов, а длинные разделы (например Appearance)
+  открывают подразделы вместо огромных списков;
 * **приложения помнят своё состояние** и после перезагрузки: боковую панель и вид в Файлах, номера строк в
   Блокноте, вкладку Мониторинга, последний раздел Настроек, место и размер окна; всё лежит в `~/.appstate`
   (`appstate` — показать, `appstate clear` — забыть);

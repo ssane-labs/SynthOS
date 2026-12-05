@@ -61,30 +61,42 @@ struct page {
 
 typedef void (*pane_fn)(struct page *p);
 
+/* The sidebar shows the panes with no parent; the others open from a link in their parent and are found by search.
+   Panes of one kind sit together: what the desktop looks like (General, Appearance, Desktop & Dock, Displays & Power),
+   then Accessibility and AI, then Privacy & Security, then the things plugged in and installed (Devices, Apps). */
 enum pane {
     P_NETWORK,
     P_SOUND,
     P_GENERAL,
-    P_ACCESS,
     P_APPEARANCE,
     P_DOCK,
     P_DISPLAYS,
-    P_LOCK,
+    P_ACCESS,
+    P_AI,
     P_PRIVACY,
-    P_USERS,
     P_DEVICES,
-    P_LANGUAGE,
     P_APPS,
     P_ABOUT,
     P_STORAGE,
     P_DATETIME,
     P_UPDATE,
+    P_LANGUAGE,
+    P_LANGADD,
+    P_GLASS,
+    P_WINDOWS,
+    P_CONTROLS,
+    P_WALLPAPER,
+    P_PACKS,
+    P_MENUBAR,
+    P_HOTCORNERS,
+    P_BATTERY,
+    P_LOCK,
+    P_USERS,
     P_KEYBOARD,
     P_MOUSE,
     P_TERMINAL,
     P_SCREENSHOT,
-    P_AI,
-    P_BATTERY,
+    P_PROGRAMS,
     P_COUNT,
 };
 
@@ -100,9 +112,11 @@ static void pane_privacy(struct page *p);
 static void pane_users(struct page *p);
 static void pane_devices(struct page *p);
 static void pane_language(struct page *p);
+static void pane_langadd(struct page *p);
 static void pane_keyboard(struct page *p);
 static void pane_mouse(struct page *p);
 static void pane_apps(struct page *p);
+static void pane_programs(struct page *p);
 static void pane_terminal(struct page *p);
 static void pane_screenshot(struct page *p);
 static void pane_ai(struct page *p);
@@ -111,6 +125,13 @@ static void pane_about(struct page *p);
 static void pane_storage(struct page *p);
 static void pane_datetime(struct page *p);
 static void pane_update(struct page *p);
+static void pane_glass(struct page *p);
+static void pane_windows(struct page *p);
+static void pane_controls(struct page *p);
+static void pane_wallpaper(struct page *p);
+static void pane_packs(struct page *p);
+static void pane_menubar(struct page *p);
+static void pane_hotcorners(struct page *p);
 static void browser_popup(struct page *p);
 static void wallpaper_sections(struct page *p);
 
@@ -127,27 +148,44 @@ static const struct {
     {"Network", "network", SYM_WIFI, RGB(28, 118, 240), 0, -1, pane_network},
     {"Sound & Notifications", "sound", SYM_VOLUME, RGB(240, 64, 88), 1, -1, pane_sound},
     {"General", "general", SYM_GEAR, RGB(142, 142, 148), 2, -1, pane_general},
-    {"Accessibility", "accessibility", SYM_ACCESS, RGB(28, 118, 240), 2, -1, pane_access},
     {"Appearance", "appearance", SYM_APPEARANCE, RGB(44, 44, 48), 2, -1, pane_appearance},
     {"Desktop & Dock", "dock", SYM_DOCK, RGB(44, 44, 48), 2, -1, pane_dock},
-    {"Displays", "displays", SYM_DISPLAY, RGB(28, 118, 240), 2, -1, pane_displays},
-    {"Lock Screen", "lock", SYM_LOCK, RGB(44, 44, 48), 3, -1, pane_lock},
-    {"Privacy & Security", "privacy", SYM_HAND, RGB(28, 118, 240), 3, -1, pane_privacy},
-    {"Users & Groups", "users", SYM_USERS, RGB(28, 118, 240), 3, -1, pane_users},
-    {"Devices", "devices", SYM_USB, RGB(142, 142, 148), 4, -1, pane_devices},
-    {"Language & Region", "language", SYM_GLOBE, RGB(28, 118, 240), 4, -1, pane_language},
-    {"Apps", "apps", SYM_APPS, RGB(40, 140, 220), 4, -1, pane_apps},
+    {"Displays & Power", "displays", SYM_DISPLAY, RGB(28, 118, 240), 2, -1, pane_displays},
+    {"Accessibility", "accessibility", SYM_ACCESS, RGB(28, 118, 240), 3, -1, pane_access},
+    {"AI", "ai", SYM_SPARKLE, RGB(124, 92, 236), 3, -1, pane_ai},
+    {"Privacy & Security", "privacy", SYM_HAND, RGB(28, 118, 240), 4, -1, pane_privacy},
+    {"Devices", "devices", SYM_USB, RGB(142, 142, 148), 5, -1, pane_devices},
+    {"Apps", "apps", SYM_APPS, RGB(40, 140, 220), 5, -1, pane_apps},
     {"About", "about", SYM_INFO, RGB(142, 142, 148), 2, P_GENERAL, pane_about},
     {"Storage", "storage", SYM_DISK, RGB(142, 142, 148), 2, P_GENERAL, pane_storage},
     {"Date & Time", "datetime", SYM_CLOCK, RGB(28, 118, 240), 2, P_GENERAL, pane_datetime},
     {"Software Update", "update", SYM_DOWNLOAD, RGB(142, 142, 148), 2, P_GENERAL, pane_update},
-    {"Keyboard", "keyboard", SYM_KEYBOARD, RGB(142, 142, 148), 4, P_DEVICES, pane_keyboard},
-    {"Mouse", "mouse", SYM_MOUSE, RGB(142, 142, 148), 4, P_DEVICES, pane_mouse},
-    {"Terminal", "terminal", SYM_TERMINAL, RGB(60, 60, 64), 4, P_APPS, pane_terminal},
-    {"Screenshot", "screenshot", SYM_SCREENSHOT, RGB(142, 142, 148), 4, P_APPS, pane_screenshot},
-    {"AI", "ai", SYM_SPARKLE, RGB(124, 92, 236), 2, -1, pane_ai},
-    {"Battery & Power", "battery", SYM_BATTERY, RGB(52, 199, 89), 2, -1, pane_battery},
+    {"Language & Region", "language", SYM_GLOBE, RGB(28, 118, 240), 2, P_GENERAL, pane_language},
+    {"Add a Language", "addlanguage", SYM_PLUS, RGB(28, 118, 240), 2, P_LANGUAGE, pane_langadd},
+    {"Glass", "glass", SYM_SPARKLE, RGB(90, 120, 240), 2, P_APPEARANCE, pane_glass},
+    {"Windows", "windows", SYM_WINDOW, RGB(28, 118, 240), 2, P_APPEARANCE, pane_windows},
+    {"Buttons & Controls", "controls", SYM_CONTROL, RGB(142, 142, 148), 2, P_APPEARANCE, pane_controls},
+    {"Wallpaper", "wallpaper", SYM_PHOTO, RGB(40, 170, 200), 2, P_APPEARANCE, pane_wallpaper},
+    {"Packs", "packs", SYM_STAR, RGB(240, 150, 40), 2, P_APPEARANCE, pane_packs},
+    {"Menu Bar & Control Center", "menubar", SYM_CONTROL, RGB(44, 44, 48), 2, P_DOCK, pane_menubar},
+    {"Mission Control & Hot Corners", "hotcorners", SYM_MISSION, RGB(44, 44, 48), 2, P_DOCK, pane_hotcorners},
+    {"Battery & Power", "battery", SYM_BATTERY, RGB(52, 199, 89), 2, P_DISPLAYS, pane_battery},
+    {"Lock Screen", "lock", SYM_LOCK, RGB(44, 44, 48), 4, P_PRIVACY, pane_lock},
+    {"Users & Groups", "users", SYM_USERS, RGB(28, 118, 240), 4, P_PRIVACY, pane_users},
+    {"Keyboard", "keyboard", SYM_KEYBOARD, RGB(142, 142, 148), 5, P_DEVICES, pane_keyboard},
+    {"Mouse", "mouse", SYM_MOUSE, RGB(142, 142, 148), 5, P_DEVICES, pane_mouse},
+    {"Terminal", "terminal", SYM_TERMINAL, RGB(60, 60, 64), 5, P_APPS, pane_terminal},
+    {"Screenshot", "screenshot", SYM_SCREENSHOT, RGB(142, 142, 148), 5, P_APPS, pane_screenshot},
+    {"Installed Programs", "programs", SYM_APPS, RGB(40, 140, 220), 5, P_APPS, pane_programs},
 };
+
+/* the pane at the top of the sidebar a pane belongs under */
+static int top_pane(int pane)
+{
+    while (panes[pane].parent >= 0)
+        pane = panes[pane].parent;
+    return pane;
+}
 
 static const char *const wall_names[WALLS] = {"From the look", "Mono", "Halo", "Sunrise", "Earthset", "Aurora",
                                               "Milky Way", "Dunes", "Glacier", "Saturn", "Solid"};
@@ -164,7 +202,8 @@ struct settings {
     char themes[48][24];
     int theme_count;
     struct ui_list theme_list;
-    struct ui_text wallpaper_file, wallpaper_url, computer, lang_filter, vpn_file;
+    struct ui_text wallpaper_file, wallpaper_url, computer, lang_filter, vpn_file, sample;
+    bool packs_dirty;
     char pending_user[USER_NAME_MAX];
     char popup_key[24];
     const char *const *popup_values;
@@ -610,6 +649,28 @@ static void notice(struct page *p, const char *title, const char *text)
 /* The top of every pane: a computer acting out what the pane is for */
 #define HERO_H 260
 
+/* the scene a pane acts out: the pages inside Appearance, Dock and the rest borrow their parent's */
+static const char *hero_key(int pane)
+{
+    switch (pane) {
+    case P_GLASS:
+    case P_WINDOWS:
+    case P_CONTROLS:
+    case P_WALLPAPER:
+    case P_PACKS:
+        return "appearance";
+    case P_MENUBAR:
+    case P_HOTCORNERS:
+        return "dock";
+    case P_LANGADD:
+        return "language";
+    case P_PROGRAMS:
+        return "apps";
+    default:
+        return panes[pane].key;
+    }
+}
+
 static void hero(struct page *p, int pane)
 {
     const struct settings_preview *v = previews();
@@ -620,7 +681,7 @@ static void hero(struct page *p, int pane)
     if (p->measure || !p->ui->c)
         return;
     p->s->hero = r;
-    v->hero(p->ui->c, r, panes[pane].key, (uint32_t)hal_ticks_ms());
+    v->hero(p->ui->c, r, hero_key(pane), (uint32_t)hal_ticks_ms());
 }
 
 /* Between full repaints only the pictures change: redraw them straight into the window. */
@@ -635,7 +696,7 @@ static void animate(struct window *w, struct settings *s)
     struct rect dirty = {0, 0, 0, 0};
     if (!rect_empty(rect_intersect(s->hero, c.clip))) {
         gfx_fill(&c, s->hero, style.window);
-        v->hero(&c, s->hero, panes[s->pane].key, ms);
+        v->hero(&c, s->hero, hero_key(s->pane), ms);
         dirty = s->hero;
     }
     for (int i = 0; i < s->anim_n; i++) {
@@ -661,6 +722,7 @@ static void go(struct settings *s, int pane)
     s->forward_n = 0;
     s->pane = pane;
     s->scroll = 0;
+    s->packs_dirty = true;
     app_state_set_number("settings", "pane", pane);
 }
 
@@ -1015,9 +1077,9 @@ static void pane_general(struct page *p)
 {
     struct settings *s = p->s;
     header(p, SYM_GEAR, panes[P_GENERAL].color, "General",
-           "The name of this computer, its storage, the date and time, and system updates.");
+           "The name of this computer, its storage, the date and time, languages and system updates.");
     section(p, NULL);
-    static const int pages[] = {P_ABOUT, P_UPDATE, P_STORAGE, P_DATETIME};
+    static const int pages[] = {P_ABOUT, P_UPDATE, P_STORAGE, P_DATETIME, P_LANGUAGE};
     for (size_t i = 0; i < ARRAY_SIZE(pages); i++)
         if (link(p, panes[pages[i]].sym, panes[pages[i]].color, panes[pages[i]].name, NULL))
             go(s, pages[i]);
@@ -1286,27 +1348,51 @@ static void pane_appearance(struct page *p)
     static const char *const accents[] = {"auto", "blue", "purple", "pink", "red", "orange", "yellow", "green", "graphite"};
     static const uint32_t swatches[] = {0, RGB(0, 122, 255), RGB(149, 61, 150), RGB(247, 79, 158), RGB(224, 56, 62),
                                         RGB(247, 130, 27), RGB(230, 168, 0), RGB(98, 186, 70), RGB(140, 140, 140)};
-    r = row(p, "Accent color", NULL, 0, 9 * 24);
+    char value[16];
+    current("accent", value, sizeof(value));
+    bool custom_accent = value[0] == '#';
+    r = row(p, "Accent color", NULL, 0, 10 * 24);
     if (!p->measure) {
-        char value[16];
-        current("accent", value, sizeof(value));
-        for (int i = 0; i < 9; i++) {
-            struct rect dot = ctl(r, 9 * 24, 18);
+        for (int i = 0; i < 10; i++) {
+            struct rect dot = ctl(r, 10 * 24, 18);
             dot.x += i * 24;
             dot.w = 18;
-            uint32_t col = i ? swatches[i] : look_current()->accent;
+            uint32_t col = i == 9 ? (custom_accent ? style.accent : RGB(120, 120, 130)) : i ? swatches[i] : look_current()->accent;
             if (p->ui->c) {
                 gfx_circle(p->ui->c, dot.x + 9, dot.y + 9, 8, col);
                 gfx_ring(p->ui->c, dot.x + 9, dot.y + 9, 8, ALPHA(0, 40));
                 if (!i)
                     gfx_ring(p->ui->c, dot.x + 9, dot.y + 9, 6, ALPHA(0xffffffffu, 200));
-                if (!strcmp(value, accents[i]))
+                if (i == 9 && !custom_accent) { /* "pick your own": a plus on grey */
+                    gfx_fill(p->ui->c, (struct rect){dot.x + 5, dot.y + 8, 8, 2}, RGB(255, 255, 255));
+                    gfx_fill(p->ui->c, (struct rect){dot.x + 8, dot.y + 5, 2, 8}, RGB(255, 255, 255));
+                }
+                if (i == 9 ? custom_accent : !strcmp(value, accents[i]))
                     gfx_circle(p->ui->c, dot.x + 9, dot.y + 9, 3, RGB(255, 255, 255));
             }
             if (p->ui->e && p->ui->e->type == EV_MOUSE_DOWN && ui_hover(p->ui, dot)) {
                 p->ui->consumed = true;
-                apply("accent", accents[i]);
+                if (i < 9)
+                    apply("accent", accents[i]);
+                else if (!custom_accent) {
+                    char hex[12];
+                    ksnprintf(hex, sizeof(hex), "#%06x", style.accent & 0xffffffu);
+                    apply("accent", hex);
+                }
             }
+        }
+    }
+    if (custom_accent) { /* any color: three sliders */
+        uint32_t col = style.accent;
+        int rgb[3] = {(int)(col >> 16 & 255), (int)(col >> 8 & 255), (int)(col & 255)};
+        static const char *const names[] = {"Red", "Green", "Blue"};
+        bool changed = false;
+        for (int i = 0; i < 3; i++)
+            changed |= slider(p, names[i], NULL, &rgb[i], 0, 255, NULL, NULL);
+        if (changed) {
+            char hex[12];
+            ksnprintf(hex, sizeof(hex), "#%02x%02x%02x", rgb[0], rgb[1], rgb[2]);
+            apply("accent", hex);
         }
     }
     static const char *const shapes[] = {"Squircle", "Rounded", "Circle", "Square", "Leaf"};
@@ -1314,36 +1400,285 @@ static void pane_appearance(struct page *p)
     choice(p, "Icon shape", "Of every app icon: the Dock, Launchpad, menus and notifications", "iconshape", shapes,
            shape_values, 5, 400);
     end(p, NULL);
-    section(p, "Glass");
+    section(p, "Customize");
+    char detail[48];
+    for (int i = 0; i < pack_count(); i++)
+        if (pack_active(i)) {
+            const char *name, *about;
+            bool builtin, user;
+            if (pack_info_get(i, &name, &about, &builtin, &user))
+                str_copy(detail, name, sizeof(detail));
+            break;
+        } else if (i + 1 == pack_count())
+            str_copy(detail, "Custom", sizeof(detail));
+    static const int subs[] = {P_PACKS, P_GLASS, P_WINDOWS, P_CONTROLS, P_WALLPAPER};
+    for (size_t i = 0; i < ARRAY_SIZE(subs); i++)
+        if (link(p, panes[subs[i]].sym, panes[subs[i]].color, panes[subs[i]].name, subs[i] == P_PACKS ? detail : NULL))
+            go(s, subs[i]);
+    end(p, "A pack changes the glass, windows and buttons together; the other panes change one thing at a time.");
+}
+
+/* ---- Appearance > Glass, Windows, Buttons & Controls, Packs */
+
+static void reset_button(struct page *p, const char *what, const char *const *keys, const char *const *defaults, int n)
+{
+    if (!button(p, what, "Back to how SynthOS ships", "Reset"))
+        return;
+    for (int i = 0; i < n; i++)
+        apply(keys[i], defaults[i]);
+}
+
+static void pane_glass(struct page *p)
+{
+    section(p, "Material");
     static const char *const glass[] = {"Liquid Glass", "Frosted"};
     static const char *const glass_values[] = {"liquid", "frosted"};
-    choice(p, "Material", "Of menus, the Dock, widgets and sidebars", "glass", glass, glass_values, 2, 240);
+    choice(p, "Material", "Of menus, the Dock, widgets and panels", "glass", glass, glass_values, 2, 240);
     char material[16];
     current("glass", material, sizeof(material));
+    bool solid = !strcmp(material, "solid");
+    if (solid) {
+        if (button(p, "Glass is off", "Menus, the Dock and panels are solid: Reduce transparency in Accessibility, or a "
+                                     "flat pack", "Use Glass"))
+            apply("glass", "liquid");
+        end(p, NULL);
+        return;
+    }
     if (!strcmp(material, "liquid")) {
         int k = (int)number("glassstrength", 70);
         picture(p, "glassstrength", k >= 50 ? "10" : "100");
-        if (slider(p, "Liquid Glass effect", "How strongly the glass bends and shows what lies behind it", &k, 0,
-                   100, "Subtle", "Strong"))
+        if (slider(p, "Liquid Glass effect", "How strongly the glass bends and shows what lies behind it", &k, 0, 100,
+                   "Subtle", "Strong"))
             apply_number("glassstrength", k);
     }
-    if (strcmp(material, "solid")) {
-        static const char *const effects[] = {"Halo", "Regular", "Clear", "Tinted", "Smoky", "Prism"};
-        static const char *const effect_values[] = {"halo", "regular", "clear", "tinted", "smoky", "prism"};
-        choice(p, "Effect", "Of every glass surface: menus, panels, widgets, the Dock", "glasseffect", effects,
-               effect_values, 6, 420);
-        int e = (int)number("glassedge", 50);
-        picture(p, "glassedge", e >= 50 ? "0" : "100");
-        if (slider(p, "Edge brightness", "How bright the rim of light along the glass is", &e, 0, 100, "None", "Bright"))
-            apply_number("glassedge", e);
-        int f = (int)number("glassfrost", 50);
-        picture(p, "glassfrost", f >= 50 ? "0" : "100");
-        if (slider(p, "Frost", "How much the glass blurs what lies behind it", &f, 0, 100, "Sharp", "Frosted"))
-            apply_number("glassfrost", f);
+    static const char *const effects[] = {"Halo", "Regular", "Clear", "Tinted", "Smoky", "Prism"};
+    static const char *const effect_values[] = {"halo", "regular", "clear", "tinted", "smoky", "prism"};
+    popup(p, "Effect", "Halo: a line of the SynthOS colors; Prism: colored edges; Tinted: the accent in the glass",
+          "glasseffect", effects, effect_values, 6);
+    end(p, NULL);
+    section(p, "Surface");
+    int f = (int)number("glassfrost", 50);
+    picture(p, "glassfrost", f >= 50 ? "0" : "100");
+    if (slider(p, "Frost", "How much the glass blurs what lies behind it", &f, 0, 100, "Sharp", "Frosted"))
+        apply_number("glassfrost", f);
+    int t = (int)number("glasstint", 50);
+    if (slider(p, "Tint", "How milky the glass is", &t, 0, 100, "Clear", "Milky"))
+        apply_number("glasstint", t);
+    int v = (int)number("glassvibrancy", 50);
+    if (slider(p, "Vibrancy", "How vivid the colors seen through the glass are", &v, 0, 100, "Muted", "Vivid"))
+        apply_number("glassvibrancy", v);
+    end(p, NULL);
+    section(p, "Edge");
+    int e = (int)number("glassedge", 50);
+    picture(p, "glassedge", e >= 50 ? "0" : "100");
+    if (slider(p, "Edge brightness", "How bright the rim of light along the glass is", &e, 0, 100, "None", "Bright"))
+        apply_number("glassedge", e);
+    if (!strcmp(material, "liquid")) {
+        int c = (int)number("glassclarity", 20);
+        if (slider(p, "Edge clarity", "At 0 the frost is the same all the way to the edge; higher, the rim shows "
+                                      "the picture behind more sharply", &c, 0, 100, "Even frost", "Crisp rim"))
+            apply_number("glassclarity", c);
     }
-    end(p, !strcmp(material, "solid") ? "Reduce transparency is on in Accessibility, so menus and the Dock are solid."
-                                      : NULL);
+    end(p, NULL);
+    section(p, NULL);
+    static const char *const keys[] = {"glass", "glasseffect", "glassstrength", "glassedge", "glassfrost", "glassclarity",
+                                       "glasstint", "glassvibrancy"};
+    static const char *const defaults[] = {"liquid", "halo", "70", "50", "50", "20", "50", "50"};
+    reset_button(p, "Glass settings", keys, defaults, 8);
+    end(p, NULL);
+}
+
+static void pane_windows(struct page *p)
+{
+    section(p, "Material");
+    static const char *const mats[] = {"Opaque", "Glass"};
+    static const char *const mat_values[] = {"opaque", "glass"};
+    choice(p, "Windows are", "Glass shows a frosted picture of what lies behind the window, as Liquid Glass does for "
+                             "the Dock", "windowmaterial", mats, mat_values, 2, 220);
+    if (wstyle.material == WM_GLASS) {
+        int o = (int)number("windowopacity", 88);
+        if (slider(p, "Glass windows are", "How much of the window itself shows over the glass", &o, 40, 100, "See-through",
+                   "Solid"))
+            apply_number("windowopacity", o);
+    }
+    end(p, "Windows of the browser stay solid so pages stay easy to read; a maximized window is always solid.");
+    section(p, "Line of Light");
+    static const char *const edges[] = {"SynthOS Halo", "Accent", "White", "None"};
+    static const char *const edge_values[] = {"halo", "accent", "light", "none"};
+    popup(p, "Along the window in front", "The rainbow-to-the-middle line is the SynthOS Halo", "windowedge", edges,
+          edge_values, 4);
+    if (wstyle.edge != WE_NONE) {
+        static const char *const shapes[] = {"Along the top", "All around"};
+        static const char *const shape_values[] = {"top", "outline"};
+        choice(p, "Where", NULL, "windowedgeshape", shapes, shape_values, 2, 260);
+        static const char *const widths[] = {"Thin", "Medium", "Thick"};
+        static const char *const width_values[] = {"1", "2", "3"};
+        choice(p, "Thickness", NULL, "windowedgewidth", widths, width_values, 3, 260);
+        if (!wstyle.edge_shape) {
+            static const char *const spans[] = {"Fades to the corners", "Whole width"};
+            static const char *const span_values[] = {"fade", "full"};
+            choice(p, "Reach", NULL, "windowedgespan", spans, span_values, 2, 300);
+        }
+    }
+    end(p, NULL);
+    section(p, "Shape");
+    bool automatic = wstyle.radius < 0;
+    if (toggle(p, "Corners of the look", "Off: pick how round the corners are", &automatic))
+        apply("windowradius", automatic ? "auto" : "20");
+    if (!automatic) {
+        int r = wstyle.radius;
+        if (slider(p, "Corner radius", NULL, &r, 0, 32, "Square", "Round"))
+            apply_number("windowradius", r);
+    }
+    static const char *const shadows[] = {"None", "Soft", "Strong"};
+    static const char *const shadow_values[] = {"none", "soft", "strong"};
+    choice(p, "Shadow", "Under every window", "windowshadow", shadows, shadow_values, 3, 260);
+    static const char *const borders[] = {"Standard", "None", "Accent"};
+    static const char *const border_values[] = {"default", "none", "accent"};
+    choice(p, "Border", "The thin line around a window", "windowborder", borders, border_values, 3, 260);
+    end(p, NULL);
+    section(p, "Title Bar");
+    static const char *const aligns[] = {"Left", "Center"};
+    static const char *const align_values[] = {"left", "center"};
+    choice(p, "Title", "Where a window's name sits", "titlealign", aligns, align_values, 2, 200);
+    static const char *const lights[] = {"Capsule", "Dots", "Marks"};
+    static const char *const light_values[] = {"capsule", "dots", "symbols"};
+    choice(p, "Window buttons", "Capsule: one piece of glass; Dots: round and colored; Marks: only the signs",
+           "lightstyle", lights, light_values, 3, 260);
+    toggle_setting(p, "Minimize button", "Cmd+M minimizes either way", "minbutton");
+    end(p, NULL);
+    section(p, "Behavior");
+    toggle_setting(p, "Tile windows at the screen edges", "Drag a window to a side, a corner or the top; Super+arrows "
+                                                          "do it from the keyboard", "snap");
+    end(p, "A right click on a window's title bar has Full Screen, Tile, Keep on Top and Minimize.");
+    section(p, NULL);
+    static const char *const keys[] = {"windowmaterial", "windowopacity", "windowedge", "windowedgeshape",
+                                       "windowedgewidth", "windowedgespan", "windowradius", "windowshadow",
+                                       "windowborder", "titlealign", "lightstyle"};
+    static const char *const defaults[] = {"opaque", "88", "halo", "top", "1", "fade", "auto", "none", "default",
+                                           "left", "capsule"};
+    reset_button(p, "Window settings", keys, defaults, 11);
+    end(p, NULL);
+}
+
+static void pane_controls(struct page *p)
+{
+    section(p, "How They Look");
+    static const char *const styles[] = {"Liquid Glass", "Soft", "Flat", "Outline"};
+    static const char *const style_values[] = {"glass", "soft", "flat", "outline"};
+    choice(p, "Style", "Buttons, switches, sliders, check boxes and fields", "controlstyle", styles, style_values, 4,
+           380);
+    static const char *const shapes[] = {"Pill", "Rounded", "Square"};
+    static const char *const shape_values[] = {"pill", "rounded", "square"};
+    choice(p, "Shape", NULL, "controlshape", shapes, shape_values, 3, 300);
+    end(p, NULL);
+    section(p, "Try Them");
+    static bool sw_a = true, sw_b, chk = true;
+    static int level = 60, seg = 1;
+    struct rect r = custom(p, 148, "Sample buttons switches sliders");
+    if (!p->measure) {
+        int x = r.x + 16, y = r.y + 14;
+        ui_button(p->ui, (struct rect){x, y, 110, 28}, "Button");
+        ui_button_primary(p->ui, (struct rect){x + 122, y, 110, 28}, "Primary");
+        ui_switch(p->ui, (struct rect){x + 256, y + 3, 40, 22}, &sw_a);
+        ui_switch(p->ui, (struct rect){x + 308, y + 3, 40, 22}, &sw_b);
+        ui_checkbox(p->ui, (struct rect){x + 364, y + 4, 100, 20}, "Check", &chk);
+        ui_slider(p->ui, (struct rect){x, y + 50, 232, 20}, &level, 0, 100);
+        static const char *const parts[] = {"One", "Two", "Three"};
+        ui_segmented(p->ui, (struct rect){x + 256, y + 46, 208, 26}, parts, 3, &seg);
+        ui_symbol_button(p->ui, (struct rect){x, y + 88, 30, 26}, SYM_PLUS, false);
+        ui_symbol_button(p->ui, (struct rect){x + 40, y + 88, 30, 26}, SYM_MINUS, true);
+        ui_radio(p->ui, (struct rect){x + 90, y + 91, 100, 20}, "Radio", seg == 0);
+        ui_textbox_hint(p->ui, (struct rect){x + 256, y + 88, 208, 26}, &p->s->sample, "A text field");
+    }
+    end(p, "These are real controls: the same ones every app uses.");
+    section(p, NULL);
+    static const char *const keys[] = {"controlstyle", "controlshape"};
+    static const char *const defaults[] = {"glass", "pill"};
+    reset_button(p, "Button settings", keys, defaults, 2);
+    end(p, NULL);
+}
+
+static void pane_wallpaper(struct page *p)
+{
     wallpaper_sections(p);
+}
+
+static void done_pack_name(struct window *owner, const char *value)
+{
+    if (!value || !*value)
+        return;
+    int err = pack_save(value);
+    if (err)
+        gui_message("The pack was not saved", "A name has letters, digits, spaces, - and _ (28 at most).");
+    if (wm_window_alive(owner))
+        wm_invalidate(owner);
+}
+
+static void pack_file(void *ctx, const char *path)
+{
+    if (!path)
+        return;
+    if (pack_import(path))
+        gui_message("Not a pack", "That file has no settings a pack carries.");
+    if (wm_window_alive(ctx))
+        wm_invalidate(ctx);
+}
+
+static void pane_packs(struct page *p)
+{
+    struct settings *s = p->s;
+    if (s->packs_dirty && p->measure) {
+        pack_rescan();
+        s->packs_dirty = false;
+    }
+    section(p, "Packs");
+    int n = pack_count();
+    for (int i = 0; i < n; i++) {
+        const char *name, *about;
+        bool builtin, user;
+        if (!pack_info_get(i, &name, &about, &builtin, &user))
+            continue;
+        bool active = !p->measure && pack_active(i);
+        struct rect r = row(p, NULL, NULL, 56, 0);
+        if (p->query && (found(p->query, name) || found(p->query, about)))
+            p->hits += p->measure;
+        if (p->measure)
+            continue;
+        if (p->ui->c) {
+            gfx_text_box(p->ui->c, (struct rect){r.x + 14, r.y + 9, r.w - 200, 18}, active ? &font_bold : &font_sans, name,
+                         style.text, ALIGN_LEFT);
+            gfx_text_box(p->ui->c, (struct rect){r.x + 14, r.y + 29, r.w - 200, 16}, &font_small, about,
+                         style.secondary, ALIGN_LEFT);
+        }
+        if (active) {
+            if (p->ui->c)
+                gfx_text_box(p->ui->c, ctl(r, 90, r.h), &font_small, "In use", style.accent, ALIGN_RIGHT);
+        } else if (ui_button(p->ui, ctl(r, 80, 26), "Apply")) {
+            pack_apply(i);
+            return;
+        }
+        if (user) {
+            struct rect rm = ctl(r, 26, 26);
+            rm.x -= 92;
+            if (ui_symbol_button(p->ui, rm, SYM_MINUS, false)) {
+                pack_remove(i);
+                return;
+            }
+        }
+    }
+    end(p, pack_can_undo() ? "Undo brings back what was set before the last pack." : NULL);
+    section(p, "Yours");
+    if (button(p, "Save what is set now", "Everything in Glass, Windows, Buttons and Appearance, as a pack in /home/packs",
+               "Save as Pack..."))
+        ui_prompt(p->ui->win, "Save as Pack", "A name for this look:", "My Look", done_pack_name);
+    if (button(p, "Add a pack", "A .pack file somebody gave you", "Choose File...")) {
+        struct gui_picker o = {.title = "Add a Pack", .dir = "/home", .button = "Add"};
+        gui_file_picker(p->ui->win, &o, pack_file, p->ui->win);
+    }
+    if (pack_can_undo() && button(p, "Undo the last pack", NULL, "Undo"))
+        pack_undo();
+    end(p, "A pack is a small text file; copy it to share it. The Terminal has the same: pack list, pack apply, pack save.");
 }
 
 static void pane_access(struct page *p)
@@ -1406,7 +1741,7 @@ static void pane_access(struct page *p)
 /* ---- Desktop & Dock */
 
 /* Control Center and the menu bar now live with the Dock: both are the frame of the desktop. */
-static void control_sections(struct page *p)
+static void pane_menubar(struct page *p)
 {
     struct settings *s = p->s;
     static const char *const names[] = {"sound", "network", "display", "focus", "search"};
@@ -1484,25 +1819,30 @@ static void pane_dock(struct page *p)
     toggle_setting(p, "Show SynthOS HD", NULL, "desktopdisk");
     toggle_setting(p, "Show other disks and USB drives", NULL, "desktopdrives");
     end(p, "A right click on a disk icon hides it too.");
-    section(p, "Windows");
-    toggle_setting(p, "Tile windows at the screen edges", "Drag a window to a side, a corner or the top; Super+arrows "
-                                                          "do it from the keyboard", "snap");
-    toggle_setting(p, "Minimize button", "The yellow button in the corner of every window; Cmd+M minimizes "
-                                         "either way", "minbutton");
-    end(p, "A right click on a window's title bar has Full Screen, Tile, Keep on Top and Minimize.");
-    section(p, "Mission Control");
+    section(p, "More");
+    static const int more[] = {P_MENUBAR, P_HOTCORNERS, P_WINDOWS};
+    for (size_t i = 0; i < ARRAY_SIZE(more); i++)
+        if (link(p, panes[more[i]].sym, panes[more[i]].color, panes[more[i]].name, NULL))
+            go(p->s, more[i]);
+    end(p, NULL);
+}
+
+static void pane_hotcorners(struct page *p)
+{
+    section(p, "Hot Corners");
     static const char *const corners[] = {"Off", "Mission Control", "Desktop", "Launchpad", "Notifications",
                                           "Lock Screen", "Screenshot"};
     static const char *const corner_values[] = {"off", "mission", "desktop", "launchpad", "notifications", "lock",
                                                 "screenshot"};
     static const char *const corner_keys[] = {"cornertl", "cornertr", "cornerbl", "cornerbr"};
-    static const char *const corner_names[] = {"Top left hot corner", "Top right hot corner",
-                                               "Bottom left hot corner", "Bottom right hot corner"};
+    static const char *const corner_names[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
     for (int i = 0; i < 4; i++)
         popup(p, corner_names[i], NULL, corner_keys[i], corners, corner_values, 7);
-    info(p, "Show all windows", "F3 or Ctrl+Up");
     end(p, "Push the pointer into a corner of the screen to run what it is set to.");
-    control_sections(p);
+    section(p, "Mission Control");
+    info(p, "Show all windows", "F3 or Ctrl+Up");
+    info(p, "Switch desktops", "Ctrl+Left and Ctrl+Right");
+    end(p, NULL);
 }
 
 /* ---- Displays */
@@ -1630,6 +1970,10 @@ static void pane_displays(struct page *p)
         info(p, "Scale", factor == 2 ? "200%" : "100%");
         end(p, NULL);
     }
+    section(p, "Power");
+    if (link(p, panes[P_BATTERY].sym, panes[P_BATTERY].color, "Battery & Power", NULL))
+        go(p->s, P_BATTERY);
+    end(p, "Battery, Low Power Mode, and what the power button, the lid and sleep do.");
 }
 
 /* ---- Wallpaper */
@@ -2145,27 +2489,11 @@ static void pane_language(struct page *p)
     }
     end(p, "You type in the first language after you log in; Super+Space or the letters in the menu bar move to the "
            "next one. The arrows change the order.");
-    section(p, "Add a Language");
-    field(p, "Search", NULL, &s->lang_filter, "Language", 220);
-    int shown = 0;
-    for (int i = 0; i < keymap_count(); i++) {
-        const char *title, *name = keymap_layout_name(i, &title);
-        const char *native = keymap_native(i);
-        if (keymap_enabled(i) || (s->lang_filter.len && !found(s->lang_filter.buf, title) &&
-                                  !found(s->lang_filter.buf, native) && str_casecmp(s->lang_filter.buf, name)))
-            continue;
-        shown++;
-        char label[64];
-        ksnprintf(label, sizeof(label), strcmp(title, native) ? "%s  (%s)" : "%s", title, native);
-        if (button(p, label, NULL, "Add") && n < 32) {
-            list[n++] = i;
-            set_languages(list, n);
-            ui_text_set(&s->lang_filter, "");
-            return;
-        }
-    }
-    if (!shown)
-        row(p, "No other language matches", NULL, 0, 0);
+    section(p, NULL);
+    char count[24];
+    ksnprintf(count, sizeof(count), "%d more", keymap_count() - n);
+    if (link(p, panes[P_LANGADD].sym, panes[P_LANGADD].color, "Add a Language...", count))
+        go(s, P_LANGADD);
     end(p, "SynthOS itself speaks English; these languages are for typing. Each one comes with its usual keyboard "
            "layout.");
     section(p, "Region");
@@ -2175,6 +2503,44 @@ static void pane_language(struct page *p)
     static const char *const set_values[] = {"437", "866"};
     choice(p, "Text console characters", "The screen before the desktop starts", "codepage", sets, set_values, 2, 240);
     end(p, NULL);
+}
+
+/* Languages to add: a search box and the first few matches; the list is long, so it is never shown whole. */
+static void pane_langadd(struct page *p)
+{
+    struct settings *s = p->s;
+    int list[32], n = keymap_order(list, 32);
+    section(p, NULL);
+    field(p, "Search", "Name it in English or in its own language", &s->lang_filter, "Language", 220);
+    end(p, NULL);
+    section(p, "Languages");
+    int shown = 0, hidden = 0;
+    for (int i = 0; i < keymap_count(); i++) {
+        const char *title, *name = keymap_layout_name(i, &title);
+        const char *native = keymap_native(i);
+        if (keymap_enabled(i) || (s->lang_filter.len && !found(s->lang_filter.buf, title) &&
+                                  !found(s->lang_filter.buf, native) && str_casecmp(s->lang_filter.buf, name)))
+            continue;
+        if (shown == 8) {
+            hidden++;
+            continue;
+        }
+        shown++;
+        char label[64];
+        ksnprintf(label, sizeof(label), strcmp(title, native) ? "%s  (%s)" : "%s", title, native);
+        if (button(p, label, NULL, "Add") && n < 32) {
+            list[n++] = i;
+            set_languages(list, n);
+            ui_text_set(&s->lang_filter, "");
+            go(s, P_LANGUAGE);
+            return;
+        }
+    }
+    if (!shown)
+        row(p, "No other language matches", NULL, 0, 0);
+    char more[64];
+    ksnprintf(more, sizeof(more), "%d more: type in Search to narrow the list.", hidden);
+    end(p, hidden ? more : NULL);
 }
 
 /* ---- Keyboard, Mouse, Terminal */
@@ -2570,14 +2936,28 @@ static void pane_apps(struct page *p)
                    "chromeauto");
     end(p, NULL);
 #if CONFIG_WIN32
-    section(p, "Installed Programs");
-    winshell_programs(program_row, p);
+    section(p, "Windows Programs");
+    if (link(p, panes[P_PROGRAMS].sym, panes[P_PROGRAMS].color, "Installed Programs", NULL))
+        go(s, P_PROGRAMS);
     end(p, "Programs installed with their own installers, as in Apps & features on Windows.");
 #endif
     section(p, "For Developers");
     toggle_setting(p, "Run programs without windows", "Their output goes to the Terminal (headless)", "w32headless");
     toggle_setting(p, "Log Windows API calls", "Every call goes to the kernel log", "w32trace");
     end(p, "Ctrl+T while a Windows program runs lists its processes and threads.");
+}
+
+static void pane_programs(struct page *p)
+{
+#if CONFIG_WIN32
+    section(p, "Installed Programs");
+    winshell_programs(program_row, p);
+    end(p, "Programs installed with their own installers, as in Apps & features on Windows.");
+#else
+    section(p, NULL);
+    row(p, "No Windows programs on this system", NULL, 0, 0);
+    end(p, NULL);
+#endif
 }
 
 /* ---- the window */
@@ -2670,7 +3050,7 @@ static void sidebar(struct ui *ui, struct settings *s, int H, int w)
         }
         y += 58;
         int group = 0;
-        int shown = panes[s->pane].parent >= 0 ? panes[s->pane].parent : s->pane;
+        int shown = top_pane(s->pane);
         for (int i = 0; i < P_COUNT; i++) {
             if (panes[i].parent >= 0)
                 continue;
@@ -2865,8 +3245,11 @@ static void select_pane(struct settings *s, const char *arg)
     static const struct {
         const char *key;
         int pane;
-    } moved[] = {{"windows", P_APPS},     {"login", P_APPS},       {"focus", P_SOUND},     {"notifications", P_SOUND},
-                 {"control", P_DOCK},     {"wallpaper", P_APPEARANCE}, {"input", P_LANGUAGE}, {"region", P_LANGUAGE}};
+    } moved[] = {{"login", P_APPS},          {"focus", P_SOUND},        {"notifications", P_SOUND},
+                 {"control", P_MENUBAR},     {"controlcenter", P_MENUBAR}, {"input", P_LANGUAGE},
+                 {"region", P_LANGUAGE},     {"buttons", P_CONTROLS},   {"window", P_WINDOWS},
+                 {"hotcorner", P_HOTCORNERS}, {"power", P_BATTERY},     {"themes", P_PACKS},
+                 {"pack", P_PACKS}};
     for (size_t i = 0; i < ARRAY_SIZE(moved); i++)
         if (!str_casecmp(arg, moved[i].key))
             go(s, moved[i].pane);

@@ -632,7 +632,7 @@ static void blit_round_rows(void *ctx, int r0, int r1)
             int cov = 256;
             if (corner_row && (x < dst.x + radius || x >= dst.x + dst.w - radius))
                 cov = corner_coverage(dst, radius, x, y);
-            else if (!blend_alpha && !corner_row) {
+            else if (!blend_alpha && !corner_row && j->alpha >= 255) {
                 int end = MIN(x1, dst.x + dst.w - radius);
                 if (end > x) {
                     if (x >= dst.x + radius) {
@@ -647,12 +647,24 @@ static void blit_round_rows(void *ctx, int r0, int r1)
             uint32_t p = s[x];
             unsigned a = blend_alpha ? (p >> 24) : 255;
             a = a * (unsigned)cov >> 8;
+            a = a * (unsigned)j->alpha / 255;
             if (a >= 255)
                 d[x] = p | 0xff000000u;
             else if (a)
                 d[x] = over(d[x], p, a);
         }
     }
+}
+
+/* the same, as much of the window as alpha (0..255) says */
+void gfx_blit_round_alpha(struct canvas *c, struct rect dst, const struct canvas *src, int radius, bool blend_alpha,
+                          int alpha)
+{
+    struct rect area = rect_intersect(dst, c->clip);
+    if (rect_empty(area))
+        return;
+    struct blit_job j = {c, src, dst, area, 0, 0, CLAMP(alpha, 0, 255), MIN(radius, MIN(dst.w, dst.h) / 2), blend_alpha};
+    rows_split(blit_round_rows, &j, area.h, blend_alpha ? area.w : area.w / 2);
 }
 
 void gfx_blit_round(struct canvas *c, struct rect dst, const struct canvas *src, int radius, bool blend_alpha)
