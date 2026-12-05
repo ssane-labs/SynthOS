@@ -186,7 +186,7 @@ static void jit_fuzz(struct dxbc_env *env)
 }
 
 /* random arithmetic inside random ifs, loops and switches (each loop counts its turns in r6 and stops after a few;
-   breakc and continuec on random conditions), interpreted and compiled */
+   breakc, continuec and discard on random conditions), interpreted and compiled */
 static void random_arith(void)
 {
     static const int ops[][2] = {{0, 2}, {1, 2}, {24, 2}, {29, 2}, {33, 2}, {49, 2}, {50, 3}, {54, 1}, {55, 3},
@@ -237,6 +237,8 @@ static void random_block(int depth, int loops, int switches)
                 }
             }
             op(23, 0), end();
+        } else if (kind == 7 && !rnd(4)) { /* discard_z or discard_nz */
+            op(13, rnd(2) ? 1 << 18 : 0), sel(TEMP, (int)rnd(6), (int)rnd(4)), end();
         } else if (loops || switches) { /* breakc, or continuec in a loop, on a random condition */
             op(loops && rnd(2) ? 8 : 3, rnd(2) ? 1 << 18 : 0), sel(TEMP, (int)rnd(6), (int)rnd(4)), end();
         } else {
@@ -263,10 +265,10 @@ static void jit_flow_fuzz(struct dxbc_env *env)
             op(54, 0), dst(OUT, t, 15), src(TEMP, t, XYZW), end();
         }
         op(62, 0), end();
-        if (!run(1, 7, env, 1 + rnd(15)))
+        if (!run(0, 7, env, 1 + rnd(15)))
             failures++;
     }
-    expect(failures == before, "random branches, loops and switches: compiled code gives the interpreter's bits");
+    expect(failures == before, "random branches, loops, switches and discards: compiled code gives the interpreter's bits");
 }
 
 /* how much faster a typical vertex shader's arithmetic runs compiled: informational */

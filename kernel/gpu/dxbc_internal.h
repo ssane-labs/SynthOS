@@ -72,9 +72,9 @@ struct dxbc_ins {
 
 typedef uint32_t reg4[4][4]; /* [lane][component] */
 
-/* Straight runs of arithmetic compiled to x86-64 code: fn[pc] runs the instructions pc..end[pc]-1 on the lanes in
-   mask, or is NULL where the interpreter carries on. */
-typedef void (*dxbc_block_fn)(reg4 *r, struct dxbc_lanes *lanes, const struct dxbc_env *env, unsigned mask);
+/* Runs of arithmetic and branches compiled to x86-64 code: fn[pc] runs the instructions pc..end[pc]-1 on the lanes
+   in mask and returns the lanes it discarded, or is NULL where the interpreter carries on. */
+typedef unsigned (*dxbc_block_fn)(reg4 *r, struct dxbc_lanes *lanes, const struct dxbc_env *env, unsigned mask);
 
 struct dxbc_jit {
     dxbc_block_fn *fn;

@@ -1321,8 +1321,8 @@ bool dxbc_run(const struct dxbc_shader *sh, const struct dxbc_env *env, struct d
             break;
         }
         if (sh->jit && sh->jit->fn[pc]) { /* a compiled run of arithmetic */
-            if (mask)
-                sh->jit->fn[pc](m.r, lanes, env, mask);
+            unsigned killed = mask ? sh->jit->fn[pc](m.r, lanes, env, mask) : 0;
+            m.alive &= ~killed, mask &= ~killed, lanes->live &= ~killed; /* what discard does */
             steps += sh->jit->end[pc] - pc - 1;
             pc = sh->jit->end[pc] - 1;
             continue;

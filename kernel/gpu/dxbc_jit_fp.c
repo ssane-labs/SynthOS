@@ -1,6 +1,6 @@
 /* Compiles runs of DXBC arithmetic to x86-64 code (SSE2), with the branches and loops that lie whole inside a run
    (if, else, endif, loop, break, breakc, continue, continuec, endloop, switch, case, default, endswitch). The
-   interpreter (dxbc_fp.c) keeps textures, memory, discard and returns; when it reaches the start of a compiled run
+   interpreter (dxbc_fp.c) keeps textures, memory and returns; when it reaches the start of a compiled run
    it calls the run's code, which does, lane after lane, what the interpreter would: the same registers in the same
    layout ([register][lane][component]), the same operations in the same order, so the results are the same bits.
    Each lane takes its own branches; a loop gives up after LOOP_LIMIT turns of a lane, as if it broke. An
@@ -60,6 +60,7 @@ struct emit {
     bool full;
     struct ctl ctl[64];
     int nctl;
+    size_t lane_exits; /* discards: jumps to the lane's end, chained like breaks */
 };
 
 static void b(struct emit *e, uint8_t v)
@@ -309,6 +310,8 @@ static bool conditional(int op)
 
 static bool compilable(const struct dxbc_shader *sh, const struct dxbc_ins *in)
 {
+    if (in->op == OP_DISCARD)
+        return in->nops >= 1 && src_ok(sh, &in->o[0]);
     if (control(in->op))
         return conditional(in->op) ? in->nops >= 1 && src_ok(sh, &in->o[0]) : true;
     int n = sources(in->op);
@@ -566,10 +569,29 @@ static void ctl_lane(struct emit *e, const struct dxbc_shader *sh, int pc, int l
     }
 }
 
+/* discard: the lane's bit in r14d's second byte (returned), then out of its loops to the end of its code */
+static void discard_lane(struct emit *e, const struct dxbc_ins *in, int lane)
+{
+    size_t stay = jump_fwd(e, test_lane(e, in, lane, false));
+    b(e, 0x41), b(e, 0x81), b(e, 0xce), d32(e, 0x100u << lane); /* or r14d, killed */
+    int loops = 0;
+    for (int k = 0; k < e->nctl; k++)
+        loops += e->ctl[k].kind == C_LOOP;
+    if (loops)
+        b(e, 0x48), b(e, 0x81), b(e, 0xc4), d32(e, (uint32_t)loops * 16); /* add rsp, their counters */
+    b(e, 0xe9);
+    size_t at = e->at;
+    d32(e, (uint32_t)e->lane_exits);
+    e->lane_exits = at + 1;
+    patch(e, stay);
+}
+
 static void ins_lane(struct emit *e, const struct dxbc_shader *sh, int pc, int lane)
 {
     const struct dxbc_ins *in = &sh->code[pc];
     int op = in->op, n = sources(op);
+    if (op == OP_DISCARD)
+        return discard_lane(e, in, lane);
     if (control(op))
         return ctl_lane(e, sh, pc, lane);
     if (in->o[0].type == T_NULL)
@@ -693,11 +715,14 @@ static void run_code(struct emit *e, const struct dxbc_shader *sh, int start, in
         b(e, 0x0f), b(e, 0x84);                                /* jz next lane */
         size_t skip = e->at;
         d32(e, 0);
-        e->nctl = 0;
+        e->nctl = 0, e->lane_exits = 0;
         for (int pc = start; pc < end; pc++)
             ins_lane(e, sh, pc, lane);
         patch(e, skip);
+        patch_exits(e, e->lane_exits);
     }
+    b(e, 0x44), b(e, 0x89), b(e, 0xf0);       /* mov eax, r14d */
+    b(e, 0xc1), b(e, 0xe8), b(e, 8);          /* shr eax, 8: the lanes discarded */
     b(e, 0x41), b(e, 0x5f), b(e, 0x41), b(e, 0x5e), b(e, 0x41), b(e, 0x5d), b(e, 0x41), b(e, 0x5c), b(e, 0x5b),
         b(e, 0x5d), b(e, 0xc3); /* pop r15-r12, rbx, rbp; ret */
 }
