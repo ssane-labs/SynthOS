@@ -893,8 +893,6 @@ sys64 | grep dcwindow
 dcwindow screen=1 memory=0
 sys64 | grep dxgi
 dxgi made=1 vendor=1414 device=8c software=1 more=1 outputs=1 umd=1 Microsoft Basic Render Driver
-sys64 | grep dinput
-dinput load=1 create=0 devices=2 kbd=0 acquire=0 state=0 events=0 mouse=0 xinput=1167
 sys64 | grep codehook
 codehook protect=1 old=20 rwx=40 result=40
 sys64 | grep sandbox
@@ -1733,15 +1731,19 @@ d3d64
 d3d11 level=b000 adapter=SynthOS Graphics modes=1 shaders=1 map=1 samples=2048 left=ff8040 right=0000ff present=-1 get=1 deferred=1 drawn=40ff00 so=1 newer=1 dynamic=1
 audio64
 wasapi: Speakers (SynthOS Audio), flow 0, 1 device, mic no, 48000 Hz 2 ch float, buffer ok, again refused, early refused, full refused, volume 0.5, wakes ok, paced 1, clock 1, after stop kept, s16 ok, mp3 refused, resampled 1
+sys64 | grep dinput
+dinput load=1 create=0 devices=2 kbd=0 acquire=0 state=0 events=0 mouse=0 xinput=1167
 EOF
 else
-    # Direct3D 11 and Core Audio for 64-bit programs are in the 64-bit kernel only: here they say so and stop
+    # Direct3D 11, Core Audio and DirectInput for 64-bit programs are in the 64-bit kernel only: here they say so
     sed -i 's/ afd=AFD$/ afd=0/' "$work/cases"
     cat >> "$work/cases" <<'EOF'
 d3d64
 d3d11 create failed
 audio64
 wasapi: no enumerator
+sys64 | grep dinput
+dinput load=0 create=80004005 devices=0 kbd=80004005 acquire=80004005 state=80004005 events=-1 mouse=80004005 xinput=0
 EOF
 fi
 # an OpenVPN server on the host when the tests run as root with openvpn and a tun device (tests/ovpnserver.sh)
