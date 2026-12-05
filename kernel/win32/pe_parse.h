@@ -57,6 +57,12 @@ static inline const char *pe_str(const uint8_t *mem, uint32_t size, uint32_t off
     return (const char *)mem + off;
 }
 
+/* the same, the string being at most max bytes long (import names: MSVC's longest decorated name is 4096) */
+static inline const char *pe_strn(const uint8_t *mem, uint32_t size, uint32_t off, uint32_t max)
+{
+    return pe_str(mem, off < size && size - off > max ? off + max + 1 : size, off);
+}
+
 static bool parse_headers(const uint8_t *file, size_t size, struct pe_info *pe)
 {
     if (size < 0x40 || file[0] != 'M' || file[1] != 'Z')
@@ -226,7 +232,7 @@ static int pe_thunk(const uint8_t *mem, uint32_t size, const struct pe_import *i
         return 1;
     }
     uint32_t hint = (uint32_t)entry & 0x7fffffffu;
-    *symbol = hint < 0xfffffff0u ? pe_str(mem, size, hint + 2) : NULL;
+    *symbol = hint < 0xfffffff0u ? pe_strn(mem, size, hint + 2, 4096) : NULL;
     return *symbol ? 1 : -1;
 }
 
@@ -256,12 +262,26 @@ static uint32_t pe_export(const uint8_t *mem, uint32_t size, bool pe64, const ch
     if (name) {
         if (!pe_fits(size, names, (uint64_t)nnames * 4) || !pe_fits(size, ordinals, (uint64_t)nnames * 2))
             return 0;
-        for (uint32_t i = 0; i < nnames; i++) {
-            const char *n = pe_str(mem, size, rd32(mem + names + i * 4));
-            if (n && strcmp(n, name) == 0) {
-                index = rd16(mem + ordinals + i * 2);
+        /* the names are sorted, as the Windows loader requires: a binary search, each compare no longer than the
+           name looked for (a long table of long names must not make every import slow) */
+        uint32_t lo = 0, hi = nnames;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2, off = rd32(mem + names + mid * 4);
+            int c = off >= size ? -1 : 0;
+            for (uint32_t k = 0; !c; k++) {
+                uint8_t a = off + k < size ? mem[off + k] : 0, b = (uint8_t)name[k];
+                c = (a > b) - (a < b);
+                if (!a || !b)
+                    break;
+            }
+            if (!c) {
+                index = rd16(mem + ordinals + mid * 2);
                 break;
             }
+            if (c < 0)
+                lo = mid + 1;
+            else
+                hi = mid;
         }
     } else if (ordinal >= base) {
         index = ordinal - base;
@@ -272,7 +292,7 @@ static uint32_t pe_export(const uint8_t *mem, uint32_t size, bool pe64, const ch
     if (!fn || fn >= size)
         return 0;
     if (fn >= rva && fn - rva < dsize) {
-        *forward = pe_str(mem, size, fn);
+        *forward = pe_strn(mem, size, fn, dsize - (fn - rva)); /* inside the export directory */
         return *forward ? fn : 0;
     }
     return fn;

@@ -538,7 +538,8 @@ test-ai:
 # the file parsers on the host with AddressSanitizer and UndefinedBehaviorSanitizer, coverage-guided (tests/fuzz):
 # FUZZ_SECONDS in all, FUZZ_TARGET for one of them; a failing input is left in build/fuzz/crash-<target>.bin
 FUZZ_SECONDS ?= 60
-FUZZ_SAN := -fsanitize=address,undefined -fno-sanitize=shift,alignment -fno-sanitize-recover=all -fwrapv
+FUZZ_SAN := -fsanitize=address,undefined -fno-sanitize=shift,alignment -fno-sanitize-recover=all -fwrapv \
+	-fno-omit-frame-pointer
 FUZZ_SRC := tests/fuzz/t_pe.c tests/fuzz/t_lib.c tests/fuzz/t_codecs.c tests/fuzz/t_media.c tests/fuzz/t_doc.c \
 	tests/fuzz/t_archive.c $(addprefix kernel/lib/,picture.c png.c jpeg.c gif.c zip.c inflate.c deflate.c lnk.c lzma.c \
 	strutil.c fmt.c path.c) tests/fuzz/t_aml.c kernel/acpi/aml.c tests/fuzz/t_hid.c kernel/core/hidmt.c kernel/core/touch.c
