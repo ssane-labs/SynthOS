@@ -231,14 +231,27 @@ static void put_ptr(uint8_t *p, uint64_t v, bool pe64)
     memcpy(p, &v, pe64 ? 8 : 4);
 }
 
+/* the same value on every call: tools tell a process from a new one with the same id by its creation time */
 static uint64_t boot_filetime(void)
 {
-    return ((uint64_t)time_now() + 11644473600ull) * 10000000ull - hal_ticks_ms() * 10000ull;
+    static uint64_t boot;
+    if (!boot)
+        boot = ((uint64_t)time_now() + 11644473600ull - hal_ticks_ms() / 1000) * 10000000ull;
+    return boot;
 }
 
 static uint32_t process_threads(struct w32_process *p)
 {
     return p->live_threads > 0 ? (uint32_t)p->live_threads : 1;
+}
+
+/* the memory a process holds: its images and what its heap hands out */
+uint64_t w32_process_bytes(struct w32_process *p)
+{
+    uint64_t n = (uint64_t)p->heap.used + p->stack_size;
+    for (struct w32_image *m = p->images; m; m = m->next)
+        n += m->size;
+    return n;
 }
 
 /* SystemProcessInformation: one entry per process with its threads and then its name */
@@ -250,6 +263,8 @@ static ULONG process_list(uint8_t *buf, ULONG len, bool pe64)
         struct w32_process *p = i >= 2 ? process_at(i - 2) : NULL;
         if (i >= 2 && !p)
             break;
+        if (p && !p->main)
+            continue; /* still starting or already gone */
         const char *name = i == 0 ? "" : i == 1 ? "System" : p->main ? p->main->name : "?";
         uint32_t threads = p ? process_threads(p) : 1, n = (uint32_t)strlen(name);
         uint32_t size = (head + threads * thread + (n + 1) * 2 + 7) & ~7u;
@@ -275,6 +290,11 @@ static ULONG process_list(uint8_t *buf, ULONG len, bool pe64)
             put_ptr(e + (pe64 ? 0x58 : 0x48), parent, pe64);
             put32(e + (pe64 ? 0x60 : 0x4c), p ? 16 : 0);
             put32(e + (pe64 ? 0x64 : 0x50), i < 2 ? 0 : 1);
+            uint64_t bytes =
+                p ? w32_process_bytes(p) : 0; /* VM_COUNTERS: sizes, working set, private bytes */
+            for (int k = 0; k < (pe64 ? 0x60 : 0x30); k += pe64 ? 8 : 4)
+                if (k != (pe64 ? 0x10 : 8))
+                    put_ptr(e + (pe64 ? 0x70 : 0x58) + k, bytes, pe64);
             struct w32_thread *t = p ? p->threads : NULL;
             for (uint32_t k = 0; k < threads; k++) {
                 uint8_t *te = e + head + k * thread;
@@ -320,6 +340,12 @@ static DWORD WINAPI NtQuerySystemInformation(int cls, void *out, ULONG len, ULON
         break;
     case 8: /* SystemProcessorPerformanceInformation, one processor */
         need = 48;
+        break;
+    case 23: /* SystemInterruptInformation: no interrupt counts kept */
+        need = 24;
+        break;
+    case 108: /* SystemProcessorIdleCycleTimeInformation */
+        need = 8;
         break;
     case 16: /* SystemHandleInformation: no handles shown */
         need = pe64 ? 8 : 4;

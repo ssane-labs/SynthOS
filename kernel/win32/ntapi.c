@@ -329,13 +329,18 @@ static BOOL WINAPI K32GetPerformanceInfo(uint32_t *info, DWORD size)
     return TRUE;
 }
 
+/* PROCESS_MEMORY_COUNTERS(_EX): the sizes after the page fault count all give what the process holds */
 static BOOL WINAPI K32GetProcessMemoryInfo(HANDLE process, uint32_t *counters, DWORD size)
 {
-    UNUSED(process);
-    if (size < 40)
+    struct w32_process *p = w32_process_of(process);
+    if (size < 40 || !p)
         return FALSE;
     memset(counters, 0, size);
     counters[0] = size;
+    uint64_t bytes = w32_process_bytes(p);
+    int word = w32->win64 ? 8 : 4;
+    for (DWORD at = 8; at + (DWORD)word <= size && at < 80; at += (DWORD)word)
+        memcpy((uint8_t *)counters + at, &bytes, (size_t)word);
     return TRUE;
 }
 

@@ -656,6 +656,8 @@ static void *resolve(struct w32_image *dll, const char *module, const char *symb
     if (fn)
         return fn;
     char sym[32];
+    if (!symbol && dll->builtin) /* named, its stub can fail softly when its size is known */
+        symbol = w32_builtin_ordinal_name(dll->name, ordinal);
     if (!symbol) {
         ksnprintf(sym, sizeof(sym), "#%u", ordinal);
         symbol = sym;

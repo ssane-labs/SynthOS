@@ -70,7 +70,8 @@ static void tell(struct w32_window *w, int code, int pos)
                  (LPARAM)(uintptr_t)w);
 }
 
-static void draw_arrow(struct canvas *c, struct rect r, int dir, uint32_t color)
+/* a small solid triangle centred in r pointing up (0), down (1), left (2) or right (3) */
+void w32_draw_arrow(struct canvas *c, struct rect r, int dir, uint32_t color)
 {
     int cx = r.x + r.w / 2, cy = r.y + r.h / 2;
     for (int k = 0; k < 4; k++) {
@@ -81,6 +82,16 @@ static void draw_arrow(struct canvas *c, struct rect r, int dir, uint32_t color)
         default: gfx_fill(c, (struct rect){cx - 2 + k, cy - 3 + k, 1, 7 - 2 * k}, color); break;
         }
     }
+}
+
+/* a check mark in a 13-pixel box */
+void w32_draw_check(struct canvas *c, struct rect box, uint32_t color)
+{
+    int x = box.x + 3, y = box.y + 6;
+    for (int k = 0; k < 3; k++)
+        gfx_fill(c, (struct rect){x + k, y + k, 2, 2}, color);
+    for (int k = 0; k < 5; k++)
+        gfx_fill(c, (struct rect){x + 3 + k, y + 1 - k, 2, 2}, color);
 }
 
 static void paint(struct w32_window *w)
@@ -97,8 +108,8 @@ static void paint(struct w32_window *w)
     uint32_t ink = b->disabled || !w->enabled ? style.tertiary : style.secondary;
     struct rect first = v ? (struct rect){p.r.x, p.r.y, p.r.w, a} : (struct rect){p.r.x, p.r.y, a, p.r.h};
     struct rect last = v ? (struct rect){p.r.x, p.r.y + p.r.h - a, p.r.w, a} : (struct rect){p.r.x + p.r.w - a, p.r.y, a, p.r.h};
-    draw_arrow(p.c, first, v ? 0 : 2, ink);
-    draw_arrow(p.c, last, v ? 1 : 3, ink);
+    w32_draw_arrow(p.c, first, v ? 0 : 2, ink);
+    w32_draw_arrow(p.c, last, v ? 1 : 3, ink);
     if (size > 0 && !b->disabled) {
         struct rect t = v ? (struct rect){p.r.x + 3, p.r.y + at, p.r.w - 6, size} : (struct rect){p.r.x + at, p.r.y + 3, size, p.r.h - 6};
         gfx_round(p.c, t, MIN(t.w, t.h) / 2, style.tertiary);

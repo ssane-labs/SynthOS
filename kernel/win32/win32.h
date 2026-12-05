@@ -374,6 +374,7 @@ extern struct w32_process *w32;
 
 void w32_process_enter(struct w32_process *p);
 struct w32_process *w32_process_of(HANDLE h);
+uint64_t w32_process_bytes(struct w32_process *p);
 extern bool w32_spawn_suspended;
 bool w32_cross_copy(struct w32_process *p, void *to, const void *from, size_t n, bool write);
 struct w32_process *w32_ring_next(struct w32_process *p);
