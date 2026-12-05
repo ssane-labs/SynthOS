@@ -868,6 +868,37 @@ static void draw_tests(void)
                 gd_resource_unref(b1);
             if (gm)
                 gd_shader_unref(gm);
+            /* stream 1 drawn: a green point 8 pixels to the right of the red one on stream 0, which is not drawn */
+            in_sig("SV_Position", 0, 1, 0, 15), in_sig("COLOR", 0, 0, 1, 15);
+            out_sig5("SV_Position", 0, 1, 0, 15, 0), out_sig5("COLOR", 0, 0, 1, 15, 0);
+            out_sig5("SV_Position", 0, 1, 0, 15, 1), out_sig5("COLOR", 0, 0, 1, 15, 1);
+            op(93, 1 << 11), end(); /* dcl_inputprimitive point */
+            for (uint32_t m = 0; m < 2; m++) {
+                op(143, 0), code[n++] = 16u << 12 | 1u << 20, code[n++] = m, end(); /* dcl_stream m# */
+                op(92, 1 << 11), end(); /* dcl_outputtopology pointlist */
+            }
+            op(94, 0), code[n++] = 2, end(); /* dcl_maxout 2 */
+            for (uint32_t m = 0; m < 2; m++) {
+                op(0, 0), dst(OUT, 0, 15); /* add o0, v[0][0], offset */
+                code[n++] = 2u | 1u << 2 | (uint32_t)XYZW << 4 | (uint32_t)IN << 12 | 2u << 20;
+                code[n++] = 0, code[n++] = 0, imm4(m ? 8.0f / W * 2 : 0, 0, 0, 0), end();
+                op(54, 0), dst(OUT, 1, 15), imm4(m ? 0 : 1, m ? 1 : 0, 0, 1), end();
+                op(117, 0), code[n++] = 16u << 12 | 1u << 20, code[n++] = m, end(); /* emit_stream m# */
+            }
+            op(62, 0), end();
+            msize = container(2, 1);
+            gm = gd_shader_create(blob, (uint32_t)msize, merr);
+            if (gm && gd_shader_set_so(gm, NULL, 0, NULL, 0, 1)) {
+                gd_clear_rtv(rtv, (const float[4]){0, 0, 0, 1});
+                gd_set_shader(ctx, 2, gm);
+                draw_verts(gp, 1);
+                expect(pixel(40, 32) == 0x00ff00 && pixel(32, 32) == 0, "a geometry shader's stream 1 drawn");
+                if (pixel(40, 32) != 0x00ff00)
+                    printf("  %06x %06x\n", pixel(40, 32), pixel(32, 32));
+            } else
+                expect(false, "a geometry shader drawing stream 1");
+            if (gm)
+                gd_shader_unref(gm);
         }
         gd_set_shader(ctx, 2, NULL);
         gd_set_raster(ctx, NULL);

@@ -970,6 +970,7 @@ struct draw {
     struct dxbc_env gs_env;
     struct vs_input in[MAX_REGS];
     int pos_reg, nvary;
+    uint32_t rstream; /* the geometry shader's stream that is drawn: 0 .. 3 */
     uint32_t instance, first_instance;
     struct ps_input psin[MAX_REGS];
     struct dxbc_env vs_env, ps_env;
@@ -1295,8 +1296,8 @@ static bool link_varyings(struct draw *d, uint32_t *flat, uint32_t *noperspectiv
         }
         for (int k = 0; k < d->last->nout; k++) {
             const struct dxbc_sig_elem *o = &d->last->out[k];
-            if (o->reg < MAX_REGS && (int)o->reg < d->nvary && !o->stream && same_name(o->name, s->name) &&
-                o->index == s->index) { /* stream 0 is what is drawn */
+            if (o->reg < MAX_REGS && (int)o->reg < d->nvary && o->stream == d->rstream &&
+                same_name(o->name, s->name) && o->index == s->index) { /* from the stream that is drawn */
                 p->kind = PSIN_VARY;
                 p->from = (int)o->reg;
                 int mode = d->ps->interp[s->reg];
@@ -1568,7 +1569,7 @@ static void gs_emit(void *user, struct dxbc_lanes *l, int lane, bool emit, bool 
 {
     struct gs_out *g = user;
     if (l->stream && !(g = g->stream[l->stream - 1]))
-        return; /* only stream 0 is drawn */
+        return; /* neither drawn nor written */
     struct draw *d = g->d;
     if (emit && !g->full) {
         if (g->nv == g->cap || g->ni + 3 > g->icap) {
@@ -1665,13 +1666,19 @@ static void gs_so_write(struct draw *d, const struct gs_out *g)
             so_write(d, g->stream[k]->verts, g->stream[k]->floats, g->stream[k]->ind, g->stream[k]->ni, n, k + 1);
 }
 
-/* with stream output to streams 1 .. 3, lists for them on g (in more) */
+/* lists for streams 1 .. 3 on g (in more): for stream output to them, or for the one that is drawn */
 static void gs_streams(struct draw *d, struct gs_out *g, struct gs_out more[3])
 {
-    for (int k = 0; k < 3; k++) {
+    for (uint32_t k = 0; k < 3; k++) {
         more[k] = (struct gs_out){.d = d, .floats = g->floats};
-        g->stream[k] = d->so && d->so->streams ? &more[k] : NULL;
+        g->stream[k] = (d->so && d->so->streams) || (!d->so && d->rstream == k + 1) ? &more[k] : NULL;
     }
+}
+
+/* the geometry shader's vertices that are drawn */
+static struct gs_out *gs_drawn(struct draw *d, struct gs_out *g)
+{
+    return d->rstream && d->rstream <= 3 ? g->stream[d->rstream - 1] : g;
 }
 
 static void gs_streams_free(struct gs_out more[3])
@@ -1857,15 +1864,16 @@ static void gs_draw(struct draw *d, struct rs_target *t, struct rs_state *s, enu
         from = i + 1;
     }
 draw:
+    struct gs_out *r = gs_drawn(d, &g);
     if (d->so) {
         gs_so_write(d, &g);
-    } else if (g.ni) {
+    } else if (r && r->ni) {
         static const enum rs_topology out_topo[6] = {RS_TRIANGLES, RS_POINTS, RS_LINES, RS_LINES, RS_TRIANGLES,
                                                      RS_TRIANGLES};
         struct rs_state gs_state = *s;
         gs_state.vs = gs_fetch;
-        d->gso = &g;
-        int n = rs_draw(t, &gs_state, out_topo[gs->gs_out < 6 ? gs->gs_out : 5], g.ni, g.ind, 0);
+        d->gso = r;
+        int n = rs_draw(t, &gs_state, out_topo[gs->gs_out < 6 ? gs->gs_out : 5], r->ni, r->ind, 0);
         stats.triangles += n > 0 ? (uint64_t)n : 0;
         d->gso = NULL;
     }
@@ -2079,17 +2087,18 @@ draw:
         gs_so_write(d, &g);
     else if (d->so)
         so_write(d, g.verts, g.floats, g.ind, g.ni, mesh.per > 0 ? (uint32_t)mesh.per : 3, 0);
-    if (g.ni && t) {
+    struct gs_out *r = gs ? gs_drawn(d, &g) : &g;
+    if (r && r->ni && t) {
         static const enum rs_topology out_topo[6] = {RS_TRIANGLES, RS_POINTS, RS_LINES, RS_LINES, RS_TRIANGLES,
                                                      RS_TRIANGLES};
         struct rs_state ts = *s;
         ts.vs = gs_fetch;
-        d->gso = &g;
+        d->gso = r;
         enum rs_topology topo = gs                ? out_topo[gs->gs_out < 6 ? gs->gs_out : 5]
                                 : mesh.per == 1 ? RS_POINTS
                                 : mesh.per == 2 ? RS_LINES
                                                 : RS_TRIANGLES;
-        int n = rs_draw(t, &ts, topo, g.ni, g.ind, 0);
+        int n = rs_draw(t, &ts, topo, r->ni, r->ind, 0);
         stats.triangles += n > 0 ? (uint64_t)n : 0;
         d->gso = NULL;
     }
@@ -2163,7 +2172,7 @@ static bool stream_out(struct draw *d, enum rs_topology topo, bool indexed, uint
         d->so = NULL;
         kfree(idx);
     }
-    return so->so->rasterized == 0; /* everything goes to stream 0 */
+    return so->so->rasterized == 0 || (d->gs && so->so->rasterized <= 3); /* a stream is drawn as well */
 }
 
 /* stream output of a tessellated draw, from the geometry shader or the domain shader made for stream output in the
@@ -2188,7 +2197,7 @@ static bool tess_stream_out(struct draw *d, bool indexed, uint32_t count, uint32
         d->so = NULL;
         kfree(idx);
     }
-    return so->so->rasterized == 0;
+    return so->so->rasterized == 0 || (d->gs && so->so->rasterized <= 3);
 }
 
 /* the software pipeline is about to draw or dispatch: what it may read or write comes back from the host's graphics
@@ -2268,9 +2277,12 @@ void gd_draw(struct gd_context *c, bool indexed, uint32_t count, uint32_t start,
         make_env(&d->ds_env, &c->stage[DXBC_DS]);
     }
     d->last = d->gs ? d->gs : d->ds ? d->ds : d->vs;
+    if (d->gs && gs->so && gs->so->rasterized <= 3)
+        d->rstream = gs->so->rasterized;
     d->pos_reg = -1;
     for (int i = 0; i < d->last->nout; i++)
-        if (d->last->out[i].system_value == 1 && d->last->out[i].reg < MAX_REGS && !d->last->out[i].stream)
+        if (d->last->out[i].system_value == 1 && d->last->out[i].reg < MAX_REGS &&
+            d->last->out[i].stream == d->rstream)
             d->pos_reg = (int)d->last->out[i].reg;
     d->nvary = d->last->max_out_reg + 1;
     for (int i = 0; i < d->last->nout; i++)
@@ -2363,7 +2375,8 @@ void gd_draw(struct gd_context *c, bool indexed, uint32_t count, uint32_t start,
     s.noperspective = nopersp;
     for (int i = 0; i < d->last->nout; i++) { /* SV_ClipDistance, SV_CullDistance */
         const struct dxbc_sig_elem *o = &d->last->out[i];
-        if ((o->system_value != 2 && o->system_value != 3) || (int)o->reg >= d->nvary || o->stream)
+        if ((o->system_value != 2 && o->system_value != 3) || (int)o->reg >= d->nvary ||
+            o->stream != d->rstream)
             continue;
         for (int c = 0; c < 4; c++)
             if (o->mask >> c & 1) {

@@ -193,7 +193,7 @@ int gd_shader_stage(const struct gd_shader *s);
 
 /* stream output: which of the shader's outputs (by semantic) go to which of the 4 buffers, written as lists of
    points, lines or triangles. name "" (or NULL in D3D) is a gap of count components. strides: of each buffer, or
-   none (n 0: the entries packed); rasterized: the stream drawn too, or GD_SO_NO_RASTER. Only stream 0 is written. */
+   none (n 0: the entries packed); rasterized: the stream drawn too, or GD_SO_NO_RASTER. A buffer takes one stream. */
 #define GD_SLOTS_SO 4
 #define GD_SO_NO_RASTER 0xffffffffu
 struct gd_so_entry {
