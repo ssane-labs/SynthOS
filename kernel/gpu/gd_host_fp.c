@@ -1374,6 +1374,8 @@ bool gd_host_draw(struct gd_context *c, bool indexed, uint32_t count, uint32_t s
         targets |= c->so[i] != NULL;
     const struct so_decl *so = so_vs ? so_vs->so : so_ds ? so_ds->so : gs ? gs->so : NULL;
     bool discard = so && so->rasterized != 0;
+    if (so && so->streams && targets)
+        return refuse("stream output to streams 1 to 3"); /* the host's count of what was written is stream 0's */
     if (tess && so_vs)
         return refuse("stream output of a vertex shader with tessellation");
     if (gs && (gs->sh.stage != DXBC_GS || gs->host < 0))

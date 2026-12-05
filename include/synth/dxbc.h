@@ -19,6 +19,7 @@ enum dxbc_stage { DXBC_PS, DXBC_VS, DXBC_GS, DXBC_HS, DXBC_DS, DXBC_CS };
 struct dxbc_sig_elem {
     char name[24];
     uint32_t index, system_value, component_type, reg, mask, rw_mask;
+    uint32_t stream; /* a geometry shader's output stream (0 .. 3) */
 };
 
 struct dxbc_ins; /* decoded instructions */
@@ -122,6 +123,7 @@ struct dxbc_lanes {
     const uint32_t *gsv;
     int gsv_regs;
     uint32_t prim_id, gs_instance;
+    uint32_t stream; /* the stream of the emit or cut being reported (emit_stream, cut_stream) */
     void (*emit)(void *user, struct dxbc_lanes *l, int lane, bool emit, bool cut);
     void *user;
     /* hull and domain shaders: where the run starts (a hull shader phase); vicp[point][reg] comes from gsv,

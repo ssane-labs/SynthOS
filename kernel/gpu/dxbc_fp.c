@@ -40,6 +40,7 @@ static int read_sig(const uint8_t *chunk, uint32_t size, struct dxbc_sig_elem *o
             s->name[k] = (char)chunk[name + k];
         s->index = rd32(e + 4), s->system_value = rd32(e + 8), s->component_type = rd32(e + 12);
         s->reg = rd32(e + 16), s->mask = e[20], s->rw_mask = e[21];
+        s->stream = skip == 4 ? rd32(e - 4) & 3 : 0; /* OSG5: the stream comes first */
     }
     return n;
 }
@@ -1311,7 +1312,8 @@ bool dxbc_run(const struct dxbc_shader *sh, const struct dxbc_env *env, struct d
         case OP_EMIT_STREAM: case OP_CUT_STREAM: case OP_EMITTHENCUT_STREAM: {
             bool e = in->op != OP_CUT && in->op != OP_CUT_STREAM;
             bool cut = in->op != OP_EMIT && in->op != OP_EMIT_STREAM;
-            if (lanes->emit && (in->op < OP_EMIT_STREAM || in->o[0].idx[0].imm == 0)) /* stream 0 is drawn */
+            lanes->stream = in->op < OP_EMIT_STREAM ? 0 : (uint32_t)in->o[0].idx[0].imm & 3;
+            if (lanes->emit)
                 for (int l = 0; l < 4; l++)
                     if (mask & (1u << l))
                         lanes->emit(lanes->user, lanes, l, e, cut);

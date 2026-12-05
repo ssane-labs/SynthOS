@@ -52,8 +52,10 @@ struct so_decl {
     uint32_t n, stride[GD_SLOTS_SO], rasterized;
     struct {
         int16_t reg;
-        uint8_t comp, ncomp, slot;
+        uint8_t comp, ncomp, slot, stream;
     } e[SO_MAX_ENTRIES];
+    uint8_t buf_stream[GD_SLOTS_SO]; /* the stream each buffer takes (one stream to a buffer) */
+    bool streams;                    /* some entries are for streams 1 .. 3 */
 };
 
 struct gd_shader {

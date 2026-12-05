@@ -814,6 +814,61 @@ static void draw_tests(void)
                 printf("  %u bytes\n", gd_so_filled(sob));
             gd_resource_unref(sob);
         }
+        /* two streams: stream 0 gets the point, stream 1 a constant in the same output register, each to a buffer */
+        {
+            in_sig("SV_Position", 0, 1, 0, 15), in_sig("COLOR", 0, 0, 1, 15);
+            out_sig5("SV_Position", 0, 1, 0, 15, 0), out_sig5("COLOR", 0, 0, 1, 15, 0);
+            out_sig5("TEXCOORD", 0, 0, 0, 15, 1);
+            op(93, 1 << 11), end(); /* dcl_inputprimitive point */
+            for (uint32_t m = 0; m < 2; m++) {
+                op(143, 0), code[n++] = 16u << 12 | 1u << 20, code[n++] = m, end(); /* dcl_stream m# */
+                op(92, 1 << 11), end(); /* dcl_outputtopology pointlist */
+            }
+            op(94, 0), code[n++] = 2, end(); /* dcl_maxout 2 */
+            op(54, 0), dst(OUT, 0, 15);
+            code[n++] = 2u | 1u << 2 | (uint32_t)XYZW << 4 | (uint32_t)IN << 12 | 2u << 20;
+            code[n++] = 0, code[n++] = 0, end();
+            op(54, 0), dst(OUT, 1, 15), imm4(0, 1, 0, 1), end();
+            op(117, 0), code[n++] = 16u << 12 | 1u << 20, code[n++] = 0, end(); /* emit_stream m0 */
+            op(54, 0), dst(OUT, 0, 15), imm4(7, 8, 9, 10), end();
+            op(117, 0), code[n++] = 16u << 12 | 1u << 20, code[n++] = 1, end(); /* emit_stream m1 */
+            op(62, 0), end();
+            char merr[64];
+            size_t msize = container(2, 1);
+            struct gd_shader *gm = gd_shader_create(blob, (uint32_t)msize, merr);
+            expect(gm != NULL, "a geometry shader with two streams parses");
+            struct gd_so_entry so[2] = {{0, "SV_Position", 0, 0, 4, 0}, {1, "TEXCOORD", 0, 0, 4, 1}};
+            uint32_t strides[2] = {16, 16};
+            static uint8_t zero[64];
+            struct gd_resource *b0 = buffer(zero, sizeof(zero), GD_BIND_STREAM_OUTPUT);
+            struct gd_resource *b1 = buffer(zero, sizeof(zero), GD_BIND_STREAM_OUTPUT);
+            if (gm && b0 && b1 && gd_shader_set_so(gm, so, 2, strides, 2, 0xffffffffu)) {
+                uint64_t host_before = gd_host_draws();
+                gd_set_shader(ctx, 2, gm);
+                gd_set_so_target(ctx, 0, b0, 0);
+                gd_set_so_target(ctx, 1, b1, 0);
+                draw_verts(gp, 1);
+                gd_set_so_target(ctx, 0, NULL, 0);
+                gd_set_so_target(ctx, 1, NULL, 0);
+                float p0[4], p1[4];
+                memcpy(p0, gd_subresource(b0, 0, NULL), 16);
+                memcpy(p1, gd_subresource(b1, 0, NULL), 16);
+                bool host = gd_host_draws() > host_before;
+                expect(!host && gd_so_filled(b0) == 16 && gd_so_filled(b1) == 16 && near(p0[0], PX(32), 1e-5f) &&
+                           p0[2] == 0.5f && p0[3] == 1 && p1[0] == 7 && p1[1] == 8 && p1[2] == 9 && p1[3] == 10,
+                       "a geometry shader's stream output to two streams");
+                if (gd_so_filled(b0) != 16 || gd_so_filled(b1) != 16 || p1[0] != 7)
+                    printf("  %u and %u bytes, %g %g\n", gd_so_filled(b0), gd_so_filled(b1), (double)p0[0],
+                           (double)p1[0]);
+            } else
+                expect(false, "a stream output declaration for two streams");
+            if (b0)
+                gd_resource_unref(b0);
+            if (b1)
+                gd_resource_unref(b1);
+            if (gm)
+                gd_shader_unref(gm);
+        }
         gd_set_shader(ctx, 2, NULL);
         gd_set_raster(ctx, NULL);
         gd_set_topology(ctx, 4);

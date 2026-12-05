@@ -1129,14 +1129,17 @@ bool gd_shader_set_so(struct gd_shader *s, const struct gd_so_entry *e, uint32_t
     for (uint32_t i = 0; i < n; i++) {
         if (e[i].slot >= GD_SLOTS_SO || !e[i].count || e[i].start + e[i].count > 4)
             goto bad;
+        if (e[i].stream > 3 || (packed[e[i].slot] && so->buf_stream[e[i].slot] != e[i].stream))
+            goto bad; /* a buffer takes one stream */
         packed[e[i].slot] += e[i].count * 4u;
-        if (e[i].stream)
-            continue; /* streams 1 .. 3: not written */
+        so->buf_stream[e[i].slot] = (uint8_t)e[i].stream;
+        so->streams |= e[i].stream != 0;
         int reg = -1, comp = e[i].start;
         if (e[i].name[0]) {
             for (int k = 0; k < s->sh.nout && reg < 0; k++) {
                 const struct dxbc_sig_elem *o = &s->sh.out[k];
-                if (same_name(o->name, e[i].name) && o->index == e[i].index && o->reg < 32) {
+                if (same_name(o->name, e[i].name) && o->index == e[i].index && o->stream == e[i].stream &&
+                    o->reg < 32) {
                     reg = (int)o->reg;
                     comp += o->mask ? __builtin_ctz(o->mask) : 0;
                 }
@@ -1145,7 +1148,7 @@ bool gd_shader_set_so(struct gd_shader *s, const struct gd_so_entry *e, uint32_t
                 goto bad;
         }
         so->e[so->n].reg = (int16_t)reg, so->e[so->n].comp = (uint8_t)comp, so->e[so->n].ncomp = e[i].count;
-        so->e[so->n].slot = e[i].slot;
+        so->e[so->n].slot = e[i].slot, so->e[so->n].stream = (uint8_t)e[i].stream;
         so->n++;
     }
     for (int b = 0; b < GD_SLOTS_SO; b++) {
@@ -1292,7 +1295,8 @@ static bool link_varyings(struct draw *d, uint32_t *flat, uint32_t *noperspectiv
         }
         for (int k = 0; k < d->last->nout; k++) {
             const struct dxbc_sig_elem *o = &d->last->out[k];
-            if (o->reg < MAX_REGS && (int)o->reg < d->nvary && same_name(o->name, s->name) && o->index == s->index) {
+            if (o->reg < MAX_REGS && (int)o->reg < d->nvary && !o->stream && same_name(o->name, s->name) &&
+                o->index == s->index) { /* stream 0 is what is drawn */
                 p->kind = PSIN_VARY;
                 p->from = (int)o->reg;
                 int mode = d->ps->interp[s->reg];
@@ -1557,11 +1561,14 @@ struct gs_out {
     uint32_t nv, cap, *ind, ni, icap, strip;
     int floats;
     bool full;
+    struct gs_out *stream[3]; /* where streams 1 .. 3 go (stream output only), or NULL: dropped */
 };
 
 static void gs_emit(void *user, struct dxbc_lanes *l, int lane, bool emit, bool cut)
 {
     struct gs_out *g = user;
+    if (l->stream && !(g = g->stream[l->stream - 1]))
+        return; /* only stream 0 is drawn */
     struct draw *d = g->d;
     if (emit && !g->full) {
         if (g->nv == g->cap || g->ni + 3 > g->icap) {
@@ -1614,22 +1621,26 @@ static void gs_fetch(const void *ctx, uint32_t first, int n, float *out, void *s
 
 /* stream output: primitives (per vertices each, ind into verts: the position, then the output registers) written to
    the buffers while each one fits in all of them */
-static void so_write(struct draw *d, const float *verts, int floats, const uint32_t *ind, uint32_t ni, uint32_t per)
+static void so_write(struct draw *d, const float *verts, int floats, const uint32_t *ind, uint32_t ni, uint32_t per,
+                     uint32_t stream)
 {
     struct gd_context *c = d->c;
     const struct so_decl *so = d->so;
     int regs = (floats - 4) / 4;
+    bool mine[GD_SLOTS_SO]; /* the buffers of this stream */
+    for (int b = 0; b < GD_SLOTS_SO; b++)
+        mine[b] = c->so[b] && so->stride[b] && so->buf_stream[b] == stream;
     for (uint32_t p = 0; p + per <= ni; p += per) {
         for (int b = 0; b < GD_SLOTS_SO; b++)
-            if (c->so[b] && so->stride[b] && (size_t)c->so[b]->so_filled + (size_t)per * so->stride[b] > c->so[b]->size)
-                return; /* full: nothing more is written */
+            if (mine[b] && (size_t)c->so[b]->so_filled + (size_t)per * so->stride[b] > c->so[b]->size)
+                return; /* full: nothing more is written to this stream */
         for (uint32_t v = 0; v < per; v++) {
             const float *src = verts + (size_t)ind[p + v] * (size_t)floats;
             uint32_t at[GD_SLOTS_SO] = {0};
             for (uint32_t k = 0; k < so->n; k++) {
                 int b = so->e[k].slot, bytes = so->e[k].ncomp * 4;
                 struct gd_resource *r = c->so[b];
-                if (r && so->stride[b]) {
+                if (r && mine[b]) {
                     uint8_t *dst = r->data + r->so_filled + (size_t)v * so->stride[b] + at[b];
                     if (so->e[k].reg >= 0 && so->e[k].reg < regs)
                         memcpy(dst, src + 4 + so->e[k].reg * 4 + so->e[k].comp, (size_t)bytes);
@@ -1638,9 +1649,35 @@ static void so_write(struct draw *d, const float *verts, int floats, const uint3
             }
         }
         for (int b = 0; b < GD_SLOTS_SO; b++)
-            if (c->so[b] && so->stride[b])
+            if (mine[b])
                 c->so[b]->so_filled += per * so->stride[b];
     }
+}
+
+/* the stream output of a geometry shader: stream 0 from g, streams 1 .. 3 from the lists hung on it */
+static void gs_so_write(struct draw *d, const struct gs_out *g)
+{
+    static const uint8_t per[6] = {3, 1, 2, 2, 3, 3};
+    uint32_t n = per[d->gs->gs_out < 6 ? d->gs->gs_out : 5];
+    so_write(d, g->verts, g->floats, g->ind, g->ni, n, 0);
+    for (uint32_t k = 0; k < 3; k++)
+        if (g->stream[k])
+            so_write(d, g->stream[k]->verts, g->stream[k]->floats, g->stream[k]->ind, g->stream[k]->ni, n, k + 1);
+}
+
+/* with stream output to streams 1 .. 3, lists for them on g (in more) */
+static void gs_streams(struct draw *d, struct gs_out *g, struct gs_out more[3])
+{
+    for (int k = 0; k < 3; k++) {
+        more[k] = (struct gs_out){.d = d, .floats = g->floats};
+        g->stream[k] = d->so && d->so->streams ? &more[k] : NULL;
+    }
+}
+
+static void gs_streams_free(struct gs_out more[3])
+{
+    for (int k = 0; k < 3; k++)
+        kfree(more[k].verts), kfree(more[k].ind);
 }
 
 /* stream output of the vertex shader: its vertices in the draw's order, strips cut into lists */
@@ -1715,7 +1752,7 @@ static void so_vertex(struct draw *d, enum rs_topology topo, uint32_t count, uin
         from = i + 1;
     }
 #undef AT
-    so_write(d, verts, floats, ind, ni, per);
+    so_write(d, verts, floats, ind, ni, per, 0);
 done:
     kfree(verts);
     kfree(scratch);
@@ -1738,6 +1775,9 @@ static bool gs_prim(struct draw *d, struct gs_out *g, const float *const *vin, i
                                    .scratch = scratch + regs, .gsv = gsv, .gsv_regs = MAX_REGS, .prim_id = prim,
                                    .gs_instance = inst, .emit = gs_emit, .user = g};
         g->strip = g->nv;
+        for (int k = 0; k < 3; k++)
+            if (g->stream[k])
+                g->stream[k]->strip = g->stream[k]->nv;
         if (!dxbc_run(gs, &d->gs_env, &lanes)) {
             note_fault(lanes.error);
             return false;
@@ -1772,7 +1812,8 @@ static void gs_draw(struct draw *d, struct rs_target *t, struct rs_state *s, enu
     float *verts = kmalloc(sizeof(float) * (size_t)vfloats * nverts);
     uint8_t *scratch = kmalloc(regs + (vsz > gsz ? vsz : gsz));
     uint32_t *gsv = kmalloc(sizeof(uint32_t) * 4 * MAX_REGS * 6);
-    struct gs_out g = {.d = d, .floats = 4 + d->nvary * 4};
+    struct gs_out g = {.d = d, .floats = 4 + d->nvary * 4}, more[3];
+    gs_streams(d, &g, more);
     if (!verts || !scratch || !gsv)
         goto done;
     for (uint32_t v = 0; v < nverts; v += 4)
@@ -1817,8 +1858,7 @@ static void gs_draw(struct draw *d, struct rs_target *t, struct rs_state *s, enu
     }
 draw:
     if (d->so) {
-        static const uint8_t per[6] = {3, 1, 2, 2, 3, 3};
-        so_write(d, g.verts, g.floats, g.ind, g.ni, per[gs->gs_out < 6 ? gs->gs_out : 5]);
+        gs_so_write(d, &g);
     } else if (g.ni) {
         static const enum rs_topology out_topo[6] = {RS_TRIANGLES, RS_POINTS, RS_LINES, RS_LINES, RS_TRIANGLES,
                                                      RS_TRIANGLES};
@@ -1835,6 +1875,7 @@ done:
     kfree(gsv);
     kfree(g.verts);
     kfree(g.ind);
+    gs_streams_free(more);
 }
 
 /* a vertex of the tessellated mesh, from the domain shader's outputs, onto the end of g */
@@ -1931,7 +1972,8 @@ static void tess_draw(struct draw *d, struct rs_target *t, struct rs_state *s, u
         if ((int)ds->out[i].reg + 1 > ds_regs)
             ds_regs = (int)ds->out[i].reg + 1;
     ds_regs = ds_regs < 0 ? 0 : ds_regs > MAX_REGS ? MAX_REGS : ds_regs;
-    struct gs_out dsv = {.d = d, .floats = 4 + ds_regs * 4};
+    struct gs_out dsv = {.d = d, .floats = 4 + ds_regs * 4}, more[3];
+    gs_streams(d, &g, more);
     struct gs_out *pts = gs ? &dsv : &g;
     uint32_t *gsv = gs ? kmalloc(sizeof(uint32_t) * 4 * MAX_REGS * 6) : NULL;
     struct tess_mesh mesh = {0};
@@ -2033,11 +2075,10 @@ static void tess_draw(struct draw *d, struct rs_target *t, struct rs_state *s, u
                 goto draw;
     }
 draw:
-    if (d->so) { /* stream output: whole primitives, the geometry shader's or the tessellator's */
-        static const uint8_t gs_per[6] = {3, 1, 2, 2, 3, 3};
-        uint32_t per = gs ? gs_per[gs->gs_out < 6 ? gs->gs_out : 5] : mesh.per > 0 ? (uint32_t)mesh.per : 3;
-        so_write(d, g.verts, g.floats, g.ind, g.ni, per);
-    }
+    if (d->so && gs) /* stream output: whole primitives, the geometry shader's or the tessellator's */
+        gs_so_write(d, &g);
+    else if (d->so)
+        so_write(d, g.verts, g.floats, g.ind, g.ni, mesh.per > 0 ? (uint32_t)mesh.per : 3, 0);
     if (g.ni && t) {
         static const enum rs_topology out_topo[6] = {RS_TRIANGLES, RS_POINTS, RS_LINES, RS_LINES, RS_TRIANGLES,
                                                      RS_TRIANGLES};
@@ -2065,6 +2106,7 @@ done:
     kfree(g.ind);
     kfree(dsv.verts);
     kfree(dsv.ind);
+    gs_streams_free(more);
 }
 
 /* the indices from start on, as 32-bit numbers (the 16-bit restart index as 0xffffffff); count: as many as there are */
@@ -2228,7 +2270,7 @@ void gd_draw(struct gd_context *c, bool indexed, uint32_t count, uint32_t start,
     d->last = d->gs ? d->gs : d->ds ? d->ds : d->vs;
     d->pos_reg = -1;
     for (int i = 0; i < d->last->nout; i++)
-        if (d->last->out[i].system_value == 1 && d->last->out[i].reg < MAX_REGS)
+        if (d->last->out[i].system_value == 1 && d->last->out[i].reg < MAX_REGS && !d->last->out[i].stream)
             d->pos_reg = (int)d->last->out[i].reg;
     d->nvary = d->last->max_out_reg + 1;
     for (int i = 0; i < d->last->nout; i++)
@@ -2321,7 +2363,7 @@ void gd_draw(struct gd_context *c, bool indexed, uint32_t count, uint32_t start,
     s.noperspective = nopersp;
     for (int i = 0; i < d->last->nout; i++) { /* SV_ClipDistance, SV_CullDistance */
         const struct dxbc_sig_elem *o = &d->last->out[i];
-        if ((o->system_value != 2 && o->system_value != 3) || (int)o->reg >= d->nvary)
+        if ((o->system_value != 2 && o->system_value != 3) || (int)o->reg >= d->nvary || o->stream)
             continue;
         for (int c = 0; c < 4; c++)
             if (o->mask >> c & 1) {

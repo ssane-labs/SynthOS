@@ -91,25 +91,34 @@ static __attribute__((unused)) uint8_t blob[8192];
 /* signature elements for the next container: name, semantic index, system value, register, mask */
 struct sig {
     const char *name;
-    uint32_t index, sv, reg, mask;
+    uint32_t index, sv, reg, mask, stream;
 };
 static struct sig sig_in[16], sig_out[16], sig_pc[16];
 static int nsig_in, nsig_out, nsig_pc;
+static bool sig_out5; /* the outputs as OSG5, each with its stream (a geometry shader with several streams) */
 
 static __attribute__((unused)) void in_sig(const char *name, uint32_t index, uint32_t sv, uint32_t reg, uint32_t mask)
 {
-    sig_in[nsig_in++] = (struct sig){name, index, sv, reg, mask};
+    sig_in[nsig_in++] = (struct sig){name, index, sv, reg, mask, 0};
 }
 
 static __attribute__((unused)) void out_sig(const char *name, uint32_t index, uint32_t sv, uint32_t reg, uint32_t mask)
 {
-    sig_out[nsig_out++] = (struct sig){name, index, sv, reg, mask};
+    sig_out[nsig_out++] = (struct sig){name, index, sv, reg, mask, 0};
+}
+
+/* an output of a geometry shader to stream 0 .. 3 */
+static __attribute__((unused)) void out_sig5(const char *name, uint32_t index, uint32_t sv, uint32_t reg, uint32_t mask,
+                                             uint32_t stream)
+{
+    sig_out5 = true;
+    sig_out[nsig_out++] = (struct sig){name, index, sv, reg, mask, stream};
 }
 
 /* a hull or domain shader's patch constants */
 static __attribute__((unused)) void pc_sig(const char *name, uint32_t index, uint32_t sv, uint32_t reg, uint32_t mask)
 {
-    sig_pc[nsig_pc++] = (struct sig){name, index, sv, reg, mask};
+    sig_pc[nsig_pc++] = (struct sig){name, index, sv, reg, mask, 0};
 }
 
 static size_t put_sig(uint8_t *at, const char *tag, const struct sig *s, int count)
@@ -119,9 +128,11 @@ static size_t put_sig(uint8_t *at, const char *tag, const struct sig *s, int cou
     memcpy(d, &v, 4);
     v = 8;
     memcpy(d + 4, &v, 4);
-    size_t names = 8 + (size_t)count * 24, end = names;
+    size_t each = memcmp(tag, "OSG5", 4) ? 24 : 28, names = 8 + (size_t)count * each, end = names;
     for (int i = 0; i < count; i++) {
-        uint8_t *e = d + 8 + i * 24;
+        uint8_t *e = d + 8 + i * each;
+        if (each == 28)
+            memcpy(e, &s[i].stream, 4), e += 4;
         uint32_t f[5] = {(uint32_t)end, s[i].index, s[i].sv, 3, s[i].reg};
         memcpy(e, f, 20);
         e[20] = (uint8_t)s[i].mask, e[21] = (uint8_t)s[i].mask, e[22] = e[23] = 0;
@@ -156,7 +167,7 @@ static __attribute__((unused)) size_t container(int stage, int temps)
     offs[0] = (uint32_t)at;
     at += put_sig(blob + at, "ISGN", sig_in, nsig_in);
     offs[1] = (uint32_t)at;
-    at += put_sig(blob + at, "OSGN", sig_out, nsig_out);
+    at += put_sig(blob + at, sig_out5 ? "OSG5" : "OSGN", sig_out, nsig_out);
     if (nsig_pc) {
         offs[3] = (uint32_t)at;
         at += put_sig(blob + at, "PCSG", sig_pc, nsig_pc);
@@ -172,7 +183,7 @@ static __attribute__((unused)) size_t container(int stage, int temps)
     memcpy(blob + 24, &total, 4);
     memcpy(blob + 28, &chunks, 4);
     memcpy(blob + 32, offs, 4 * chunks);
-    n = 0, nsig_in = nsig_out = nsig_pc = 0;
+    n = 0, nsig_in = nsig_out = nsig_pc = 0, sig_out5 = false;
     return total;
 }
 
