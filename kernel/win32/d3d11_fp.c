@@ -1685,10 +1685,20 @@ static uint64_t m_feature_support(struct cobj *dev, uint64_t *a, const uint64_t 
         for (uint32_t i = 2; i <= 9 && (i + 1) * 4 <= size; i++)
             d[i] = i == 2 || i >= 6;
         break;
+    case 4:  /* compute shaders with raw and structured buffers on 10.x levels: the device is level 11 */
+    case 7:  /* D3D9 options: textures of any size */
     case 9:  /* D3D9 shadows */
     case 11: /* D3D9 simple instancing */
         if (size >= 4)
             d[0] = 1;
+        break;
+    case 13: /* D3D9 options1: any size, depth read with a comparison filter, instancing, cube faces as targets */
+        for (uint32_t i = 0; i < 4 && (i + 1) * 4 <= size; i++)
+            d[i] = 1;
+        break;
+    case 16: /* GPU virtual addresses: bits for one resource, for the process */
+        if (size >= 8)
+            d[0] = 32, d[1] = 40;
         break;
     default:
         break;

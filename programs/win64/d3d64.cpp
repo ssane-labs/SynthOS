@@ -315,6 +315,20 @@ int main(int argc, char **argv)
                 mt->GetMultithreadProtected();
         CloseHandle(ev);
     }
+    /* what the device says it can do: compute with raw buffers, D3D9-era options, no doubles in shaders */
+    D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS hw = {};
+    D3D11_FEATURE_DATA_D3D9_OPTIONS1 d9 = {};
+    D3D11_FEATURE_DATA_THREADING th = {};
+    D3D11_FEATURE_DATA_DOUBLES dbl = {TRUE};
+    if (FAILED(dev->CheckFeatureSupport(D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS, &hw, sizeof(hw))) ||
+        FAILED(dev->CheckFeatureSupport(D3D11_FEATURE_D3D9_OPTIONS1, &d9, sizeof(d9))) ||
+        FAILED(dev->CheckFeatureSupport(D3D11_FEATURE_THREADING, &th, sizeof(th))) ||
+        FAILED(dev->CheckFeatureSupport(D3D11_FEATURE_DOUBLES, &dbl, sizeof(dbl))) ||
+        dev->CheckFeatureSupport((D3D11_FEATURE)99, &dbl, sizeof(dbl)) != E_INVALIDARG ||
+        !hw.ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x || !d9.FullNonPow2TextureSupported ||
+        !d9.TextureCubeFaceRenderTargetWithNonCubeDepthStencilSupported || !th.DriverConcurrentCreates ||
+        dbl.DoublePrecisionFloatShaderOps)
+        newer = 0;
     IDXGIOutput6 *out6 = NULL;
     IDXGIFactory7 *factory7 = NULL;
     DXGI_OUTPUT_DESC1 od = {};
