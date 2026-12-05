@@ -1113,12 +1113,12 @@ static void draw_tests(void)
                 memcpy(p0, gd_subresource(b0, 0, NULL), 16);
                 memcpy(p1, gd_subresource(b1, 0, NULL), 16);
                 bool host = gd_host_draws() > host_before;
-                expect(!host && gd_so_filled(b0) == 16 && gd_so_filled(b1) == 16 && near(p0[0], PX(32), 1e-5f) &&
-                           p0[2] == 0.5f && p0[3] == 1 && p1[0] == 7 && p1[1] == 8 && p1[2] == 9 && p1[3] == 10,
-                       "a geometry shader's stream output to two streams");
-                if (gd_so_filled(b0) != 16 || gd_so_filled(b1) != 16 || p1[0] != 7)
-                    printf("  %u and %u bytes, %g %g\n", gd_so_filled(b0), gd_so_filled(b1), (double)p0[0],
-                           (double)p1[0]);
+                expect((!host_before || host) && gd_so_filled(b0) == 16 && gd_so_filled(b1) == 16 &&
+                           near(p0[0], PX(32), 1e-5f) && p0[2] == 0.5f && p0[3] == 1 && p1[0] == 7 && p1[1] == 8 && p1[2] == 9 && p1[3] == 10,
+                       "a geometry shader's stream output to two streams (on the host when there is one)");
+                if (gd_so_filled(b0) != 16 || gd_so_filled(b1) != 16 || p1[0] != 7 || p0[3] != 1)
+                    printf("  %u and %u bytes, %g %g %g, %g %g, host %d\n", gd_so_filled(b0), gd_so_filled(b1),
+                           (double)p0[0], (double)p0[2], (double)p0[3], (double)p1[0], (double)p1[3], host);
             } else
                 expect(false, "a stream output declaration for two streams");
             if (b0)
@@ -1150,8 +1150,11 @@ static void draw_tests(void)
             if (gm && gd_shader_set_so(gm, NULL, 0, NULL, 0, 1)) {
                 gd_clear_rtv(rtv, (const float[4]){0, 0, 0, 1});
                 gd_set_shader(ctx, 2, gm);
+                uint64_t drawn_before = gd_host_draws();
                 draw_verts(gp, 1);
-                expect(pixel(40, 32) == 0x00ff00 && pixel(32, 32) == 0, "a geometry shader's stream 1 drawn");
+                expect(pixel(40, 32) == 0x00ff00 && pixel(32, 32) == 0 &&
+                           (!drawn_before || gd_host_draws() > drawn_before),
+                       "a geometry shader's stream 1 drawn (on the host when there is one)");
                 if (pixel(40, 32) != 0x00ff00)
                     printf("  %06x %06x\n", pixel(40, 32), pixel(32, 32));
             } else

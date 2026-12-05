@@ -29,6 +29,7 @@ struct text {
 struct tg {
     const struct dxbc_shader *sh;
     struct dxbc_tgsi *out;
+    uint32_t drawn; /* a geometry shader's stream that is rasterized: it and stream 0 swap places */
     struct text code;
     uint32_t imm[MAX_IMM][4];
     int nimm;
@@ -1109,7 +1110,9 @@ static void instruction(struct tg *g, int pc)
     case OP_CUT_STREAM:
     case OP_EMITTHENCUT_STREAM: {
         bool streamed = in->op == OP_EMIT_STREAM || in->op == OP_CUT_STREAM || in->op == OP_EMITTHENCUT_STREAM;
-        uint32_t stream = streamed ? (uint32_t)o[0].idx[0].imm : 0;
+        uint32_t stream = streamed ? (uint32_t)o[0].idx[0].imm & 3 : 0;
+        if (g->drawn && (stream == g->drawn || stream == 0)) /* the host rasterizes stream 0: swap the drawn one in */
+            stream = stream ? 0 : g->drawn;
         int k = immediate(g, stream, stream, stream, stream);
         for (int pass = 0; pass < 2; pass++) {
             bool emit_now = pass == 0 && in->op != OP_CUT && in->op != OP_CUT_STREAM;
@@ -1834,7 +1837,11 @@ static bool declarations(struct tg *g, struct text *t)
             put(t, "]\n");
         }
     }
-    for (int i = 0; i < sh->nout && sh->stage != DXBC_HS; i++) {
+    for (int j = 0; j < 2 * sh->nout && sh->stage != DXBC_HS; j++) {
+        /* the elements of the stream that is drawn first: it decides what a register shared by streams is */
+        int i = j % sh->nout;
+        if ((j < sh->nout) != (sh->out[i].stream == g->drawn))
+            continue;
         uint32_t r = sh->out[i].reg, sv = sh->out[i].system_value;
         if (sh->stage == DXBC_PS && (r == 0xffffffffu || !strncmp(sh->out[i].name, "SV_Depth", 8) ||
                                      !strncmp(sh->out[i].name, "SV_DEPTH", 8)))
@@ -1962,8 +1969,8 @@ bool dxbc_tgsi_tess(const struct dxbc_shader *sh, const struct dxbc_shader *hs, 
     return dxbc_tgsi_ms(sh, hs, uav_format, 0, out);
 }
 
-bool dxbc_tgsi_ms(const struct dxbc_shader *sh, const struct dxbc_shader *hs, const uint16_t *uav_format,
-                  uint32_t ms, struct dxbc_tgsi *out)
+static bool translate(const struct dxbc_shader *sh, const struct dxbc_shader *hs, const uint16_t *uav_format,
+                      uint32_t ms, uint32_t drawn, struct dxbc_tgsi *out)
 {
     memset(out, 0, sizeof(*out));
     memset(out->tex_sampler, 0xff, sizeof(out->tex_sampler));
@@ -1976,7 +1983,7 @@ bool dxbc_tgsi_ms(const struct dxbc_shader *sh, const struct dxbc_shader *hs, co
     }
     memset(g, 0, sizeof(*g));
     g->sh = sh, g->out = out, g->uav_format = uav_format;
-    g->hs = hs, g->ms = ms;
+    g->hs = hs, g->ms = ms, g->drawn = drawn & 3;
     int next = sh->temps;
     for (int x = 0; x < 8; x++)
         if (sh->xtemps[x])
@@ -2066,6 +2073,18 @@ bool dxbc_tgsi_ms(const struct dxbc_shader *sh, const struct dxbc_shader *hs, co
     }
     out->text = t.p, out->len = t.len;
     return true;
+}
+
+bool dxbc_tgsi_ms(const struct dxbc_shader *sh, const struct dxbc_shader *hs, const uint16_t *uav_format,
+                  uint32_t ms, struct dxbc_tgsi *out)
+{
+    return translate(sh, hs, uav_format, ms, 0, out);
+}
+
+bool dxbc_tgsi_drawn(const struct dxbc_shader *sh, const uint16_t *uav_format, uint32_t ms, uint32_t drawn,
+                     struct dxbc_tgsi *out)
+{
+    return translate(sh, NULL, uav_format, ms, drawn, out);
 }
 
 bool dxbc_tgsi(const struct dxbc_shader *sh, const uint16_t *uav_format, struct dxbc_tgsi *out)

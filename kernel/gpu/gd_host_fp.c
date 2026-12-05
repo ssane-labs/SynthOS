@@ -50,9 +50,10 @@ static struct {
     struct gd_sampler samp_key[6][16];
     /* occlusion: one query open across draws, read when someone asks */
     uint32_t query, query_buf, *query_mem, drawn_since;
-    /* the primitives a geometry shader's stream output wrote, and the probe of the context: each query writes its
-       state (virgl_host_query_state) at the start of its own buffer, straight into the guest's memory behind it */
-    uint32_t so_query, so_buf, probe_buf;
+    /* the primitives a geometry shader's stream output wrote to each stream, and the probe of the context: each query
+       writes its state (virgl_host_query_state) at the start of its buffer, straight into the guest's memory behind it;
+       the streams' queries share one buffer and are read one after another */
+    uint32_t so_query[4], so_buf, probe_buf;
     uint64_t draws, software;
     char why[64];
     /* a context the host put in its error state (a shader it could not compile) does nothing more: it is made again
@@ -191,7 +192,8 @@ static bool open_context(void)
         } else {
             virtio_gpu_ctx_attach(H.gpu, H.ctx, *bufs[i]);
         }
-    H.query = H.so_query = H.probe = 0;
+    H.query = H.probe = 0;
+    memset(H.so_query, 0, sizeof(H.so_query));
     if (H.query_buf) {
         H.query = handle();
         cmd(C_CREATE, O_QUERY, 4);
@@ -730,7 +732,10 @@ static uint32_t create_shader(struct gd_shader *s, uint32_t type, const uint16_t
                               const struct gd_shader *hs, uint32_t ms)
 {
     struct dxbc_tgsi t;
-    if (!dxbc_tgsi_ms(&s->sh, hs ? &hs->sh : NULL, uav_format, ms, &t)) {
+    /* a geometry shader whose stream 1 .. 3 is drawn: the host rasterizes stream 0, so the two swap */
+    uint32_t drawn = type == SH_GEOMETRY && so && so->rasterized >= 1 && so->rasterized <= 3 ? so->rasterized : 0;
+    if (!(drawn ? dxbc_tgsi_drawn(&s->sh, uav_format, ms, drawn, &t)
+                : dxbc_tgsi_ms(&s->sh, hs ? &hs->sh : NULL, uav_format, ms, &t))) {
         str_copy(H.why, t.error, sizeof(H.why));
         klog("gd: a shader stays in software: %s", t.error);
         return 0;
@@ -744,7 +749,7 @@ static uint32_t create_shader(struct gd_shader *s, uint32_t type, const uint16_t
         if (so->e[i].reg >= 0)
             so_out[nso][0] = (uint32_t)so->e[i].reg | (uint32_t)so->e[i].comp << 8 | (uint32_t)so->e[i].ncomp << 10 |
                              b << 13 | at_dw[b] << 16,
-            so_out[nso++][1] = 0; /* stream 0 */
+            so_out[nso++][1] = so->e[i].stream == drawn ? 0 : so->e[i].stream ? so->e[i].stream : drawn;
         at_dw[b] += so->e[i].ncomp;
     }
     uint32_t h = handle(), total = (uint32_t)t.len + 1, tokens = total / 2 + 512;
@@ -1135,21 +1140,28 @@ static bool refuse(const char *why)
 
 /* after a draw with a geometry shader's stream output: the bytes it wrote to each bound buffer, from the host's count
    of the primitives written (this waits for the draw) */
-static bool so_emitted(uint32_t verts, const struct so_decl *so, uint32_t *bytes)
+static bool so_emitted(uint32_t verts, const struct so_decl *so, uint32_t streams, uint32_t *bytes)
 {
-    volatile uint32_t *m = H.query_mem + 16; /* its buffer */
-    m[0] = 0xffffffffu;
-    cmd(C_END_QUERY, 0, 1);
-    put(H.so_query);
-    cmd(C_QUERY_RESULT, 0, 2);
-    put(H.so_query), put(1);
-    flush(true);
-    if (m[0] == 0xffffffffu)
-        return false;
-    uint64_t n;
-    memcpy(&n, (const uint8_t *)H.query_mem + 72, 8);
+    volatile uint32_t *m = H.query_mem + 16; /* their buffer: each result lands at its start, so one at a time */
+    uint64_t n[4] = {0};
+    for (int k = 0; k < 4; k++)
+        if (streams >> k & 1) {
+            m[0] = 0xffffffffu;
+            cmd(C_END_QUERY, 0, 1);
+            put(H.so_query[k]);
+            cmd(C_QUERY_RESULT, 0, 2);
+            put(H.so_query[k]), put(1);
+            flush(true);
+            if (m[0] == 0xffffffffu)
+                return false;
+            memcpy(&n[k], (const uint8_t *)H.query_mem + 72, 8);
+        }
+    uint8_t stream_of[GD_SLOTS_SO] = {0}; /* a buffer takes one stream */
+    for (uint32_t i = 0; i < so->n; i++)
+        if (so->e[i].slot < GD_SLOTS_SO)
+            stream_of[so->e[i].slot] = so->e[i].stream & 3;
     for (int b = 0; b < GD_SLOTS_SO; b++)
-        bytes[b] = (uint32_t)(n * verts * so->stride[b]);
+        bytes[b] = (uint32_t)(n[stream_of[b]] * verts * so->stride[b]);
     return true;
 }
 
@@ -1382,11 +1394,11 @@ bool gd_host_draw(struct gd_context *c, bool indexed, uint32_t count, uint32_t s
     for (int i = 0; i < GD_SLOTS_SO; i++)
         targets |= c->so[i] != NULL;
     const struct so_decl *so = so_vs ? so_vs->so : so_ds ? so_ds->so : gs ? gs->so : NULL;
-    bool discard = so && so->rasterized != 0;
-    if (so && so->streams && targets)
-        return refuse("stream output to streams 1 to 3"); /* the host's count of what was written is stream 0's */
-    if (so && so->rasterized >= 1 && so->rasterized <= 3)
-        return refuse("drawing stream 1 to 3");
+    bool discard = so && so->rasterized > 3;
+    if (so && so->streams && targets && !gs)
+        return refuse("stream output to streams 1 to 3 without a geometry shader");
+    if (so && so->rasterized >= 1 && so->rasterized <= 3 && (targets || !gs))
+        return refuse("drawing stream 1 to 3 with stream output"); /* stream 0 is not the host's stream 0 then */
     if (tess && so_vs)
         return refuse("stream output of a vertex shader with tessellation");
     if (gs && (gs->sh.stage != DXBC_GS || gs->host < 0))
@@ -1565,15 +1577,19 @@ bool gd_host_draw(struct gd_context *c, bool indexed, uint32_t count, uint32_t s
         for (int b = 0; b < nso; b++)
             put(so_targets[b]);
     }
-    if (gs_so) {
-        if (!H.so_query) {
-            H.so_query = handle();
-            cmd(C_CREATE, O_QUERY, 4);
-            put(H.so_query), put(6 /* PRIMITIVES_EMITTED (virgl's gallium numbers) */), put(0), put(H.so_buf);
+    uint32_t so_streams = 1; /* the streams stream output writes: a query counts each */
+    for (uint32_t i = 0; gs_so && i < so->n; i++)
+        so_streams |= 1u << (so->e[i].stream & 3);
+    for (int k = 0; gs_so && k < 4; k++)
+        if (so_streams >> k & 1) {
+            if (!H.so_query[k]) {
+                H.so_query[k] = handle();
+                cmd(C_CREATE, O_QUERY, 4); /* PRIMITIVES_EMITTED (virgl's gallium numbers) of stream k */
+                put(H.so_query[k]), put(6u | (uint32_t)k << 16), put(0), put(H.so_buf);
+            }
+            cmd(C_BEGIN_QUERY, 0, 1);
+            put(H.so_query[k]);
         }
-        cmd(C_BEGIN_QUERY, 0, 1);
-        put(H.so_query);
-    }
     uint32_t mode = tess ? 14 /* patches */ : (uint32_t)prims[c->topology];
     bool strip = mode == 3 || mode == 5 || mode == 11 || mode == 13;
     cmd(C_DRAW, 0, tess ? 14 : 12);
@@ -1590,7 +1606,7 @@ bool gd_host_draw(struct gd_context *c, bool indexed, uint32_t count, uint32_t s
     uint32_t t = c->topology, out = gs ? (gs->sh.gs_out == 1 ? 1 : gs->sh.gs_out == 3 ? 2 : 3)
                                  : hs ? (hs->sh.out_prim == 1 ? 1 : hs->sh.out_prim == 2 ? 2 : 3)
                                  : t == 1 ? 1 : (t == 2 || t == 3 || t == 10 || t == 11) ? 2 : 3;
-    if (gs_so && !so_emitted(out, so, so_bytes)) /* what it wrote is unknown: the buffers count as full */
+    if (gs_so && !so_emitted(out, so, so_streams, so_bytes)) /* what it wrote is unknown: the buffers count as full */
         for (int b = 0; b < nso; b++)
             so_bytes[b] = c->so[b] && c->so[b]->size > c->so[b]->so_filled
                               ? (uint32_t)c->so[b]->size - c->so[b]->so_filled : 0;

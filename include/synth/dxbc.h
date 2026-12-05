@@ -188,6 +188,9 @@ bool dxbc_tgsi_tess(const struct dxbc_shader *sh, const struct dxbc_shader *hs, 
 /* ms: the t# bound to multisampled textures on the host, read as 2D_MSAA there (others with one sample) */
 bool dxbc_tgsi_ms(const struct dxbc_shader *sh, const struct dxbc_shader *hs, const uint16_t *uav_format, uint32_t ms,
                   struct dxbc_tgsi *out);
+/* a geometry shader whose stream drawn (1 .. 3) is rasterized: it is stream 0 on the host, and stream 0 is drawn */
+bool dxbc_tgsi_drawn(const struct dxbc_shader *sh, const uint16_t *uav_format, uint32_t ms, uint32_t drawn,
+                     struct dxbc_tgsi *out);
 void dxbc_tgsi_free(struct dxbc_tgsi *out);
 
 #endif
