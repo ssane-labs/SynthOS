@@ -777,6 +777,134 @@ static void draw_tests(void)
                 if (cube)
                     gd_resource_unref(cube);
             }
+            /* the other kinds of texture and of sampling, each a full-screen color from fixed coordinates; red tells
+               which texel was read: a 2D array (slice s: 16 (s + 1)), a 3D texture (slice z: 0x50 + 16 z), a 1D one
+               (0x70, 0x80), two mip levels (0x10, 0x90: sample_l, _b, _d and ld read level 1) and a depth array for
+               comparisons (slice 0 at 0.25, slice 1 at 0.75; less-or-equal, the reference 0.5) */
+            {
+                static uint32_t arr[3][4], vol[2][4], line[2] = {0xff400070u, 0xff400080u}, mip0[4], mip1 = 0xff400090u;
+                static float depth[2][1];
+                for (int i = 0; i < 4; i++) {
+                    for (int a = 0; a < 3; a++)
+                        arr[a][i] = 0xff004000u | (uint32_t)(16 * (a + 1));
+                    for (int z = 0; z < 2; z++)
+                        vol[z][i] = 0xff004000u | (uint32_t)(0x50 + 16 * z);
+                    mip0[i] = 0xff400010u;
+                }
+                depth[0][0] = 0.25f, depth[1][0] = 0.75f;
+                struct gd_res_desc rd[5] = {
+                    {.dim = GD_TEX2D, .width = 2, .height = 2, .mips = 1, .array = 3},
+                    {.dim = GD_TEX3D, .width = 2, .height = 2, .depth = 2, .mips = 1, .array = 1},
+                    {.dim = GD_TEX1D, .width = 2, .height = 1, .mips = 1, .array = 1},
+                    {.dim = GD_TEX2D, .width = 2, .height = 2, .mips = 2, .array = 1},
+                    {.dim = GD_TEX2D, .width = 2, .height = 2, .mips = 1, .array = 2, .format = GD_R32_TYPELESS}};
+                struct gd_init ri[5][3] = {
+                    {{(uint64_t)(uintptr_t)arr[0], 8, 16}, {(uint64_t)(uintptr_t)arr[1], 8, 16},
+                     {(uint64_t)(uintptr_t)arr[2], 8, 16}},
+                    {{(uint64_t)(uintptr_t)vol, 8, 16}},
+                    {{(uint64_t)(uintptr_t)line, 8, 8}},
+                    {{(uint64_t)(uintptr_t)mip0, 8, 16}, {(uint64_t)(uintptr_t)&mip1, 4, 4}},
+                    {{0}}};
+                struct gd_resource *kr[5];
+                struct gd_view *kv[5];
+                for (int i = 0; i < 5; i++) {
+                    if (!rd[i].format)
+                        rd[i].format = GD_R8G8B8A8_UNORM;
+                    rd[i].bind = GD_BIND_SHADER_RESOURCE | (i == 4 ? GD_BIND_DEPTH_STENCIL : 0);
+                    kr[i] = gd_resource_create(&rd[i], i == 4 ? NULL : ri[i], &err);
+                    kv[i] = kr[i] ? gd_view_create(kr[i], &(struct gd_view_desc){.kind = GD_VIEW_SRV,
+                                                   .format = i == 4 ? GD_R32_FLOAT : 0}, &err) : NULL;
+                }
+                /* the shadow map, as games make one: typeless depth, each slice cleared through a depth view */
+                for (uint32_t a = 0; a < 2 && kr[4]; a++) {
+                    struct gd_view *dv = gd_view_create(kr[4], &(struct gd_view_desc){.kind = GD_VIEW_DSV,
+                                                        .format = GD_D32_FLOAT, .dim = 5, .first_slice = a,
+                                                        .slices = 1}, &err);
+                    if (dv)
+                        gd_clear_dsv(dv, 1, depth[a][0], 0), gd_view_unref(dv);
+                    else if (kv[4])
+                        gd_view_unref(kv[4]), kv[4] = NULL;
+                }
+                expect(kv[0] && kv[1] && kv[2] && kv[3] && kv[4], "a 2D array, a 3D, a 1D, a mipmapped and a depth "
+                                                                  "array texture");
+                /* res: which texture; dim: its declared dimension; opcode; extra: 0 none, 1 a scalar after the
+                   sampler, 2 two vectors (sample_d); cmp: through the comparison sampler */
+                static const struct {
+                    int res, dim, opcode, extra, cmp;
+                    float c[4], x[4];
+                    uint32_t want;
+                    const char *what;
+                } kinds[] = {
+                    {0, 8, 69, 0, 0, {0.5f, 0.5f, 2, 0}, {0}, 0x004030, "sampling a 2D array's third slice"},
+                    {1, 5, 69, 0, 0, {0.25f, 0.25f, 0.75f, 0}, {0}, 0x004060, "sampling a 3D texture"},
+                    {2, 2, 69, 0, 0, {0.75f, 0, 0, 0}, {0}, 0x400080, "sampling a 1D texture"},
+                    {3, 3, 72, 1, 0, {0.5f, 0.5f, 0, 0}, {1}, 0x400090, "sample_l of level 1"},
+                    {3, 3, 74, 1, 0, {0}, {6}, 0x400090, "sample_b from level -5 by 6"},
+                    {3, 3, 73, 2, 0, {0.5f, 0.5f, 0, 0}, {1, 0, 0, 0}, 0x400090, "sample_d two texels a pixel"},
+                    {3, 3, 45, 0, 0, {0, 0, 0, 1}, {0}, 0x400090, "ld from level 1"},
+                    {4, 8, 71, 1, 1, {0.5f, 0.5f, 1, 0}, {0.5f}, 0xffffff, "sample_c_lz passing on a depth array"},
+                    {4, 8, 70, 1, 1, {0.5f, 0.5f, 0, 0}, {0.5f}, 0x000000, "sample_c failing on a depth array"},
+                    {4, 8, 126, 1, 1, {0.5f, 0.5f, 1, 0}, {0.5f}, 0xffffff, "gather4_c on a depth array"},
+                };
+                struct gd_sampler cmp_smp = {.filter = 0x80, .address_u = 3, .address_v = 3, .address_w = 3,
+                                             .compare = 4, .max_lod = 1000};
+                for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]) && kv[0] && kv[1] && kv[2] && kv[3] && kv[4];
+                     k++) {
+                    in_sig("SV_Position", 0, 1, 0, 15), in_sig("COLOR", 0, 0, 1, 15);
+                    out_sig("SV_Target", 0, 0, 0, 15);
+                    op(88, kinds[k].dim << 11), code[n++] = 7u << 12 | 1u << 20, code[n++] = 1, code[n++] = 0x5555,
+                        end();
+                    op(90, kinds[k].cmp << 11), code[n++] = 6u << 12 | 1u << 20, code[n++] = 0, end();
+                    op(kinds[k].opcode, 0), dst(OUT, 0, 15);
+                    if (kinds[k].opcode == 45) { /* ld: integer coordinates, the level in w */
+                        code[n++] = 2u | (uint32_t)IMM << 12;
+                        for (int i = 0; i < 4; i++)
+                            code[n++] = (uint32_t)kinds[k].c[i];
+                    } else if (kinds[k].opcode == 74) { /* the interpolated coordinates: level -5 before the bias */
+                        src(IN, 1, SW(0, 1, 0, 0));
+                    } else {
+                        imm4(kinds[k].c[0], kinds[k].c[1], kinds[k].c[2], kinds[k].c[3]);
+                    }
+                    src(RES, 1, kinds[k].res == 4 ? XXXX : XYZW);
+                    if (kinds[k].opcode == 126)
+                        code[n++] = 2u | 2u << 2 | 6u << 12 | 1u << 20, code[n++] = 0;
+                    else if (kinds[k].opcode != 45)
+                        code[n++] = 6u << 12 | 1u << 20, code[n++] = 0;
+                    if (kinds[k].extra == 1)
+                        immf(kinds[k].x[0]);
+                    else if (kinds[k].extra == 2) /* ddx (1, 0) and ddy (0, 1): a texel a pixel at level 1 */
+                        imm4(1, 0, 0, 0), imm4(0, 1, 0, 0);
+                    end();
+                    op(62, 0), end();
+                    size = container(0, 1);
+                    struct gd_shader *ps_k = gd_shader_create(blob, (uint32_t)size, e);
+                    if (!ps_k) {
+                        expect(false, kinds[k].what);
+                        printf("  %s\n", e);
+                        continue;
+                    }
+                    uint64_t host_before = gd_host_draws();
+                    gd_set_shader(ctx, 0, ps_k);
+                    gd_set_shader_resource(ctx, 0, 1, kv[kinds[k].res]);
+                    smp.filter = 0;
+                    gd_set_sampler(ctx, 0, 0, kinds[k].cmp ? &cmp_smp : &smp);
+                    gd_clear_rtv(rtv, (const float[4]){0.2f, 0.2f, 0.2f, 1});
+                    draw_verts(tv, 6);
+                    uint32_t got = pixel(10, 30) & 0xffffff;
+                    expect(got == kinds[k].want && (!host_before || gd_host_draws() > host_before), kinds[k].what);
+                    if (got != kinds[k].want)
+                        printf("  %06x\n", got);
+                    gd_set_shader_resource(ctx, 0, 1, NULL);
+                    gd_shader_unref(ps_k);
+                }
+                gd_set_sampler(ctx, 0, 0, &smp);
+                for (int i = 0; i < 5; i++) {
+                    if (kv[i])
+                        gd_view_unref(kv[i]);
+                    if (kr[i])
+                        gd_resource_unref(kr[i]);
+                }
+            }
             /* lod: the texture spans the screen, two texels over 64 pixels: 2^-5 texels a pixel,
                level 0 after clamping */
             {
