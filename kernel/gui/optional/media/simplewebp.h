@@ -1094,6 +1094,8 @@ simplewebp_error simplewebp_load(simplewebp_input *input, const simplewebp_alloc
 		{
 			if (swebp__has_decoder(result))
 			{
+				/* A second VP8 chunk: its input is not kept */
+				simplewebp_close_input(&chunk_input_proxy);
 				err = SIMPLEWEBP_UNSUPPORTED_ERROR;
 				break;
 			}
