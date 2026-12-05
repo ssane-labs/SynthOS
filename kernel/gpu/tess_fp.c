@@ -76,9 +76,11 @@ static void triangle(struct tess_mesh *m, uint32_t a, uint32_t b, uint32_t c, bo
     prim(m, k);
 }
 
-/* a factor as a count of segments; 0: the patch is culled */
-static int segments(float f, uint32_t partitioning, float max)
+/* a factor as a count of segments; 0: the patch is culled. frac (fractional partitioning): how far the points are
+   from the layout of two segments fewer (0) to the even layout of n (1) */
+static int segments(float f, uint32_t partitioning, float max, float *frac)
 {
+    *frac = 1;
     if (!(f > 0))
         return 0;
     float hi = max >= 1 && max < MAX_SEGS ? max : MAX_SEGS;
@@ -86,6 +88,18 @@ static int segments(float f, uint32_t partitioning, float max)
         f = hi;
     if (f < 1)
         f = 1;
+    if (partitioning == 3 || partitioning == 4) { /* fractional odd, fractional even */
+        bool odd = partitioning == 3;
+        if (!odd && f < 2)
+            f = 2;
+        int lo = (int)f;
+        if ((lo & 1) != odd)
+            lo--;
+        if ((float)lo == f || lo + 2 > MAX_SEGS)
+            return lo;
+        *frac = (f - (float)lo) / 2;
+        return lo + 2;
+    }
     int n = (int)f;
     if ((float)n < f)
         n++;
@@ -94,12 +108,24 @@ static int segments(float f, uint32_t partitioning, float max)
         while (p < n)
             p <<= 1;
         n = p;
-    } else if (partitioning == 3 && !(n & 1)) { /* fractional odd */
-        n++;
-    } else if (partitioning == 4 && (n & 1)) { /* fractional even */
-        n++;
     }
     return n > MAX_SEGS ? MAX_SEGS : n;
+}
+
+/* where point i of n segments lies along a side, 0 .. 1. With frac < 1 the two segments next to the middle are
+   shorter: at 0 they have no length (the layout of n - 2 segments), at 1 all are even. Symmetric, so a side shared
+   with another patch of the same factor gets the same points */
+static float pos(int i, int n, float frac)
+{
+    if (frac >= 1 || n < 3)
+        return (float)i / (float)n;
+    if (2 * i > n)
+        return 1 - pos(n - i, n, frac);
+    int h = n / 2, k = i < h - 1 ? i : h - 1; /* the point next to the middle closes on it */
+    if (2 * i == n)
+        return 0.5f;
+    float even = (float)i / (float)n, fewer = (float)k / (float)(n - 2);
+    return fewer + (even - fewer) * frac;
 }
 
 /* triangles between two runs of points going the same way: a (the outer, na + 1 points) and b (nb + 1 points) */
@@ -119,7 +145,8 @@ static void stitch(struct tess_mesh *m, const uint32_t *a, int na, const uint32_
     }
 }
 
-static void quad_patch(struct tess_mesh *m, const int *e, int nu, int nv, bool ccw)
+static void quad_patch(struct tess_mesh *m, const int *e, const float *ef, int nu, int nv, float fu, float fv,
+                       bool ccw)
 {
     uint32_t ring[4 * MAX_SEGS + 1], inner[4 * MAX_SEGS + 1];
     uint32_t(*grid)[MAX_SEGS + 1] = kmalloc(sizeof(uint32_t[MAX_SEGS + 1][MAX_SEGS + 1]));
@@ -133,7 +160,10 @@ static void quad_patch(struct tess_mesh *m, const int *e, int nu, int nv, bool c
         kfree(grid);
         return;
     }
-    nu = nu < 2 ? 2 : nu, nv = nv < 2 ? 2 : nv;
+    if (nu < 2)
+        nu = 2, fu = 1;
+    if (nv < 2)
+        nv = 2, fv = 1;
     /* the outer ring, clockwise from (0, 0): top (edge 1), right (2), bottom (3), left (0) */
     static const int order[4] = {1, 2, 3, 0};
     static const float from[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}}, step[4][2] = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}};
@@ -142,7 +172,7 @@ static void quad_patch(struct tess_mesh *m, const int *e, int nu, int nv, bool c
         int k = e[order[s]];
         at[s] = n;
         for (int i = 0; i < k; i++) {
-            float t = (float)i / (float)k;
+            float t = pos(i, k, ef[order[s]]);
             ring[n++] = point(m, from[s][0] + step[s][0] * t, from[s][1] + step[s][1] * t, 0);
         }
     }
@@ -151,7 +181,7 @@ static void quad_patch(struct tess_mesh *m, const int *e, int nu, int nv, bool c
     /* the inside grid, without its outermost lines */
     for (int i = 1; i < nu; i++)
         for (int j = 1; j < nv; j++)
-            grid[i][j] = point(m, (float)i / (float)nu, (float)j / (float)nv, 0);
+            grid[i][j] = point(m, pos(i, nu, fu), pos(j, nv, fv), 0);
     for (int i = 1; i + 1 < nu; i++)
         for (int j = 1; j + 1 < nv; j++) {
             triangle(m, grid[i][j], grid[i + 1][j], grid[i + 1][j + 1], false, ccw);
@@ -179,16 +209,16 @@ static void quad_patch(struct tess_mesh *m, const int *e, int nu, int nv, bool c
 }
 
 /* the corners of ring r of a triangle split into n: one coordinate 1 - 2r/n, the others r/n */
-static void tri_ring(struct tess_mesh *m, int n, int r, int segs, uint32_t *out, int *at)
+static void tri_ring(struct tess_mesh *m, int n, float frac, int r, int segs, uint32_t *out, int *at)
 {
-    float lo = (float)r / (float)n, hi = 1 - 2 * lo;
+    float lo = pos(r, n, frac), hi = 1 - 2 * lo;
     const float c[3][3] = {{hi, lo, lo}, {lo, hi, lo}, {lo, lo, hi}};
     int k = 0;
     for (int s = 0; s < 3; s++) {
         at[s] = k;
         const float *a = c[s], *b = c[(s + 1) % 3];
         for (int i = 0; i < segs; i++) {
-            float t = (float)i / (float)segs;
+            float t = pos(i, segs, frac);
             out[k++] = point(m, a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t);
         }
     }
@@ -196,7 +226,7 @@ static void tri_ring(struct tess_mesh *m, int n, int r, int segs, uint32_t *out,
     out[k] = out[0];
 }
 
-static void tri_patch(struct tess_mesh *m, const int *e, int n, bool ccw)
+static void tri_patch(struct tess_mesh *m, const int *e, const float *ef, int n, float frac, bool ccw)
 {
     uint32_t outer[3 * MAX_SEGS + 1], inner[3 * MAX_SEGS + 1];
     /* the outer ring from corner u to v (edge 2: w = 0), v to w (edge 0: u = 0), w to u (edge 1: v = 0) */
@@ -213,7 +243,7 @@ static void tri_patch(struct tess_mesh *m, const int *e, int n, bool ccw)
         at[s] = k;
         const float *a = c[s], *b = c[(s + 1) % 3];
         for (int i = 0; i < segs; i++) {
-            float t = (float)i / (float)segs;
+            float t = pos(i, segs, ef[order[s]]);
             outer[k++] = point(m, a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t);
         }
     }
@@ -228,7 +258,7 @@ static void tri_patch(struct tess_mesh *m, const int *e, int n, bool ccw)
                 stitch(m, outer + at[s], at[s + 1] - at[s], &centre, 0, true, ccw);
             return;
         }
-        tri_ring(m, n, r, segs, inner, in_at);
+        tri_ring(m, n, frac, r, segs, inner, in_at);
         for (int s = 0; s < 3; s++)
             stitch(m, outer + at[s], at[s + 1] - at[s], inner + in_at[s], in_at[s + 1] - in_at[s], true, ccw);
         if (segs == 1) { /* the innermost ring is a triangle */
@@ -248,8 +278,9 @@ bool tess_patch(struct tess_mesh *m, uint32_t domain, uint32_t partitioning, uin
     bool ccw = out_prim == 4;
     m->per = out_prim == 1 ? 1 : out_prim == 2 ? 2 : 3;
     int e[4];
+    float ef[4], fi[2];
     if (domain == 1) { /* isolines: edge[0] how many lines, edge[1] how many segments each */
-        int lines = segments(edge[0], 1, max), segs = segments(edge[1], partitioning, max);
+        int lines = segments(edge[0], 1, max, &fi[0]), segs = segments(edge[1], partitioning, max, &fi[1]);
         if (!lines || !segs)
             return false;
         if (m->per == 3)
@@ -257,7 +288,7 @@ bool tess_patch(struct tess_mesh *m, uint32_t domain, uint32_t partitioning, uin
         for (int j = 0; j < lines; j++) {
             uint32_t first = m->npt;
             for (int i = 0; i <= segs; i++)
-                point(m, (float)i / (float)segs, (float)j / (float)lines, 0);
+                point(m, pos(i, segs, fi[1]), (float)j / (float)lines, 0);
             for (int i = 0; i < segs && m->per == 2; i++) {
                 uint32_t k[2] = {first + (uint32_t)i, first + (uint32_t)i + 1};
                 prim(m, k);
@@ -265,16 +296,16 @@ bool tess_patch(struct tess_mesh *m, uint32_t domain, uint32_t partitioning, uin
         }
     } else if (domain == 2) {
         for (int i = 0; i < 3; i++)
-            if (!(e[i] = segments(edge[i], partitioning, max)))
+            if (!(e[i] = segments(edge[i], partitioning, max, &ef[i])))
                 return false;
-        int n = segments(inside[0], partitioning, max);
-        tri_patch(m, e, n ? n : 1, ccw);
+        int n = segments(inside[0], partitioning, max, &fi[0]);
+        tri_patch(m, e, ef, n ? n : 1, fi[0], ccw);
     } else if (domain == 3) {
         for (int i = 0; i < 4; i++)
-            if (!(e[i] = segments(edge[i], partitioning, max)))
+            if (!(e[i] = segments(edge[i], partitioning, max, &ef[i])))
                 return false;
-        int nu = segments(inside[0], partitioning, max), nv = segments(inside[1], partitioning, max);
-        quad_patch(m, e, nu ? nu : 1, nv ? nv : 1, ccw);
+        int nu = segments(inside[0], partitioning, max, &fi[0]), nv = segments(inside[1], partitioning, max, &fi[1]);
+        quad_patch(m, e, ef, nu ? nu : 1, nv ? nv : 1, fi[0], fi[1], ccw);
     } else {
         return false;
     }

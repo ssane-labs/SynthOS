@@ -1558,6 +1558,14 @@ static uint32_t on_edge(const struct tess_mesh *m, int coord, float value)
     return n;
 }
 
+static bool has_point(const struct tess_mesh *m, float u, float v)
+{
+    for (uint32_t i = 0; i < m->npt; i++)
+        if (near(m->pt[i][0], u, 1e-4f) && near(m->pt[i][1], v, 1e-4f))
+            return true;
+    return false;
+}
+
 static void tess_tests(void)
 {
     struct tess_mesh m = {0};
@@ -1578,6 +1586,19 @@ static void tess_tests(void)
     expect(tess_patch(&m, 3, 3, 3, (const float[4]){1.5f, 2, 2, 2}, (const float[2]){2, 2}, 64) &&
                on_edge(&m, 0, 0) == 4 && mesh_ok(&m, false, 1, 0),
            "fractional odd partitioning rounds up to odd");
+    /* 1.5, fractional odd: three segments, the two new ones a quarter of the way grown from the corners */
+    expect(tess_patch(&m, 3, 3, 3, (const float[4]){1.5f, 3, 3, 3}, (const float[2]){3, 3}, 64) &&
+               has_point(&m, 0, 0.25f / 3) && has_point(&m, 0, 1 - 0.25f / 3) && has_point(&m, 1, 1.0f / 3) &&
+               mesh_ok(&m, false, 1, 0),
+           "fractional odd: the new points grow from the corners");
+    /* 2.5, fractional even: four segments, the two by the middle a quarter of their full length */
+    expect(tess_patch(&m, 3, 4, 3, (const float[4]){2.5f, 2, 2, 2}, (const float[2]){2, 2}, 64) &&
+               has_point(&m, 0, 0.5f - 0.25f / 4) && has_point(&m, 0, 0.5f) && has_point(&m, 0, 0.5f + 0.25f / 4) &&
+               mesh_ok(&m, false, 1, 0),
+           "fractional even: the new points grow from the middle");
+    expect(tess_patch(&m, 2, 4, 3, (const float[3]){3.2f, 2, 5.9f}, (const float[1]){4.6f}, 64) &&
+               mesh_ok(&m, true, 0.5f, 0),
+           "a triangle with fractional even factors is covered");
     expect(!tess_patch(&m, 3, 1, 3, (const float[4]){0, 4, 4, 4}, fours, 64), "a zero factor culls the patch");
     expect(tess_patch(&m, 1, 1, 2, (const float[2]){3, 4}, NULL, 64) && m.per == 2 && m.nind == 3 * 4 * 2,
            "isolines: 3 lines of 4 segments");
