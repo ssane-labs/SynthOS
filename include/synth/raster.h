@@ -71,6 +71,11 @@ struct rs_state {
     bool scissor;
     int sx, sy, sw, sh;
     float vx, vy, vw, vh, min_z, max_z; /* the viewport; vw 0: the whole target */
+    /* layered and multi-viewport drawing, one pass a layer and viewport: the float of the varyings holding
+       SV_RenderTargetArrayIndex (layer_at) and SV_ViewportArrayIndex (vp_at), as index + 1 (0: not written). Only
+       primitives whose first vertex has layer and vp there are drawn (a value not below layers or vps counts as 0). */
+    uint8_t layer_at, vp_at;
+    uint32_t layer, layers, vp, vps;
 };
 
 struct rs_stats {

@@ -822,16 +822,16 @@ void gd_set_sampler(struct gd_context *c, uint32_t stage, uint32_t slot, const s
 
 void gd_set_viewports(struct gd_context *c, uint32_t count, const struct gd_viewport *v)
 {
-    c->nviewports = count;
-    if (count)
-        c->viewport = v[0];
+    c->nviewports = count < GD_VIEWPORTS ? count : GD_VIEWPORTS;
+    if (c->nviewports)
+        memcpy(c->viewports, v, sizeof(*v) * c->nviewports);
 }
 
 void gd_set_scissors(struct gd_context *c, uint32_t count, const struct gd_rect *r)
 {
-    c->nscissors = count;
-    if (count)
-        c->scissor = r[0];
+    c->nscissors = count < GD_VIEWPORTS ? count : GD_VIEWPORTS;
+    if (c->nscissors)
+        memcpy(c->scissors, r, sizeof(*r) * c->nscissors);
 }
 
 void gd_set_raster(struct gd_context *c, const struct gd_raster *r)
@@ -1857,28 +1857,28 @@ static void ps_quad(const void *ctx, const struct rs_quad *q, unsigned mask, voi
 
 /* a multisampled target view's sample 0 plane (the others plane bytes apart), ready to draw into; NULL: one sample,
    or no memory for the samples */
-static uint8_t *target_samples(struct gd_view *v, size_t *plane)
+static uint8_t *target_samples(struct gd_view *v, size_t *plane, uint32_t slice)
 {
     struct gd_resource *r = v->r;
     if (gd_res_samples(r) == 1)
         return NULL;
-    uint32_t sub = v->d.first_mip + v->d.first_slice * r->d.mips;
+    uint32_t sub = v->d.first_mip + (v->d.first_slice + slice) * r->d.mips;
     if (!gd_ms_prepare(r, sub))
         return NULL;
     *plane = r->ms_plane;
     return gd_ms_plane(r, sub, 0);
 }
 
-static bool layout_target(struct gd_view *v, struct target *t)
+static bool layout_target(struct gd_view *v, struct target *t, uint32_t slice)
 {
     struct gd_layout l;
-    uint8_t *p = target_of(v, 0, &l);
+    uint8_t *p = target_of(v, slice, &l);
     if (!p)
         return false;
     uint32_t block;
     t->base = p, t->pitch = l.row_pitch, t->format = v->format, t->bytes = gd_format_bytes(v->format, &block);
     t->w = l.width, t->h = l.height, t->cls = gd_format_class(v->format);
-    t->ms = target_samples(v, &t->plane);
+    t->ms = target_samples(v, &t->plane, slice);
     return t->bytes && block == 1;
 }
 
@@ -2540,6 +2540,102 @@ static bool tess_stream_out(struct draw *d, bool indexed, uint32_t count, uint32
 
 /* the software pipeline is about to draw or dispatch: what it may read or write comes back from the host's graphics
    card, and the host's copies become old */
+/* the viewport and scissor rectangle i (the scissor goes with its viewport): false when nothing is drawn there */
+static bool set_view(struct draw *d, struct rs_state *s, uint32_t i, int w, int h)
+{
+    const struct gd_context *c = d->c;
+    s->vx = s->vy = s->min_z = 0;
+    if (c->nviewports) {
+        const struct gd_viewport *v = &c->viewports[i < c->nviewports ? i : 0];
+        s->vx = v->x, s->vy = v->y, s->vw = v->w, s->vh = v->h;
+        s->min_z = v->min_z, s->max_z = v->max_z;
+        if (s->min_z == 0 && s->max_z == 0)
+            s->max_z = 1e-30f; /* a viewport that squashes depth to 0 (the rasterizer reads 0..0 as unset) */
+    } else {
+        s->vw = (float)w, s->vh = (float)h, s->max_z = 1;
+    }
+    if (s->vw <= 0 || s->vh <= 0)
+        return false;
+    d->min_z = s->min_z < s->max_z ? s->min_z : s->max_z;
+    d->max_z = s->min_z < s->max_z ? s->max_z : s->min_z;
+    s->scissor = false;
+    if (c->raster.scissor) {
+        if (i >= c->nscissors)
+            return false;
+        const struct gd_rect *r = &c->scissors[i];
+        s->scissor = true;
+        s->sx = r->left, s->sy = r->top, s->sw = r->right - r->left, s->sh = r->bottom - r->top;
+    }
+    return true;
+}
+
+/* the targets moved to array slice (or depth slice) layer of their views */
+static bool layer_targets(struct draw *d, uint32_t layer)
+{
+    struct gd_context *c = d->c;
+    for (int i = 0; i < d->nrt; i++) {
+        if (!d->rt[i].base)
+            continue;
+        struct gd_blend_target blend = d->rt[i].blend;
+        if (!layout_target(c->rtv[i], &d->rt[i], layer))
+            return false;
+        d->rt[i].blend = blend;
+    }
+    if (d->db) {
+        struct gd_layout l;
+        uint8_t *p = target_of(c->dsv, layer, &l);
+        if (!p)
+            return false;
+        d->db = p;
+        if (d->dms)
+            d->dms = target_samples(c->dsv, &d->dplane, layer);
+    }
+    return true;
+}
+
+/* one pass: every instance through the rasterizer */
+static void draw_pass(struct draw *d, struct rs_target *t, struct rs_state *s, enum rs_topology topo, uint32_t count,
+                      uint32_t start, uint32_t *idx, int32_t base_vertex, uint32_t instances, bool tess, uint32_t cps)
+{
+    if (tess) {
+        for (uint32_t inst = 0; inst < instances; inst++) {
+            d->instance = inst;
+            tess_draw(d, t, s, count, start, idx, base_vertex, cps);
+        }
+        return;
+    }
+    if (d->gs) {
+        for (uint32_t inst = 0; inst < instances; inst++) {
+            d->instance = inst;
+            gs_draw(d, t, s, topo, count, start, idx, base_vertex);
+        }
+        return;
+    }
+    for (uint32_t inst = 0; inst < instances; inst++) {
+        d->instance = inst;
+        if (!idx) {
+            int n = rs_draw(t, s, topo, count, NULL, (int32_t)start);
+            stats.triangles += n > 0 ? (uint64_t)n : 0;
+            continue;
+        }
+        uint32_t from = 0;
+        for (uint32_t i = 0; i <= count; i++) {
+            bool cut = i == count || idx[i] == 0xffffffffu;
+            if (!cut)
+                continue;
+            bool list = topo == RS_TRIANGLES || topo == RS_POINTS || topo == RS_LINES || topo == RS_LINES_ADJ ||
+                        topo == RS_TRIANGLES_ADJ;
+            if (list && i < count) /* a list has no restart: the index stands for itself */
+                continue;
+            if (i > from) {
+                int n = rs_draw(t, s, topo, i - from, idx + from, base_vertex);
+                stats.triangles += n > 0 ? (uint64_t)n : 0;
+            }
+            from = i + 1;
+        }
+    }
+}
+
 static void software(struct gd_context *c)
 {
     for (int s = 0; s < GD_STAGES; s++) {
@@ -2660,7 +2756,7 @@ void gd_draw(struct gd_context *c, bool indexed, uint32_t count, uint32_t start,
     /* the targets: they decide the size of the drawing */
     int w = 0, h = 0;
     for (int i = 0; i < 8; i++) {
-        if (!c->rtv[i] || !layout_target(c->rtv[i], &d->rt[i]))
+        if (!c->rtv[i] || !layout_target(c->rtv[i], &d->rt[i], 0))
             continue;
         d->rt[i].blend = c->blend.rt[c->blend.independent ? i : 0];
         d->nrt = i + 1;
@@ -2679,7 +2775,7 @@ void gd_draw(struct gd_context *c, bool indexed, uint32_t count, uint32_t start,
             uint32_t block;
             d->db = p, d->dpitch = l.row_pitch, d->dformat = c->dsv->format;
             d->dbytes = gd_format_bytes(d->dformat, &block);
-            if ((d->dms = target_samples(c->dsv, &d->dplane)))
+            if ((d->dms = target_samples(c->dsv, &d->dplane, 0)))
                 d->samples = gd_res_samples(c->dsv->r);
             if (!w || (int)l.width < w)
                 w = (int)l.width;
@@ -2696,9 +2792,9 @@ void gd_draw(struct gd_context *c, bool indexed, uint32_t count, uint32_t start,
             d->bias_clamp = c->raster.depth_bias_clamp;
         }
     }
-    if (!d->nrt && !d->db && c->nviewports && c->viewport.w >= 1 && c->viewport.h >= 1) {
+    if (!d->nrt && !d->db && c->nviewports && c->viewports[0].w >= 1 && c->viewports[0].h >= 1) {
         /* no targets (a pixel shader writing only to unordered access views): the viewport is the area */
-        float vr = c->viewport.x + c->viewport.w, vb = c->viewport.y + c->viewport.h;
+        float vr = c->viewports[0].x + c->viewports[0].w, vb = c->viewports[0].y + c->viewports[0].h;
         w = vr > 16384 ? 16384 : vr < 1 ? 0 : (int)vr;
         h = vb > 16384 ? 16384 : vb < 1 ? 0 : (int)vb;
     }
@@ -2734,30 +2830,29 @@ void gd_draw(struct gd_context *c, bool indexed, uint32_t count, uint32_t start,
     s.cull = c->raster.cull == 2 ? RS_CULL_FRONT : c->raster.cull == 3 ? RS_CULL_BACK : RS_CULL_NONE;
     s.wireframe = c->raster.fill == 2;
     s.front_ccw = c->raster.front_ccw != 0;
-    if (c->nviewports) {
-        s.vx = c->viewport.x, s.vy = c->viewport.y, s.vw = c->viewport.w, s.vh = c->viewport.h;
-        s.min_z = c->viewport.min_z, s.max_z = c->viewport.max_z;
-        if (s.min_z == 0 && s.max_z == 0)
-            s.max_z = 1e-30f; /* a viewport that squashes depth to 0 (the rasterizer reads 0..0 as unset) */
-    } else {
-        s.vw = (float)w, s.vh = (float)h, s.max_z = 1;
+    uint8_t layer_at = 0, vp_at = 0; /* SV_RenderTargetArrayIndex, SV_ViewportArrayIndex: drawn a pass each */
+    for (int i = 0; i < d->last->nout; i++) {
+        const struct dxbc_sig_elem *o = &d->last->out[i];
+        if ((o->system_value != 4 && o->system_value != 5) || (int)o->reg >= d->nvary || o->stream != d->rstream ||
+            !(o->mask & 15))
+            continue;
+        int comp = 0;
+        while (!(o->mask >> comp & 1))
+            comp++;
+        *(o->system_value == 4 ? &layer_at : &vp_at) = (uint8_t)(o->reg * 4 + (uint32_t)comp + 1);
     }
-    if (s.vw <= 0 || s.vh <= 0) {
-        stats.skipped++;
-        kfree(d);
-        return;
-    }
-    d->min_z = s.min_z < s.max_z ? s.min_z : s.max_z;
-    d->max_z = s.min_z < s.max_z ? s.max_z : s.min_z;
-    if (c->raster.scissor) {
-        if (!c->nscissors) {
-            kfree(d);
-            return;
+    uint32_t layers = 1, vps = vp_at && c->nviewports ? c->nviewports : 1;
+    if (layer_at) {
+        layers = 0;
+        for (int i = 0; i < 9; i++) {
+            const struct gd_view *v = i < 8 ? c->rtv[i] : d->db ? c->dsv : NULL;
+            if (v && (i == 8 || d->rt[i].base))
+                layers = !layers || v->d.slices < layers ? v->d.slices : layers;
         }
-        s.scissor = true;
-        s.sx = c->scissor.left, s.sy = c->scissor.top;
-        s.sw = c->scissor.right - c->scissor.left, s.sh = c->scissor.bottom - c->scissor.top;
+        layers = layers ? layers : 1;
+        s.layer_at = layer_at, s.layers = layers;
     }
+    s.vp_at = vp_at, s.vps = vps;
     struct rs_target t = {NULL, 0, NULL, 0, w, h, (int)d->samples, {{0}}};
     for (uint32_t k = 0; k < d->samples && k < 8; k++) {
         int sx, sy;
@@ -2771,45 +2866,16 @@ void gd_draw(struct gd_context *c, bool indexed, uint32_t count, uint32_t start,
         return;
     }
     d->first_instance = start_instance;
-    if (tess) {
-        for (uint32_t inst = 0; inst < instances; inst++) {
-            d->instance = inst;
-            tess_draw(d, &t, &s, count, start, idx, base_vertex, cps);
-        }
-        kfree(idx);
-        kfree(d);
-        return;
-    }
-    if (d->gs) {
-        for (uint32_t inst = 0; inst < instances; inst++) {
-            d->instance = inst;
-            gs_draw(d, &t, &s, topo, count, start, idx, base_vertex);
-        }
-        kfree(idx);
-        kfree(d);
-        return;
-    }
-    for (uint32_t inst = 0; inst < instances; inst++) {
-        d->instance = inst;
-        if (!idx) {
-            int n = rs_draw(&t, &s, topo, count, NULL, (int32_t)start);
-            stats.triangles += n > 0 ? (uint64_t)n : 0;
-            continue;
-        }
-        uint32_t from = 0;
-        for (uint32_t i = 0; i <= count; i++) {
-            bool cut = i == count || idx[i] == 0xffffffffu;
-            if (!cut)
+    for (uint32_t layer = 0; layer < layers; layer++) {
+        if (layer && !layer_targets(d, layer))
+            break;
+        for (uint32_t vp = 0; vp < vps; vp++) {
+            s.layer = layer, s.vp = vp;
+            if (!set_view(d, &s, vp, w, h)) {
+                stats.skipped += !layer_at && !vp_at;
                 continue;
-            bool list = topo == RS_TRIANGLES || topo == RS_POINTS || topo == RS_LINES || topo == RS_LINES_ADJ ||
-                        topo == RS_TRIANGLES_ADJ;
-            if (list && i < count) /* a list has no restart: the index stands for itself */
-                continue;
-            if (i > from) {
-                int n = rs_draw(&t, &s, topo, i - from, idx + from, base_vertex);
-                stats.triangles += n > 0 ? (uint64_t)n : 0;
             }
-            from = i + 1;
+            draw_pass(d, &t, &s, topo, count, start, idx, base_vertex, instances, tess, cps);
         }
     }
     kfree(idx);

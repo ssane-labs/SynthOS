@@ -407,9 +407,28 @@ static void draw_tiles(void *ctx, int from, int to)
 
 /* ---- primitives */
 
+/* the pass draws the layer and viewport the primitive's first vertex names */
+static bool selected(const struct rs_state *s, const float *v)
+{
+    uint32_t k;
+    if (s->layer_at) {
+        memcpy(&k, &v[4 + s->layer_at - 1], 4);
+        if ((k < s->layers ? k : 0) != s->layer)
+            return false;
+    }
+    if (s->vp_at) {
+        memcpy(&k, &v[4 + s->vp_at - 1], 4);
+        if ((k < s->vps ? k : 0) != s->vp)
+            return false;
+    }
+    return true;
+}
+
 static void emit_tri(struct draw *d, struct cvert poly[3], int floats)
 {
     const struct rs_state *s = d->s;
+    if (!d->no_cull && !selected(s, poly[0].v)) /* lines and points: emit_line chose */
+        return;
     bool inside = true, outside = false;
     for (int k = 0; k < s->ncull; k++) { /* culled: every corner on the wrong side of the same cull distance */
         int f = 4 + s->cull_at[k];
@@ -443,6 +462,8 @@ static void emit_tri(struct draw *d, struct cvert poly[3], int floats)
 /* a line as a quad one pixel wide, or a point as a one-pixel square, from shaded vertices */
 static void emit_line(struct draw *d, const float *va, const float *vb, int floats, bool point)
 {
+    if (!selected(d->s, va))
+        return;
     struct cvert q[4]; /* the ends a, b first, then the corners */
     memcpy(q[2].v, va, sizeof(float) * (size_t)floats);
     memcpy(q[3].v, vb, sizeof(float) * (size_t)floats);

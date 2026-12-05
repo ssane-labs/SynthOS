@@ -116,9 +116,9 @@ struct gd_context {
     uint32_t topology;
     struct gd_input_layout layout;
     bool has_layout;
-    struct gd_viewport viewport;
+    struct gd_viewport viewports[GD_VIEWPORTS]; /* SV_ViewportArrayIndex picks one; 0 otherwise */
     uint32_t nviewports;
-    struct gd_rect scissor;
+    struct gd_rect scissors[GD_VIEWPORTS];
     uint32_t nscissors;
     struct gd_raster raster;
     struct gd_blend blend;

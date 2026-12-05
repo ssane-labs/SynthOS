@@ -1687,6 +1687,7 @@ static uint64_t m_feature_support(struct cobj *dev, uint64_t *a, const uint64_t 
         for (uint32_t i = 2; i <= 9 && (i + 1) * 4 <= size; i++)
             d[i] = i == 2 || i >= 6;
         break;
+    case 15: /* D3D11 options3: SV_RenderTargetArrayIndex and SV_ViewportArrayIndex from a vertex or domain shader */
     case 4:  /* compute shaders with raw and structured buffers on 10.x levels: the device is level 11 */
     case 7:  /* D3D9 options: textures of any size */
     case 9:  /* D3D9 shadows */

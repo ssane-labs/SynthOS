@@ -119,7 +119,7 @@ enum {
     K_STAGE = 14, /* + type * 18: 16 constant buffers, the sampler views, the sampler states */
     KEYS = K_STAGE + 6 * 18,
 };
-#define KEY_WORDS 64
+#define KEY_WORDS 104 /* sixteen viewports: 97 words */
 
 struct sent {
     uint32_t n, w[KEY_WORDS];
@@ -1441,7 +1441,7 @@ bool gd_host_draw(struct gd_context *c, bool indexed, uint32_t count, uint32_t s
     /* no targets: the viewport is the size (GL's framebuffer without attachments) */
     uint32_t bare_w = 0, bare_h = 0;
     if (!ncb && !zsurf) {
-        float vr = c->viewport.x + c->viewport.w, vb = c->viewport.y + c->viewport.h;
+        float vr = c->viewports[0].x + c->viewports[0].w, vb = c->viewports[0].y + c->viewports[0].h;
         if (!c->nviewports || vr < 1 || vb < 1) {
             unlock();
             return refuse("a draw without targets or a viewport");
@@ -1496,29 +1496,37 @@ bool gd_host_draw(struct gd_context *c, bool indexed, uint32_t count, uint32_t s
         add(bare_w | bare_h << 16), add(1); /* one layer, no samples */
     }
     send(K_FRAMEBUFFER);
-    float vx = 0, vy = 0, vw = 0, vh = 0, z0 = 0, z1 = 1;
+    float fw = 0, fh = 0; /* no viewport set: the first target's size */
     struct gd_view *first = c->rtv[0] ? c->rtv[0] : c->dsv;
     for (int i = 0; !first && i < 8; i++)
         first = c->rtv[i];
     if (first) {
         struct gd_layout l = first->r->lay[first->d.first_mip];
-        vw = (float)l.width, vh = (float)l.height;
+        fw = (float)l.width, fh = (float)l.height;
     }
-    if (c->nviewports) {
-        vx = c->viewport.x, vy = c->viewport.y, vw = c->viewport.w, vh = c->viewport.h;
-        z0 = c->viewport.min_z, z1 = c->viewport.max_z;
-    }
-    begin(C_VIEWPORT, 7);
+    uint32_t nvp = c->nviewports ? c->nviewports : 1;
+    begin(C_VIEWPORT, 1 + 6 * nvp);
     add(0);
-    add(fbits(vw / 2)), add(fbits(-vh / 2)), add(fbits(z1 - z0));
-    add(fbits(vx + vw / 2)), add(fbits(vy + vh / 2)), add(fbits(z0));
+    for (uint32_t i = 0; i < nvp; i++) {
+        const struct gd_viewport *v = &c->viewports[i];
+        float vx = 0, vy = 0, vw = fw, vh = fh, z0 = 0, z1 = 1;
+        if (c->nviewports)
+            vx = v->x, vy = v->y, vw = v->w, vh = v->h, z0 = v->min_z, z1 = v->max_z;
+        add(fbits(vw / 2)), add(fbits(-vh / 2)), add(fbits(z1 - z0));
+        add(fbits(vx + vw / 2)), add(fbits(vy + vh / 2)), add(fbits(z0));
+    }
     send(K_VIEWPORT);
-    if (c->raster.scissor) {
-        int32_t x0 = c->nscissors ? c->scissor.left : 0, y0 = c->nscissors ? c->scissor.top : 0;
-        int32_t x1 = c->nscissors ? c->scissor.right : 0, y1 = c->nscissors ? c->scissor.bottom : 0;
-        x0 = x0 < 0 ? 0 : x0, y0 = y0 < 0 ? 0 : y0, x1 = x1 < x0 ? x0 : x1, y1 = y1 < y0 ? y0 : y1;
-        begin(C_SCISSOR, 3);
-        add(0), add((uint32_t)x0 | (uint32_t)y0 << 16), add((uint32_t)x1 | (uint32_t)y1 << 16);
+    if (c->raster.scissor) { /* none set: nothing drawn */
+        uint32_t nsc = c->nscissors ? c->nscissors : 1;
+        begin(C_SCISSOR, 1 + 2 * nsc);
+        add(0);
+        for (uint32_t i = 0; i < nsc; i++) {
+            const struct gd_rect *r = &c->scissors[i];
+            int32_t x0 = c->nscissors ? r->left : 0, y0 = c->nscissors ? r->top : 0;
+            int32_t x1 = c->nscissors ? r->right : 0, y1 = c->nscissors ? r->bottom : 0;
+            x0 = x0 < 0 ? 0 : x0, y0 = y0 < 0 ? 0 : y0, x1 = x1 < x0 ? x0 : x1, y1 = y1 < y0 ? y0 : y1;
+            add((uint32_t)x0 | (uint32_t)y0 << 16), add((uint32_t)x1 | (uint32_t)y1 << 16);
+        }
         send(K_SCISSOR);
     }
     if (nvb) {

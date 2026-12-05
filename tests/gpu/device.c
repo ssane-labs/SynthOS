@@ -1131,6 +1131,74 @@ static void draw_tests(void)
             if (gm)
                 gd_shader_unref(gm);
         }
+        /* SV_RenderTargetArrayIndex and SV_ViewportArrayIndex: the point goes to slice 1 of a texture array through
+           viewport 1, 8 pixels to the right; the pixel shader adds blue for the layer it reads */
+        {
+            in_sig("SV_Position", 0, 1, 0, 15), in_sig("COLOR", 0, 0, 1, 15);
+            out_sig("SV_Position", 0, 1, 0, 15), out_sig("COLOR", 0, 0, 1, 15);
+            out_sig("SV_RenderTargetArrayIndex", 0, 4, 2, 1), out_sig("SV_ViewportArrayIndex", 0, 5, 3, 1);
+            op(93, 1 << 11), end(); /* dcl_inputprimitive point */
+            op(92, 1 << 11), end(); /* dcl_outputtopology pointlist */
+            op(94, 0), code[n++] = 1, end(); /* dcl_maxout 1 */
+            op(54, 0), dst(OUT, 0, 15);
+            code[n++] = 2u | 1u << 2 | (uint32_t)XYZW << 4 | (uint32_t)IN << 12 | 2u << 20;
+            code[n++] = 0, code[n++] = 0, end();
+            op(54, 0), dst(OUT, 1, 15), imm4(0, 1, 0, 1), end();
+            op(54, 0), dst(OUT, 2, 1), immu(1), end();
+            op(54, 0), dst(OUT, 3, 1), immu(1), end();
+            op(19, 0), end(); /* emit */
+            op(62, 0), end();
+            char lerr[64];
+            size_t lsize = container(2, 1);
+            struct gd_shader *gl = gd_shader_create(blob, (uint32_t)lsize, lerr);
+            in_sig("SV_Position", 0, 1, 0, 15), in_sig("COLOR", 0, 0, 1, 15);
+            in_sig("SV_RenderTargetArrayIndex", 0, 4, 2, 1);
+            out_sig("SV_Target", 0, 0, 0, 15);
+            op(99, 1 << 11), code[n++] = 1u | 1u << 4 | IN << 12 | 1u << 20, code[n++] = 2, code[n++] = 4, end();
+            op(54, 0), dst(OUT, 0, 15), src(IN, 1, XYZW), end();
+            op(86, 0), dst(OUT, 0, 4), sel(IN, 2, 0), end(); /* utof o0.z, v2.x */
+            op(62, 0), end();
+            lsize = container(0, 1);
+            struct gd_shader *pl = gd_shader_create(blob, (uint32_t)lsize, lerr);
+            struct gd_res_desc ad = {.dim = GD_TEX2D, .width = W, .height = H, .mips = 1, .array = 2,
+                                     .format = GD_R8G8B8A8_UNORM, .bind = GD_BIND_RENDER_TARGET};
+            struct gd_resource *arr = gd_resource_create(&ad, NULL, &err);
+            struct gd_view *artv = arr ? gd_view_create(arr, &(struct gd_view_desc){.kind = GD_VIEW_RTV}, &err)
+                                       : NULL;
+            expect(gl && pl && artv, "a layered target and shaders that pick the layer and viewport");
+            if (gl && pl && artv) {
+                static const struct gd_viewport two[2] = {{0, 0, W, H, 0, 1}, {8, 0, W, H, 0, 1}};
+                gd_clear_rtv(artv, (const float[4]){0, 0, 0, 1});
+                gd_set_render_target(ctx, 0, artv);
+                gd_set_depth_target(ctx, NULL);
+                gd_set_viewports(ctx, 2, two);
+                gd_set_shader(ctx, 2, gl);
+                gd_set_shader(ctx, 0, pl);
+                draw_verts(gp, 1);
+                struct gd_layout l0, l1;
+                uint8_t *s0 = gd_subresource(arr, 0, &l0), *s1 = gd_subresource(arr, 1, &l1);
+                uint32_t on1 = 0, off1 = 0, on0 = 0;
+                memcpy(&on1, s1 + 32 * l1.row_pitch + 40 * 4, 4);
+                memcpy(&off1, s1 + 32 * l1.row_pitch + 32 * 4, 4);
+                memcpy(&on0, s0 + 32 * l0.row_pitch + 40 * 4, 4);
+                on1 &= 0xffffff, off1 &= 0xffffff, on0 &= 0xffffff;
+                expect(on1 == 0xffff00 && off1 == 0 && on0 == 0, "a geometry shader picks the layer and viewport");
+                if (on1 != 0xffff00 || off1 || on0)
+                    printf("gd: layer %06x %06x %06x\n", on1, off1, on0);
+                gd_set_viewports(ctx, 1, &(struct gd_viewport){0, 0, W, H, 0, 1});
+                gd_set_render_target(ctx, 0, rtv);
+                gd_set_depth_target(ctx, dsv);
+                gd_set_shader(ctx, 0, ps_color);
+            }
+            if (artv)
+                gd_view_unref(artv);
+            if (arr)
+                gd_resource_unref(arr);
+            if (gl)
+                gd_shader_unref(gl);
+            if (pl)
+                gd_shader_unref(pl);
+        }
         gd_set_shader(ctx, 2, NULL);
         gd_set_raster(ctx, NULL);
         gd_set_topology(ctx, 4);

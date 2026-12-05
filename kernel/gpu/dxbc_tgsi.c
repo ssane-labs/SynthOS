@@ -1793,6 +1793,12 @@ static bool declarations(struct tg *g, struct text *t)
                 decl_reg(t, "IN", (int)r, ", FACE, CONSTANT");
                 continue;
             }
+            if (sh->in[i].system_value == 4 || sh->in[i].system_value == 5) { /* the layer and viewport drawn to */
+                done |= 1u << r;
+                decl_reg(t, "IN", (int)r,
+                         sh->in[i].system_value == 4 ? ", LAYER, CONSTANT" : ", VIEWPORT_INDEX, CONSTANT");
+                continue;
+            }
             if (sh->in[i].system_value && sh->in[i].system_value != 1) {
                 if (g->sv_in[r] >= 0)
                     continue;

@@ -289,6 +289,7 @@ void gd_set_constant_buffer(struct gd_context *c, uint32_t stage, uint32_t slot,
                             uint32_t first, uint32_t count);
 void gd_set_shader_resource(struct gd_context *c, uint32_t stage, uint32_t slot, struct gd_view *v);
 void gd_set_sampler(struct gd_context *c, uint32_t stage, uint32_t slot, const struct gd_sampler *s);
+#define GD_VIEWPORTS 16 /* viewports and scissor rectangles: the first count of each are kept */
 void gd_set_viewports(struct gd_context *c, uint32_t count, const struct gd_viewport *v);
 void gd_set_scissors(struct gd_context *c, uint32_t count, const struct gd_rect *r);
 void gd_set_raster(struct gd_context *c, const struct gd_raster *r);
