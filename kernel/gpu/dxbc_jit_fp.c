@@ -1,10 +1,10 @@
 /* Compiles runs of DXBC arithmetic to x86-64 code (SSE2), with the branches and loops that lie whole inside a run
-   (if, else, endif, loop, break, breakc, continue, continuec, endloop). The interpreter (dxbc_fp.c) keeps textures,
-   memory, switch, discard and returns; when it reaches the start of a compiled run it calls the run's code, which
-   does, lane after lane, what the interpreter would: the same registers in the same layout
-   ([register][lane][component]), the same operations in the same order, so the results are the same bits. Each lane
-   takes its own branches; a loop gives up after LOOP_LIMIT turns of a lane, as if it broke. An instruction this
-   compiler does not know ends the run; a shader without such runs is left to the interpreter. */
+   (if, else, endif, loop, break, breakc, continue, continuec, endloop, switch, case, default, endswitch). The
+   interpreter (dxbc_fp.c) keeps textures, memory, discard and returns; when it reaches the start of a compiled run
+   it calls the run's code, which does, lane after lane, what the interpreter would: the same registers in the same
+   layout ([register][lane][component]), the same operations in the same order, so the results are the same bits.
+   Each lane takes its own branches; a loop gives up after LOOP_LIMIT turns of a lane, as if it broke. An
+   instruction this compiler does not know ends the run; a shader without such runs is left to the interpreter. */
 
 #if defined(__x86_64__) || defined(RS_HOST)
 
@@ -37,13 +37,20 @@ enum {
 
 #define LOOP_LIMIT (1u << 22) /* the interpreter's limit of steps */
 
-/* an open if or loop of the lane being written: where its jumps go */
+#define MAX_CASES 32 /* of one switch */
+
+/* an open if, loop or switch of the lane being written: where its jumps go */
 struct ctl {
-    bool loop;
+    uint8_t kind; /* C_IF, C_LOOP, C_SWITCH */
     size_t top;   /* loop: its first instruction */
-    size_t skip;  /* if: the jump past the then part (else: past the else part); 0 none */
-    size_t exits; /* loop: the breaks to patch, a chain through their displacements (site + 1; 0 none) */
+    size_t skip;  /* if: the jump past the then part (else: past the else part); switch: to default or the end */
+    size_t exits; /* loop, switch: the breaks to patch, a chain through their displacements (site + 1; 0 none) */
+    int ncases;
+    int case_pc[MAX_CASES]; /* switch: each case and where its jump is */
+    size_t case_jump[MAX_CASES];
 };
+
+enum { C_IF, C_LOOP, C_SWITCH };
 
 struct emit {
     uint8_t *code;
@@ -290,13 +297,14 @@ static int sources(int op)
 static bool control(int op)
 {
     return op == OP_IF || op == OP_ELSE || op == OP_ENDIF || op == OP_LOOP || op == OP_ENDLOOP || op == OP_BREAK ||
-           op == OP_BREAKC || op == OP_CONTINUE || op == OP_CONTINUEC;
+           op == OP_BREAKC || op == OP_CONTINUE || op == OP_CONTINUEC || op == OP_SWITCH || op == OP_CASE ||
+           op == OP_DEFAULT || op == OP_ENDSWITCH;
 }
 
-/* tests one component of a source: if, breakc, continuec */
+/* reads one component of a source: if, breakc, continuec, switch */
 static bool conditional(int op)
 {
-    return op == OP_IF || op == OP_BREAKC || op == OP_CONTINUEC;
+    return op == OP_IF || op == OP_BREAKC || op == OP_CONTINUEC || op == OP_SWITCH;
 }
 
 static bool compilable(const struct dxbc_shader *sh, const struct dxbc_ins *in)
@@ -449,24 +457,75 @@ static uint8_t test_lane(struct emit *e, const struct dxbc_ins *in, int lane, bo
     return jump_if_zero ? 0x84 : 0x85; /* jz, jnz */
 }
 
-static struct ctl *inner_loop(struct emit *e)
+/* what a continue (loops) or break (loops and switches) leaves */
+static struct ctl *inner(struct emit *e, bool brk)
 {
     for (int k = e->nctl - 1; k >= 0; k--)
-        if (e->ctl[k].loop)
+        if (e->ctl[k].kind == C_LOOP || (brk && e->ctl[k].kind == C_SWITCH))
             return &e->ctl[k];
     return NULL;
 }
 
-static void ctl_lane(struct emit *e, const struct dxbc_ins *in, int lane)
+static struct ctl *open_ctl(struct emit *e, uint8_t kind)
 {
-    struct ctl *c = e->nctl ? &e->ctl[e->nctl - 1] : NULL, *l = inner_loop(e);
-    switch (in->op) {
-    case OP_IF:
-        if (e->nctl == 64) {
-            e->full = true;
-            return;
+    if (e->nctl == 64) {
+        e->full = true;
+        return NULL;
+    }
+    struct ctl *c = &e->ctl[e->nctl++];
+    memset(c, 0, sizeof(*c));
+    c->kind = kind;
+    return c;
+}
+
+/* switch: the lane's selector against each case of this switch (not of switches inside it), a jump to the one it
+   matches, else to default or the end */
+static void switch_lane(struct emit *e, const struct dxbc_shader *sh, int pc, int lane)
+{
+    struct ctl *c = open_ctl(e, C_SWITCH);
+    if (!c)
+        return;
+    load_src(e, &sh->code[pc].o[0], lane, true, 0);
+    b(e, 0x66), b(e, 0x0f), b(e, 0x7e), b(e, 0xc0); /* movd eax, xmm0 */
+    for (int k = pc + 1; k < sh->code[pc].jump && k < sh->ncode; k++)
+        if (sh->code[k].op == OP_CASE && sh->code[k].jump == pc) {
+            if (c->ncases == MAX_CASES) {
+                e->full = true;
+                return;
+            }
+            b(e, 0x3d), d32(e, sh->code[k].o[0].imm[0]); /* cmp eax, value */
+            c->case_pc[c->ncases] = k;
+            c->case_jump[c->ncases++] = jump_fwd(e, 0x84); /* je */
         }
-        e->ctl[e->nctl++] = (struct ctl){false, 0, jump_fwd(e, test_lane(e, in, lane, false)), 0};
+    c->skip = jump_fwd(e, 0);
+}
+
+static void ctl_lane(struct emit *e, const struct dxbc_shader *sh, int pc, int lane)
+{
+    const struct dxbc_ins *in = &sh->code[pc];
+    struct ctl *c = e->nctl ? &e->ctl[e->nctl - 1] : NULL;
+    switch (in->op) {
+    case OP_IF: {
+        size_t skip = jump_fwd(e, test_lane(e, in, lane, false));
+        if ((c = open_ctl(e, C_IF)))
+            c->skip = skip;
+        return;
+    }
+    case OP_SWITCH: switch_lane(e, sh, pc, lane); return;
+    case OP_CASE:
+        for (int k = 0; k < c->ncases; k++)
+            if (c->case_pc[k] == pc)
+                patch(e, c->case_jump[k]);
+        return;
+    case OP_DEFAULT:
+        patch(e, c->skip);
+        c->skip = 0;
+        return;
+    case OP_ENDSWITCH:
+        if (c->skip)
+            patch(e, c->skip);
+        patch_exits(e, c->exits);
+        e->nctl--;
         return;
     case OP_ELSE: {
         size_t past = jump_fwd(e, 0);
@@ -479,16 +538,14 @@ static void ctl_lane(struct emit *e, const struct dxbc_ins *in, int lane)
         e->nctl--;
         return;
     case OP_LOOP: /* a turn counter of its own on the stack, 16 bytes to keep calls aligned */
-        if (e->nctl == 64) {
-            e->full = true;
+        if (!(c = open_ctl(e, C_LOOP)))
             return;
-        }
-        b(e, 0x48), b(e, 0x83), b(e, 0xec), b(e, 16);                      /* sub rsp, 16 */
-        b(e, 0xc7), b(e, 0x04), b(e, 0x24), d32(e, 0);                    /* mov dword [rsp], 0 */
-        e->ctl[e->nctl++] = (struct ctl){true, e->at, 0, 0};
-        b(e, 0x83), b(e, 0x04), b(e, 0x24), b(e, 1);                       /* add dword [rsp], 1 */
-        b(e, 0x81), b(e, 0x3c), b(e, 0x24), d32(e, LOOP_LIMIT);           /* cmp dword [rsp], limit */
-        jump_exit(e, 0x87, &e->ctl[e->nctl - 1]);                         /* ja: out */
+        b(e, 0x48), b(e, 0x83), b(e, 0xec), b(e, 16);           /* sub rsp, 16 */
+        b(e, 0xc7), b(e, 0x04), b(e, 0x24), d32(e, 0);         /* mov dword [rsp], 0 */
+        c->top = e->at;
+        b(e, 0x83), b(e, 0x04), b(e, 0x24), b(e, 1);            /* add dword [rsp], 1 */
+        b(e, 0x81), b(e, 0x3c), b(e, 0x24), d32(e, LOOP_LIMIT); /* cmp dword [rsp], limit */
+        jump_exit(e, 0x87, c);                                 /* ja: out */
         return;
     case OP_ENDLOOP:
         jump_back(e, 0, c->top);
@@ -496,19 +553,25 @@ static void ctl_lane(struct emit *e, const struct dxbc_ins *in, int lane)
         b(e, 0x48), b(e, 0x83), b(e, 0xc4), b(e, 16); /* add rsp, 16 */
         e->nctl--;
         return;
-    case OP_BREAK: jump_exit(e, 0, l); return;
-    case OP_BREAKC: jump_exit(e, test_lane(e, in, lane, true), l); return;
-    case OP_CONTINUE: jump_back(e, 0, l->top); return;
-    case OP_CONTINUEC: jump_back(e, test_lane(e, in, lane, true), l->top); return;
+    case OP_BREAK: jump_exit(e, 0, inner(e, true)); return;
+    case OP_BREAKC: jump_exit(e, test_lane(e, in, lane, true), inner(e, true)); return;
+    case OP_CONTINUE: /* out of the switches inside the loop on the way */
+    case OP_CONTINUEC: {
+        struct ctl *l = inner(e, false);
+        uint8_t cc = in->op == OP_CONTINUE ? 0 : test_lane(e, in, lane, true);
+        jump_back(e, cc, l->top);
+        return;
+    }
     default: return;
     }
 }
 
-static void ins_lane(struct emit *e, const struct dxbc_ins *in, int lane)
+static void ins_lane(struct emit *e, const struct dxbc_shader *sh, int pc, int lane)
 {
+    const struct dxbc_ins *in = &sh->code[pc];
     int op = in->op, n = sources(op);
     if (control(op))
-        return ctl_lane(e, in, lane);
+        return ctl_lane(e, sh, pc, lane);
     if (in->o[0].type == T_NULL)
         return;
     bool integer = dxbc_int_op(op), sse = how(in) == 1;
@@ -632,7 +695,7 @@ static void run_code(struct emit *e, const struct dxbc_shader *sh, int start, in
         d32(e, 0);
         e->nctl = 0;
         for (int pc = start; pc < end; pc++)
-            ins_lane(e, &sh->code[pc], lane);
+            ins_lane(e, sh, pc, lane);
         patch(e, skip);
     }
     b(e, 0x41), b(e, 0x5f), b(e, 0x41), b(e, 0x5e), b(e, 0x41), b(e, 0x5d), b(e, 0x41), b(e, 0x5c), b(e, 0x5b),
@@ -715,30 +778,37 @@ SETTING(s_jit);
 #endif
 
 /* the runs: [start, end) of consecutive compilable instructions, at least MIN_RUN long */
-/* runs of compilable instructions whose ifs and loops open and close inside them, and whose breaks and continues
-   leave a loop of the run: each ends after the last instruction where none is open */
+/* runs of compilable instructions whose ifs, loops and switches open and close inside them, and whose breaks and
+   continues leave a loop or switch of the run: each ends after the last instruction where none is open */
 static int find_runs(const struct dxbc_shader *sh, int32_t *end)
 {
     int runs = 0;
     for (int pc = 0; pc < sh->ncode;) {
-        int s = pc, safe = pc, depth = 0, loops = 0;
-        bool open_loop[64];
+        int s = pc, safe = pc, depth = 0, loops = 0, switches = 0;
+        uint8_t open[64];
+        int cases[64];
         while (pc < sh->ncode && compilable(sh, &sh->code[pc])) {
             int op = sh->code[pc].op;
-            if (op == OP_IF || op == OP_LOOP) {
+            uint8_t top = depth ? open[depth - 1] : 0xff;
+            if (op == OP_IF || op == OP_LOOP || op == OP_SWITCH) {
                 if (depth == 64)
                     break;
-                open_loop[depth++] = op == OP_LOOP;
-                loops += op == OP_LOOP;
+                cases[depth] = 0;
+                open[depth++] = op == OP_IF ? C_IF : op == OP_LOOP ? C_LOOP : C_SWITCH;
+                loops += op == OP_LOOP, switches += op == OP_SWITCH;
             } else if (op == OP_ELSE) {
-                if (!depth || open_loop[depth - 1])
+                if (top != C_IF)
                     break;
-            } else if (op == OP_ENDIF || op == OP_ENDLOOP) {
-                if (!depth || open_loop[depth - 1] != (op == OP_ENDLOOP))
+            } else if (op == OP_CASE || op == OP_DEFAULT) {
+                if (top != C_SWITCH || (op == OP_CASE && ++cases[depth - 1] > MAX_CASES))
                     break;
-                loops -= open_loop[--depth];
-            } else if (control(op) && !loops) {
-                break; /* a break or continue of a loop outside the run */
+            } else if (op == OP_ENDIF || op == OP_ENDLOOP || op == OP_ENDSWITCH) {
+                if (top != (op == OP_ENDIF ? C_IF : op == OP_ENDLOOP ? C_LOOP : C_SWITCH))
+                    break;
+                depth--;
+                loops -= top == C_LOOP, switches -= top == C_SWITCH;
+            } else if (op == OP_CONTINUE || op == OP_CONTINUEC ? !loops : control(op) && !loops && !switches) {
+                break; /* a break or continue of a loop or switch outside the run */
             }
             pc++;
             if (!depth)

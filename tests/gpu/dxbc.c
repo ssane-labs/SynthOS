@@ -185,8 +185,8 @@ static void jit_fuzz(struct dxbc_env *env)
     expect(failures == before, "random arithmetic: compiled code gives the interpreter's bits");
 }
 
-/* random arithmetic inside random ifs and loops (each loop counts its turns in r6 and stops after a few; breakc and
-   continuec on random conditions), interpreted and compiled */
+/* random arithmetic inside random ifs, loops and switches (each loop counts its turns in r6 and stops after a few;
+   breakc and continuec on random conditions), interpreted and compiled */
 static void random_arith(void)
 {
     static const int ops[][2] = {{0, 2}, {1, 2}, {24, 2}, {29, 2}, {33, 2}, {49, 2}, {50, 3}, {54, 1}, {55, 3},
@@ -198,19 +198,19 @@ static void random_arith(void)
     end();
 }
 
-static void random_block(int depth, int loops)
+static void random_block(int depth, int loops, int switches)
 {
     int count = 1 + (int)rnd(4);
     for (int i = 0; i < count && n < 340; i++) { /* room left in code for what closes the blocks */
-        int kind = (int)rnd(depth < 3 ? 8 : 4);
+        int kind = (int)rnd(depth < 3 ? 9 : 4);
         if (kind < 4) {
             random_arith();
         } else if (kind < 6) { /* if_z or if_nz, sometimes with else */
             op(31, rnd(2) ? 1 << 18 : 0), sel(TEMP, (int)rnd(6), (int)rnd(4)), end();
-            random_block(depth + 1, loops);
+            random_block(depth + 1, loops, switches);
             if (rnd(2)) {
                 op(18, 0), end();
-                random_block(depth + 1, loops);
+                random_block(depth + 1, loops, switches);
             }
             op(21, 0), end();
         } else if (kind == 6 && loops < 2) { /* a loop of at most 3 turns, counted in r6.x or r6.y */
@@ -220,10 +220,25 @@ static void random_block(int depth, int loops)
             op(30, 0), dst(TEMP, 6, 1 << c), sel(TEMP, 6, c), immu(1), end();
             op(33, 0), dst(TEMP, 6, 4 << c), sel(TEMP, 6, c), immu(4), end();
             op(3, 1 << 18), sel(TEMP, 6, 2 + c), end(); /* breakc_nz */
-            random_block(depth + 1, loops + 1);
+            random_block(depth + 1, loops + 1, switches);
             op(22, 0), end();
-        } else if (loops) { /* breakc or continuec on a random condition */
-            op(rnd(2) ? 3 : 8, rnd(2) ? 1 << 18 : 0), sel(TEMP, (int)rnd(6), (int)rnd(4)), end();
+        } else if (kind == 8) { /* a switch on a random component: cases that break or fall through, a default */
+            static const uint32_t values[4] = {0, 7, 3, 0x3f800000};
+            op(76, 0), sel(TEMP, (int)rnd(6), (int)rnd(4)), end();
+            int cases = 1 + (int)rnd(3), with_default = (int)rnd(cases + 1);
+            for (int k = 0; k < cases; k++) {
+                if (k == with_default)
+                    op(10, 0), end();
+                op(6, 0), immu(values[(k + (int)rnd(4)) & 3]), end();
+                if (rnd(3)) {
+                    random_block(depth + 1, loops, switches + 1);
+                    if (rnd(4))
+                        op(2, 0), end(); /* break */
+                }
+            }
+            op(23, 0), end();
+        } else if (loops || switches) { /* breakc, or continuec in a loop, on a random condition */
+            op(loops && rnd(2) ? 8 : 3, rnd(2) ? 1 << 18 : 0), sel(TEMP, (int)rnd(6), (int)rnd(4)), end();
         } else {
             random_arith();
         }
@@ -243,7 +258,7 @@ static void jit_flow_fuzz(struct dxbc_env *env)
             op(54, 0), dst(TEMP, t, 15), src(IN, t & 3, (int)rnd(256)), end();
         }
         op(54, 0), dst(TEMP, 6, 15), imm4(0, 0, 0, 0), end();
-        random_block(0, 0);
+        random_block(0, 0, 0);
         for (int t = 0; t < 7; t++) {
             op(54, 0), dst(OUT, t, 15), src(TEMP, t, XYZW), end();
         }
@@ -251,7 +266,7 @@ static void jit_flow_fuzz(struct dxbc_env *env)
         if (!run(1, 7, env, 1 + rnd(15)))
             failures++;
     }
-    expect(failures == before, "random branches and loops: compiled code gives the interpreter's bits");
+    expect(failures == before, "random branches, loops and switches: compiled code gives the interpreter's bits");
 }
 
 /* how much faster a typical vertex shader's arithmetic runs compiled: informational */

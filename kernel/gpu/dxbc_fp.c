@@ -1422,14 +1422,17 @@ bool dxbc_run(const struct dxbc_shader *sh, const struct dxbc_env *env, struct d
                     hit = f->sel[l] == in->o[0].imm[0];
                 } else { /* default: no case of this switch matches */
                     hit = true;
-                    for (int k = in->jump + 1; k < sh->ncode && sh->code[k].op != OP_ENDSWITCH; k++)
-                        if (sh->code[k].op == OP_CASE && sh->code[k].jump == in->jump && sh->code[k].o[0].imm[0] == f->sel[l])
+                    int end = sh->code[in->jump].jump; /* the switch's endswitch: past nested switches */
+                    for (int k = in->jump + 1; k < end && k < sh->ncode; k++)
+                        if (sh->code[k].op == OP_CASE && sh->code[k].jump == in->jump &&
+                            sh->code[k].o[0].imm[0] == f->sel[l])
                             hit = false;
                 }
                 if (hit)
                     take |= 1u << l;
             }
-            mask |= take & m.alive & ~f->broken; /* lanes already running fall through */
+            /* lanes already running fall through; none that broke out or went on to the next turn of a loop */
+            mask |= take & m.alive & ~exited;
             continue;
         }
         case OP_ENDSWITCH: {
