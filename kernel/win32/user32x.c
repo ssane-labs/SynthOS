@@ -758,8 +758,9 @@ static UINT WINAPI MapVirtualKeyExW(UINT code, UINT type, HANDLE layout)
     return MapVirtualKeyW(code, type);
 }
 
-static short WINAPI VkKeyScanExW(WCHAR ch, HANDLE layout)
+static short WINAPI VkKeyScanExW(DWORD ch_arg, HANDLE layout)
 {
+    WCHAR ch = (WCHAR)ch_arg;
     UNUSED(layout);
     static const char shifted[] = ")!@#$%^&*(";
     static const char plain[] = ";=,-./`[\\]'";
@@ -787,18 +788,21 @@ static short WINAPI VkKeyScanExW(WCHAR ch, HANDLE layout)
     return -1;
 }
 
-static short WINAPI VkKeyScanExA(char ch, HANDLE layout)
+static short WINAPI VkKeyScanExA(DWORD ch_arg, HANDLE layout)
 {
+    char ch = (char)ch_arg;
     return VkKeyScanExW((uint8_t)ch, layout);
 }
 
-static short WINAPI VkKeyScanW(WCHAR ch)
+static short WINAPI VkKeyScanW(DWORD ch_arg)
 {
+    WCHAR ch = (WCHAR)ch_arg;
     return VkKeyScanExW(ch, NULL);
 }
 
-static short WINAPI VkKeyScanA(char ch)
+static short WINAPI VkKeyScanA(DWORD ch_arg)
 {
+    char ch = (char)ch_arg;
     return VkKeyScanExW((uint8_t)ch, NULL);
 }
 

@@ -239,8 +239,9 @@ static DWORD WINAPI GetProcessIdOfThread(HANDLE thread)
     return pid();
 }
 
-static BOOL WINAPI GetTimeZoneInformationForYear(uint16_t year, void *dynamic, void *tzi)
+static BOOL WINAPI GetTimeZoneInformationForYear(DWORD year_arg, void *dynamic, void *tzi)
 {
+    uint16_t year = (uint16_t)year_arg;
     UNUSED(year);
     UNUSED(dynamic);
     DWORD(WINAPI * get)(void *) = fn("kernel32.dll", "GetTimeZoneInformation");

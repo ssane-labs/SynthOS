@@ -185,12 +185,25 @@ HANDLE w32_create_file(const char *name, DWORD access, DWORD disposition)
     return h;
 }
 
+/* a folder opens only with FILE_FLAG_BACKUP_SEMANTICS; without it Windows refuses, which is how fopen and the C
+   runtimes learn that a name is a folder */
+static bool folder_without_backup(const char *name, DWORD flags)
+{
+    char path[PATH_MAX_LEN];
+    if ((flags & 0x02000000u) || !name || w32_is_pipe_name(name) || w32_path(name, path, sizeof(path)) != 0 ||
+        !vfs_is_dir(path))
+        return false;
+    w32_set_error(ERROR_ACCESS_DENIED);
+    return true;
+}
+
 static HANDLE WINAPI CreateFileA(LPCSTR name, DWORD access, DWORD share, void *sa, DWORD disposition, DWORD flags,
                                  HANDLE tmpl)
 {
     UNUSED(share);
-    UNUSED(flags);
     UNUSED(tmpl);
+    if (folder_without_backup(name, flags))
+        return INVALID_HANDLE_VALUE;
     return w32_inheritable(w32_create_file(name, access, disposition), sa);
 }
 
@@ -198,10 +211,10 @@ static HANDLE WINAPI CreateFileW(LPCWSTR name, DWORD access, DWORD share, void *
                                  HANDLE tmpl)
 {
     UNUSED(share);
-    UNUSED(flags);
     UNUSED(tmpl);
     char *n = narrow(name);
-    HANDLE h = w32_inheritable(w32_create_file(n, access, disposition), sa);
+    HANDLE h = folder_without_backup(n, flags) ? INVALID_HANDLE_VALUE
+                                               : w32_inheritable(w32_create_file(n, access, disposition), sa);
     w32_free(n);
     return h;
 }

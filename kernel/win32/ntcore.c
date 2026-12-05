@@ -367,15 +367,18 @@ static DWORD WINAPI NtOpenProcessToken(HANDLE process, DWORD access, HANDLE *out
     return NtOpenProcessTokenEx(process, access, 0, out);
 }
 
-static DWORD WINAPI NtOpenThreadTokenEx(HANDLE thread, DWORD access, uint8_t self, ULONG attributes, HANDLE *out)
+static DWORD WINAPI NtOpenThreadTokenEx(HANDLE thread, DWORD access, DWORD self_arg, ULONG attributes,
+                                        HANDLE *out)
 {
+    uint8_t self = (uint8_t)self_arg;
     UNUSED(attributes);
     BOOL(WINAPI * open)(HANDLE, DWORD, BOOL, HANDLE *) = adv("OpenThreadToken");
     return open(thread, access, self, out) ? 0 : failed();
 }
 
-static DWORD WINAPI NtOpenThreadToken(HANDLE thread, DWORD access, uint8_t self, HANDLE *out)
+static DWORD WINAPI NtOpenThreadToken(HANDLE thread, DWORD access, DWORD self_arg, HANDLE *out)
 {
+    uint8_t self = (uint8_t)self_arg;
     return NtOpenThreadTokenEx(thread, access, self, 0, out);
 }
 
@@ -406,20 +409,24 @@ static DWORD wait_status(DWORD r)
     return r == 0xffffffffu ? failed() : r == 258 ? STATUS_TIMEOUT : r;
 }
 
-static DWORD WINAPI NtWaitForSingleObject(HANDLE h, uint8_t alertable, const int64_t *timeout)
+static DWORD WINAPI NtWaitForSingleObject(HANDLE h, DWORD alertable_arg, const int64_t *timeout)
 {
+    uint8_t alertable = (uint8_t)alertable_arg;
     DWORD(WINAPI * wait)(HANDLE, DWORD, BOOL) = k32("WaitForSingleObjectEx");
     return wait_status(wait(h, wait_ms(timeout), alertable));
 }
 
-static DWORD WINAPI NtSignalAndWaitForSingleObject(HANDLE signal, HANDLE h, uint8_t alertable, const int64_t *timeout)
+static DWORD WINAPI NtSignalAndWaitForSingleObject(HANDLE signal, HANDLE h, DWORD alertable_arg,
+                                                   const int64_t *timeout)
 {
+    uint8_t alertable = (uint8_t)alertable_arg;
     DWORD(WINAPI * wait)(HANDLE, HANDLE, DWORD, BOOL) = k32("SignalObjectAndWait");
     return wait_status(wait(signal, h, wait_ms(timeout), alertable));
 }
 
-static DWORD WINAPI NtDelayExecution(uint8_t alertable, const int64_t *interval)
+static DWORD WINAPI NtDelayExecution(DWORD alertable_arg, const int64_t *interval)
 {
+    uint8_t alertable = (uint8_t)alertable_arg;
     ((DWORD(WINAPI *)(DWORD, BOOL))k32("SleepEx"))(wait_ms(interval), alertable);
     return 0;
 }
@@ -431,8 +438,10 @@ static DWORD WINAPI NtTerminateProcess(HANDLE process, DWORD code)
     return ((BOOL(WINAPI *)(HANDLE, UINT))k32("TerminateProcess"))(process, code) ? 0 : failed();
 }
 
-static DWORD WINAPI NtCreateEvent(HANDLE *out, DWORD access, const struct object_attributes *attr, int type, uint8_t state)
+static DWORD WINAPI NtCreateEvent(HANDLE *out, DWORD access, const struct object_attributes *attr, int type,
+                                  DWORD state_arg)
 {
+    uint8_t state = (uint8_t)state_arg;
     UNUSED(access);
     WCHAR buf[128];
     HANDLE h = ((HANDLE(WINAPI *)(void *, BOOL, BOOL, LPCWSTR))k32("CreateEventW"))(NULL, type == 0, state,

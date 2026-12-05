@@ -170,14 +170,16 @@ static int WINAPI MessageBoxW(HANDLE wnd, LPCWSTR text, LPCWSTR caption, UINT ty
     return r;
 }
 
-static int WINAPI MessageBoxExA(HANDLE wnd, LPCSTR text, LPCSTR caption, UINT type, WORD lang)
+static int WINAPI MessageBoxExA(HANDLE wnd, LPCSTR text, LPCSTR caption, UINT type, DWORD lang_arg)
 {
+    WORD lang = (WORD)lang_arg;
     UNUSED(lang);
     return MessageBoxA(wnd, text, caption, type);
 }
 
-static int WINAPI MessageBoxExW(HANDLE wnd, LPCWSTR text, LPCWSTR caption, UINT type, WORD lang)
+static int WINAPI MessageBoxExW(HANDLE wnd, LPCWSTR text, LPCWSTR caption, UINT type, DWORD lang_arg)
 {
+    WORD lang = (WORD)lang_arg;
     UNUSED(lang);
     return MessageBoxW(wnd, text, caption, type);
 }
@@ -324,15 +326,17 @@ static LPSTR WINAPI CharPrevA(LPCSTR start, LPCSTR s)
     return (LPSTR)(s > start ? s - 1 : start);
 }
 
-static LPSTR WINAPI CharPrevExA(WORD cp, LPCSTR start, LPCSTR s, DWORD flags)
+static LPSTR WINAPI CharPrevExA(DWORD cp_arg, LPCSTR start, LPCSTR s, DWORD flags)
 {
+    WORD cp = (WORD)cp_arg;
     UNUSED(cp);
     UNUSED(flags);
     return CharPrevA(start, s);
 }
 
-static LPSTR WINAPI CharNextExA(WORD cp, LPCSTR s, DWORD flags)
+static LPSTR WINAPI CharNextExA(DWORD cp_arg, LPCSTR s, DWORD flags)
 {
+    WORD cp = (WORD)cp_arg;
     UNUSED(cp);
     UNUSED(flags);
     return CharNextA(s);
@@ -366,45 +370,53 @@ static BOOL WINAPI OemToCharA(LPCSTR in, LPSTR out)
     return TRUE;
 }
 
-static BOOL WINAPI IsCharAlphaA(char c)
+static BOOL WINAPI IsCharAlphaA(DWORD c_arg)
 {
+    char c = (char)c_arg;
     return is_alpha((uint8_t)c);
 }
 
-static BOOL WINAPI IsCharAlphaNumericA(char c)
+static BOOL WINAPI IsCharAlphaNumericA(DWORD c_arg)
 {
+    char c = (char)c_arg;
     return is_alnum((uint8_t)c);
 }
 
-static BOOL WINAPI IsCharAlphaW(WCHAR c)
+static BOOL WINAPI IsCharAlphaW(DWORD c_arg)
 {
+    WCHAR c = (WCHAR)c_arg;
     if (c < 0xc0)
         return is_alpha(c);
     return c >= 0x3040 ? c < 0xfe00 : c != 0xd7 && c != 0xf7 && w32_towupper(c) != w32_towlower(c);
 }
 
-static BOOL WINAPI IsCharAlphaNumericW(WCHAR c)
+static BOOL WINAPI IsCharAlphaNumericW(DWORD c_arg)
 {
+    WCHAR c = (WCHAR)c_arg;
     return (c >= '0' && c <= '9') || IsCharAlphaW(c);
 }
 
-static BOOL WINAPI IsCharUpperA(char c)
+static BOOL WINAPI IsCharUpperA(DWORD c_arg)
 {
+    char c = (char)c_arg;
     return c >= 'A' && c <= 'Z';
 }
 
-static BOOL WINAPI IsCharLowerA(char c)
+static BOOL WINAPI IsCharLowerA(DWORD c_arg)
 {
+    char c = (char)c_arg;
     return c >= 'a' && c <= 'z';
 }
 
-static BOOL WINAPI IsCharUpperW(WCHAR c)
+static BOOL WINAPI IsCharUpperW(DWORD c_arg)
 {
+    WCHAR c = (WCHAR)c_arg;
     return w32_towlower(c) != c;
 }
 
-static BOOL WINAPI IsCharLowerW(WCHAR c)
+static BOOL WINAPI IsCharLowerW(DWORD c_arg)
 {
+    WCHAR c = (WCHAR)c_arg;
     return w32_towupper(c) != c;
 }
 

@@ -206,8 +206,9 @@ static uint32_t WINAPI sl_get_hotkey(void *p, uint16_t *key)
     return S_OK;
 }
 
-static uint32_t WINAPI sl_set_hotkey(void *p, uint16_t key)
+static uint32_t WINAPI sl_set_hotkey(void *p, DWORD key_arg)
 {
+    uint16_t key = (uint16_t)key_arg;
     UNUSED(p);
     UNUSED(key);
     return S_OK;

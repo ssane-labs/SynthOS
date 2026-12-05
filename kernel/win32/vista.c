@@ -306,8 +306,9 @@ static BOOL WINAPI GetFileInformationByHandleEx(HANDLE h, int cls, uint8_t *buf,
     return FALSE;
 }
 
-static DWORD WINAPI GetActiveProcessorCount(WORD group)
+static DWORD WINAPI GetActiveProcessorCount(DWORD group_arg)
 {
+    WORD group = (WORD)group_arg;
     UNUSED(group);
     return 1;
 }
@@ -363,8 +364,9 @@ static void *WINAPI AddDllDirectory(const WCHAR *dir)
     return (void *)dir;
 }
 
-static uint64_t WINAPI VerSetConditionMask(uint64_t mask, DWORD type, BYTE cond)
+static uint64_t WINAPI VerSetConditionMask(uint64_t mask, DWORD type, DWORD cond_arg)
 {
+    BYTE cond = (BYTE)cond_arg;
     for (int i = 0; i < 8; i++)
         if (type & (1u << i))
             mask |= (uint64_t)(cond & 7) << (i * 3);

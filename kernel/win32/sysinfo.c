@@ -70,8 +70,9 @@ static BOOL WINAPI GetFirmwareType(DWORD *type)
     return TRUE;
 }
 
-static DWORD WINAPI GetMaximumProcessorCount(WORD group)
+static DWORD WINAPI GetMaximumProcessorCount(DWORD group_arg)
 {
+    WORD group = (WORD)group_arg;
     UNUSED(group);
     return 1;
 }
@@ -449,8 +450,9 @@ static DWORD WINAPI GetThreadDescription(HANDLE thread, WCHAR **text)
     return 0x80004001u;
 }
 
-static BOOL WINAPI SetFileCompletionNotificationModes(HANDLE h, uint8_t flags)
+static BOOL WINAPI SetFileCompletionNotificationModes(HANDLE h, DWORD flags_arg)
 {
+    uint8_t flags = (uint8_t)flags_arg;
     struct w32_object *o = w32_handle_get(h);
     if (o)
         o->skip_port = flags & 1;

@@ -588,8 +588,11 @@ void w32_io_poll(void)
     }
 }
 
+/* the handle closes: like Windows, its outstanding operations end as cancelled, through its event and completion
+   port, so a program that counts them (libuv) sees each one finish */
 void w32_io_drop(HANDLE h)
 {
+    struct w32_object *o = w32_handle_get(h);
     for (struct pending_io **pp = &pending; *pp;) {
         struct pending_io *p = *pp;
         if (p->proc != w32 || p->handle != h) {
@@ -597,6 +600,7 @@ void w32_io_drop(HANDLE h)
             continue;
         }
         *pp = p->next;
+        w32_io_complete(o, p->ov, STATUS_CANCELLED, 0, false);
         kfree(p);
     }
 }

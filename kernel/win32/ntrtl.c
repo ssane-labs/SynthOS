@@ -58,8 +58,10 @@ static void WINAPI RtlInitAnsiString(struct ansi_string *s, const char *text)
     s->buffer = (char *)text;
 }
 
-static DWORD WINAPI RtlAnsiStringToUnicodeString(struct unicode_string *dst, const struct ansi_string *src, BOOL alloc)
+static DWORD WINAPI RtlAnsiStringToUnicodeString(struct unicode_string *dst, const struct ansi_string *src,
+                                                 DWORD alloc_arg)
 {
+    uint8_t alloc = (uint8_t)alloc_arg;
     size_t need = (size_t)src->length * 2;
     if (alloc) {
         dst->buffer = w32_alloc(need + 2);
@@ -82,8 +84,10 @@ static WCHAR fold(WCHAR c, BOOL ci)
     return ci && c >= 'a' && c <= 'z' ? (WCHAR)(c - 32) : c;
 }
 
-static LONG WINAPI RtlCompareUnicodeString(const struct unicode_string *a, const struct unicode_string *b, BOOL ci)
+static LONG WINAPI RtlCompareUnicodeString(const struct unicode_string *a, const struct unicode_string *b,
+                                           DWORD ci_arg)
 {
+    uint8_t ci = (uint8_t)ci_arg;
     size_t n = MIN(a->length, b->length) / 2;
     for (size_t i = 0; i < n; i++) {
         WCHAR x = fold(a->buffer[i], ci), y = fold(b->buffer[i], ci);
@@ -93,8 +97,10 @@ static LONG WINAPI RtlCompareUnicodeString(const struct unicode_string *a, const
     return (LONG)a->length - (LONG)b->length;
 }
 
-static BOOL WINAPI RtlEqualUnicodeString(const struct unicode_string *a, const struct unicode_string *b, BOOL ci)
+static BOOL WINAPI RtlEqualUnicodeString(const struct unicode_string *a, const struct unicode_string *b,
+                                         DWORD ci_arg)
 {
+    uint8_t ci = (uint8_t)ci_arg;
     return a->length == b->length && !RtlCompareUnicodeString(a, b, ci);
 }
 

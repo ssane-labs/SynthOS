@@ -807,8 +807,11 @@ static WORD hls_value(int m1, int m2, int hue)
     return (WORD)((m1 * 255 + 120) / 240);
 }
 
-static DWORD WINAPI ColorHLSToRGB(WORD hue, WORD lum, WORD sat)
+static DWORD WINAPI ColorHLSToRGB(DWORD hue_arg, DWORD lum_arg, DWORD sat_arg)
 {
+    WORD hue = (WORD)hue_arg;
+    WORD lum = (WORD)lum_arg;
+    WORD sat = (WORD)sat_arg;
     if (!sat) {
         DWORD g = (DWORD)(lum * 255 + 120) / 240;
         return g | g << 8 | g << 16;
@@ -917,32 +920,36 @@ static WCHAR *WINAPI StrStrW(const WCHAR *s, const WCHAR *find)
     return NULL;
 }
 
-static WCHAR *WINAPI StrChrW(const WCHAR *s, WCHAR c)
+static WCHAR *WINAPI StrChrW(const WCHAR *s, DWORD c_arg)
 {
+    WCHAR c = (WCHAR)c_arg;
     for (; s && *s; s++)
         if (*s == c)
             return (WCHAR *)s;
     return NULL;
 }
 
-static WCHAR *WINAPI StrChrIW(const WCHAR *s, WCHAR c)
+static WCHAR *WINAPI StrChrIW(const WCHAR *s, DWORD c_arg)
 {
+    WCHAR c = (WCHAR)c_arg;
     for (; s && *s; s++)
         if (lower(*s) == lower(c))
             return (WCHAR *)s;
     return NULL;
 }
 
-static char *WINAPI StrChrA(const char *s, WORD c)
+static char *WINAPI StrChrA(const char *s, DWORD c_arg)
 {
+    WORD c = (WORD)c_arg;
     for (; s && *s; s++)
         if ((uint8_t)*s == c)
             return (char *)s;
     return NULL;
 }
 
-static WCHAR *WINAPI StrRChrW(const WCHAR *s, const WCHAR *end, WCHAR c)
+static WCHAR *WINAPI StrRChrW(const WCHAR *s, const WCHAR *end, DWORD c_arg)
 {
+    WCHAR c = (WCHAR)c_arg;
     const WCHAR *found = NULL;
     for (; s && *s && (!end || s < end); s++)
         if (*s == c)
@@ -950,8 +957,9 @@ static WCHAR *WINAPI StrRChrW(const WCHAR *s, const WCHAR *end, WCHAR c)
     return (WCHAR *)found;
 }
 
-static char *WINAPI StrRChrA(const char *s, const char *end, WORD c)
+static char *WINAPI StrRChrA(const char *s, const char *end, DWORD c_arg)
 {
+    WORD c = (WORD)c_arg;
     const char *found = NULL;
     for (; s && *s && (!end || s < end); s++)
         if ((uint8_t)*s == c)
@@ -1099,8 +1107,9 @@ static BOOL WINAPI StrTrimA(char *s, const char *chars)
     return TRUE;
 }
 
-static char *WINAPI StrChrIA(const char *s, WORD c)
+static char *WINAPI StrChrIA(const char *s, DWORD c_arg)
 {
+    WORD c = (WORD)c_arg;
     for (; s && *s; s++)
         if (lower_a(*s) == lower_a((char)c))
             return (char *)s;
@@ -1388,8 +1397,9 @@ static WCHAR *WINAPI StrFormatKBSizeW(uint64_t bytes, WCHAR *out, UINT cap)
 
 enum { GCT_LFNCHAR = 1, GCT_SHORTCHAR = 2, GCT_WILD = 4, GCT_SEPARATOR = 8 };
 
-static UINT WINAPI PathGetCharTypeW(WCHAR c)
+static UINT WINAPI PathGetCharTypeW(DWORD c_arg)
 {
+    WCHAR c = (WCHAR)c_arg;
     if (c < 32 || c == '"' || c == '<' || c == '>' || c == '|')
         return 0;
     if (c == '*' || c == '?')

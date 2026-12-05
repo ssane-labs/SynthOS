@@ -2,6 +2,10 @@
 are: a pointer to a pointer, to a size_t or to a long (4 bytes in x32, 8 in the kernel). Such a function needs a
 shim in arch/x86/64/w32abi.c and a line in arch/x86/64/x32.syms.
 
+Also fails when a WINAPI function takes a parameter narrower than 4 bytes (BYTE, WORD, WCHAR, BOOLEAN...) by value:
+a program's call arrives as 4 bytes whose high ones it need not clear, and x32 code takes them as already cleared.
+Such a parameter is taken as a DWORD and narrowed in the body.
+
 usage: x32abicheck.py   (run from the top of the tree)"""
 import glob
 import re
@@ -29,10 +33,28 @@ def prototypes():
     return found
 
 
+NARROW = re.compile(r"^(const\s+)?(uint8_t|int8_t|BYTE|BOOLEAN|UCHAR|char|WORD|uint16_t|int16_t|short|WCHAR|bool|"
+                    r"unsigned char|unsigned short|USHORT)\s+[A-Za-z_][A-Za-z0-9_]*$")
+WINAPI_DEF = re.compile(r"\bWINAPI\s+\(?\s*\*?\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*\{")
+
+
+def narrow_params():
+    errors = []
+    for path in sorted(glob.glob("kernel/win32/**/*.c", recursive=True)):
+        text = open(path, encoding="utf-8", errors="replace").read()
+        for m in WINAPI_DEF.finditer(text):
+            for p in m.group(2).split(","):
+                if NARROW.match(" ".join(p.split())):
+                    line = text.count("\n", 0, m.start()) + 1
+                    errors.append(f"{path}:{line}: {m.group(1)} takes '{p.strip()}': take a DWORD and narrow it in "
+                                  "the body (x32 code trusts the high bytes a program leaves set)")
+    return errors
+
+
 def main():
     shims = {line.split()[0] for line in open("arch/x86/64/x32.syms") if line.strip()}
     risky = prototypes()
-    errors = []
+    errors = narrow_params()
     for path in sorted(glob.glob("kernel/win32/**/*.[ch]", recursive=True)):
         text = re.sub(r"/\*.*?\*/", " ", open(path, encoding="utf-8", errors="replace").read(), flags=re.S)
         for name in risky:

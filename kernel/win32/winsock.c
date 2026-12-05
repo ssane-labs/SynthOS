@@ -264,8 +264,9 @@ static void sock_addr(const struct wsock *w, struct sockaddr_in *out, int *len, 
         fill_addr(out, len, ip, port);
 }
 
-static int WINAPI WSAStartup(WORD version, uint8_t *data)
+static int WINAPI WSAStartup(DWORD version_arg, uint8_t *data)
 {
+    WORD version = (WORD)version_arg;
     if (data) {
         memset(data, 0, 400);
         WORD v = (WORD)((version & 0xff) > 2 ? 0x0202 : version);
@@ -852,8 +853,9 @@ static uint32_t WINAPI ws_htonl(uint32_t v)
     return net_htonl(v);
 }
 
-static uint16_t WINAPI ws_htons(uint16_t v)
+static uint16_t WINAPI ws_htons(DWORD v_arg)
 {
+    uint16_t v = (uint16_t)v_arg;
     return net_htons(v);
 }
 
@@ -906,6 +908,19 @@ static int WINAPI gethostname(char *out, int len)
     if (len < 8)
         return fail(E_INVAL);
     str_copy(out, "synthos", (size_t)len);
+    return 0;
+}
+
+static int WINAPI GetHostNameW(WCHAR *out, int len)
+{
+    char name[16];
+    if (gethostname(name, sizeof(name)) != 0)
+        return -1;
+    if (len <= (int)strlen(name))
+        return fail(E_INVAL);
+    for (int i = 0;; i++)
+        if (!(out[i] = (WCHAR)name[i]))
+            break;
     return 0;
 }
 
@@ -1950,7 +1965,7 @@ static const struct w32_export winsock_exports[] = {
     W32_FN(getsockname),    W32_FN(getpeername),      W32_FN(select),          W32_FN(__WSAFDIsSet),
     W32_FN(WSAPoll),        W32_AS("htonl", ws_htonl), W32_AS("ntohl", ws_htonl), W32_AS("htons", ws_htons),
     W32_AS("ntohs", ws_htons), W32_FN(inet_addr),     W32_FN(inet_ntoa),       W32_FN(inet_pton),
-    W32_FN(inet_ntop),      W32_FN(gethostname),      W32_FN(gethostbyname),   W32_FN(gethostbyaddr),
+    W32_FN(inet_ntop),      W32_FN(gethostname),      W32_FN(GetHostNameW), W32_FN(gethostbyname),   W32_FN(gethostbyaddr),
     W32_FN(getaddrinfo),    W32_FN(freeaddrinfo),     W32_FN(GetAddrInfoW),    W32_FN(FreeAddrInfoW),
     W32_FN(getservbyname),  W32_FN(WSASend),          W32_FN(WSARecv),
     W32_FN(WSACreateEvent),

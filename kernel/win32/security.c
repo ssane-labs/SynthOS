@@ -36,9 +36,11 @@ static void *local_alloc(SIZE_T n)
     return fn ? fn(0x40, n) : NULL;
 }
 
-static BOOL WINAPI AllocateAndInitializeSid(const uint8_t *authority, uint8_t count, DWORD s0, DWORD s1, DWORD s2,
-                                            DWORD s3, DWORD s4, DWORD s5, DWORD s6, DWORD s7, struct sid **out)
+static BOOL WINAPI AllocateAndInitializeSid(const uint8_t *authority, DWORD count_arg, DWORD s0, DWORD s1,
+                                            DWORD s2, DWORD s3, DWORD s4, DWORD s5, DWORD s6, DWORD s7,
+                                            struct sid **out)
 {
+    uint8_t count = (uint8_t)count_arg;
     if (!authority || !out || count > 8) {
         w32_set_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -687,13 +689,15 @@ static uint8_t *WINAPI GetSidIdentifierAuthority(struct sid *s)
     return s->authority;
 }
 
-static DWORD WINAPI GetSidLengthRequired(uint8_t count)
+static DWORD WINAPI GetSidLengthRequired(DWORD count_arg)
 {
+    uint8_t count = (uint8_t)count_arg;
     return 8u + 4u * count;
 }
 
-static BOOL WINAPI InitializeSid(struct sid *s, const uint8_t *authority, uint8_t count)
+static BOOL WINAPI InitializeSid(struct sid *s, const uint8_t *authority, DWORD count_arg)
 {
+    uint8_t count = (uint8_t)count_arg;
     if (!s || !authority || count > 15)
         return FALSE;
     s->revision = 1;
@@ -1072,9 +1076,10 @@ static ULONG WINAPI QueryAllTracesW(void **props, ULONG count, ULONG *sessions)
     return 0;
 }
 
-static ULONG WINAPI EnableTraceEx2(uint64_t handle, const void *guid, ULONG control, uint8_t level, uint64_t any,
-                                   uint64_t all, ULONG timeout, void *params)
+static ULONG WINAPI EnableTraceEx2(uint64_t handle, const void *guid, ULONG control, DWORD level_arg,
+                                   uint64_t any, uint64_t all, ULONG timeout, void *params)
 {
+    uint8_t level = (uint8_t)level_arg;
     UNUSED(handle);
     UNUSED(guid);
     UNUSED(control);

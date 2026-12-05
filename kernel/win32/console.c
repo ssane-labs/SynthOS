@@ -163,8 +163,9 @@ static BOOL WINAPI ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *read, void
     return TRUE;
 }
 
-static BOOL WINAPI SetConsoleTextAttribute(HANDLE h, WORD attr)
+static BOOL WINAPI SetConsoleTextAttribute(HANDLE h, DWORD attr_arg)
 {
+    WORD attr = (WORD)attr_arg;
     UNUSED(h);
     w32->console_attr = (uint8_t)attr;
     return TRUE;
@@ -246,23 +247,26 @@ static void fill_cells(DWORD packed, DWORD len, int ch, int attr, DWORD *written
         *written = done;
 }
 
-static BOOL WINAPI FillConsoleOutputCharacterA(HANDLE h, char ch, DWORD len, DWORD at, DWORD *written)
+static BOOL WINAPI FillConsoleOutputCharacterA(HANDLE h, DWORD ch_arg, DWORD len, DWORD at, DWORD *written)
 {
+    char ch = (char)ch_arg;
     if (!require(h, true))
         return FALSE;
     fill_cells(at, len, (uint8_t)ch, -1, written);
     return TRUE;
 }
 
-static BOOL WINAPI FillConsoleOutputCharacterW(HANDLE h, WCHAR ch, DWORD len, DWORD at, DWORD *written)
+static BOOL WINAPI FillConsoleOutputCharacterW(HANDLE h, DWORD ch_arg, DWORD len, DWORD at, DWORD *written)
 {
+    WCHAR ch = (WCHAR)ch_arg;
     char c;
     w32_wide_to_cp(&ch, 1, &c, 1, 1);
     return FillConsoleOutputCharacterA(h, c, len, at, written);
 }
 
-static BOOL WINAPI FillConsoleOutputAttribute(HANDLE h, WORD attr, DWORD len, DWORD at, DWORD *written)
+static BOOL WINAPI FillConsoleOutputAttribute(HANDLE h, DWORD attr_arg, DWORD len, DWORD at, DWORD *written)
 {
+    WORD attr = (WORD)attr_arg;
     if (!require(h, true))
         return FALSE;
     fill_cells(at, len, -1, (uint8_t)attr, written);

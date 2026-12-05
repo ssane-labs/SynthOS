@@ -231,8 +231,10 @@ static BOOL WINAPI QueryThreadCycleTime(HANDLE thread, uint64_t *cycles)
     return TRUE;
 }
 
-static BOOL WINAPI copy_memory(HANDLE process, void *a, const void *b, SIZE_T n, SIZE_T *done, bool write)
+static BOOL WINAPI copy_memory(HANDLE process, void *a, const void *b, SIZE_T n, SIZE_T *done,
+                               DWORD write_arg)
 {
+    bool write = (bool)write_arg;
     struct w32_process *p = w32_process_of(process);
     if (!p) {
         w32_set_error(ERROR_INVALID_HANDLE);

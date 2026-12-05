@@ -13,7 +13,9 @@
 
 #ifdef __x86_64__
 /* on the 64-bit kernel this is x32 code (4-byte pointers, as 32-bit programs have them); their calls reach these
-   functions through a gate that turns stack arguments into register ones */
+   functions through a gate that turns stack arguments into register ones. x32 code takes a BYTE or WORD argument as
+   cleared above its size, which a program's call need not do, so such parameters are DWORDs narrowed in the body
+   (tools/x32abicheck.py checks it). */
 #define GPTR
 #define WINAPI
 #define WINAPIV

@@ -145,8 +145,9 @@ static void WINAPI PathRemoveArgsW(WCHAR *path)
 }
 
 /* GetFileTitle: the name without its folder; returns the size needed when the buffer is short */
-static short WINAPI GetFileTitleA(const char *file, char *buf, WORD cap)
+static short WINAPI GetFileTitleA(const char *file, char *buf, DWORD cap_arg)
 {
+    WORD cap = (WORD)cap_arg;
     if (!file)
         return -1;
     const char *name = file;
