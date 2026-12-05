@@ -391,11 +391,18 @@ static BOOL WINAPI GetComputerNameExW(int format, WCHAR *buf, DWORD *size)
 
 static DWORD WINAPI GetLogicalDriveStringsW(DWORD len, WCHAR *buf)
 {
-    static const WCHAR drives[] = {'C', ':', '\\', 0, 0};
-    if (len < ARRAY_SIZE(drives))
-        return ARRAY_SIZE(drives);
-    memcpy(buf, drives, sizeof(drives));
-    return ARRAY_SIZE(drives) - 1;
+    DWORD mask = w32_drive_mask(), n = 0;
+    for (int k = 0; k < 26; k++)
+        n += (mask >> k & 1) * 4;
+    if (len < n + 1 || !buf)
+        return n + 1;
+    for (int k = 0, at = 0; k < 26; k++)
+        if (mask >> k & 1) {
+            buf[at] = (WCHAR)('A' + k), buf[at + 1] = ':', buf[at + 2] = '\\', buf[at + 3] = 0;
+            at += 4;
+        }
+    buf[n] = 0;
+    return n;
 }
 
 static BOOL WINAPI GetVolumePathNameW(const WCHAR *path, WCHAR *out, DWORD len)

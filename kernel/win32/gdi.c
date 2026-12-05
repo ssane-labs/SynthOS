@@ -444,6 +444,13 @@ COLORREF w32_dc_text_color(HANDLE h)
     return d ? d->s.text : 0;
 }
 
+void w32_dc_set_text_color(HANDLE h, COLORREF color)
+{
+    struct w32_dc *d = dc_of(h);
+    if (d)
+        d->s.text = color;
+}
+
 static uint32_t brush_color(struct w32_dc *d, struct gdi_obj *b, bool *none)
 {
     *none = !b || b->style == BS_NULL;

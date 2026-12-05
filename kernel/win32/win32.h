@@ -564,6 +564,7 @@ int w32_stdcall_words(const char *name); /* argsizes.c: stack words of a known s
 bool w32_handle_close(HANDLE h);
 
 int w32_path(const char *win, char *out, size_t cap);
+DWORD w32_drive_mask(void);
 void w32_path_to_win(const char *vfs_path, char *out, size_t cap);
 
 int w32_acp(void);

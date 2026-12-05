@@ -114,13 +114,17 @@ bool w32_ctl_begin(struct w32_window *w, struct paint_ctx *p, UINT color_msg)
     p->r = (struct rect){ox, oy, w->rect.w, w->rect.h};
     p->custom_text = false;
     if (w->parent && color_msg) {
+        /* an unset colour stays the sentinel: black set by the program is a colour too */
+        w32_dc_set_text_color(p->dc, 0xff000000u);
         HANDLE brush = (HANDLE)w32_send(w->parent, color_msg, (WPARAM)p->dc, (LPARAM)w);
         if (brush && color_msg == WM_CTLCOLORSTATIC) {
             RECT r = {0, 0, w->rect.w, w->rect.h};
             w32_fill_brush(p->dc, &r, brush);
         }
         p->text = w32_dc_text_color(p->dc);
-        p->custom_text = p->text != 0;
+        p->custom_text = p->text != 0xff000000u;
+        if (!p->custom_text)
+            w32_dc_set_text_color(p->dc, p->text = 0);
     }
     return true;
 }

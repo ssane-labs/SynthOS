@@ -1313,27 +1313,55 @@ static UINT WINAPI GetSystemWow64DirectoryW(LPWSTR buf, UINT size)
     return to_wide_buffer("C:\\Windows\\SysWOW64", buf, size);
 }
 
+/* C: is the system's tree; another letter is a drive when /mnt/<letter> is there (as winpath maps it) */
+DWORD w32_drive_mask(void)
+{
+    DWORD mask = 1u << 2;
+    char path[8] = "/mnt/d";
+    for (int k = 3; k < 25; k++) {
+        path[5] = (char)('a' + k);
+        if (vfs_is_dir(path))
+            mask |= 1u << k;
+    }
+    return mask;
+}
+
+static UINT drive_type(int letter)
+{
+    letter = to_upper(letter);
+    return letter >= 'A' && letter <= 'Z' && (w32_drive_mask() >> (letter - 'A') & 1) ? 3 : 1;
+}
+
 static UINT WINAPI GetDriveTypeA(LPCSTR root)
 {
-    return !root || to_upper((uint8_t)root[0]) == 'C' || root[0] == '\\' ? 3 : 1;
+    return !root || root[0] == '\\' ? 3 : drive_type((uint8_t)root[0]);
 }
 
 static UINT WINAPI GetDriveTypeW(LPCWSTR root)
 {
-    return !root || root[0] == 'C' || root[0] == 'c' || root[0] == '\\' ? 3 : 1;
+    return !root || root[0] == '\\' ? 3 : root[0] < 128 ? drive_type(root[0]) : 1;
 }
 
 static DWORD WINAPI GetLogicalDrives(void)
 {
-    return 1u << 2;
+    return w32_drive_mask();
 }
 
 static DWORD WINAPI GetLogicalDriveStringsA(DWORD size, LPSTR buf)
 {
-    if (size < 5)
-        return 5;
-    memcpy(buf, "C:\\\0", 5);
-    return 4;
+    DWORD mask = w32_drive_mask(), n = 0;
+    for (int k = 0; k < 26; k++)
+        n += (mask >> k & 1) * 4;
+    if (size < n + 1 || !buf)
+        return n + 1;
+    for (int k = 0, at = 0; k < 26; k++)
+        if (mask >> k & 1) {
+            memcpy(buf + at, "C:\\", 4);
+            buf[at] = (char)('A' + k);
+            at += 4;
+        }
+    buf[n] = 0;
+    return n;
 }
 
 static void disk_space(uint64_t *total, uint64_t *free)

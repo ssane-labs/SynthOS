@@ -236,14 +236,9 @@ static bool key_equal(const WCHAR *k, const WCHAR *part, size_t n)
     return k[n] == 0;
 }
 
-static BOOL WINAPI VerQueryValueW(const void *block, LPCWSTR sub, void **out, UINT *len)
+/* the node a path of keys ("\\StringFileInfo\\040904B0\\FileVersion") leads to, or NULL */
+static const uint8_t *ver_node(const void *block, LPCWSTR sub)
 {
-    if (out)
-        *out = NULL;
-    if (len)
-        *len = 0;
-    if (!block || !sub)
-        return FALSE;
     const uint8_t *node = block;
     while (*sub) {
         while (*sub == '\\')
@@ -269,15 +264,77 @@ static BOOL WINAPI VerQueryValueW(const void *block, LPCWSTR sub, void **out, UI
             child = (const uint8_t *)ALIGN_UP((uintptr_t)(child + *(const uint16_t *)child), 4u);
         }
         if (!found)
-            return FALSE;
+            return NULL;
         node = found;
         sub += n;
     }
+    return *(const uint16_t *)(node + 2) ? node : NULL;
+}
+
+static BOOL WINAPI VerQueryValueW(const void *block, LPCWSTR sub, void **out, UINT *len)
+{
+    if (out)
+        *out = NULL;
+    if (len)
+        *len = 0;
+    const uint8_t *node = block && sub ? ver_node(block, sub) : NULL;
+    if (!node)
+        return FALSE;
+    const WCHAR *key;
+    if (out)
+        *out = (void *)node_value(node, &key);
+    if (len)
+        *len = *(const uint16_t *)(node + 2);
+    return TRUE;
+}
+
+/* The ANSI calls take an ANSI path and give room after the block for the ANSI copies of its strings, which
+   VerQueryValueA writes there (at half the offset of the UTF-16 value, so no two overlap) when the marker
+   says the room is there. */
+#define ANSI_ROOM 0x494e5341u /* "ANSI" */
+
+static DWORD WINAPI GetFileVersionInfoSizeA(const char *path, DWORD *handle)
+{
+    WCHAR *w = path ? w32_widen(path) : NULL;
+    DWORD n = w ? GetFileVersionInfoSizeW(w, handle) : 0;
+    w32_free(w);
+    return n ? n * 2 + 4 : 0;
+}
+
+static BOOL WINAPI GetFileVersionInfoA(const char *path, DWORD handle, DWORD len, void *data)
+{
+    WCHAR *w = path ? w32_widen(path) : NULL;
+    BOOL ok = w && GetFileVersionInfoW(w, handle, len, data);
+    w32_free(w);
+    if (ok) {
+        uint32_t n = *(const uint16_t *)data, mark = ANSI_ROOM;
+        if (len >= n * 2 + 4)
+            memcpy((uint8_t *)data + n, &mark, 4);
+    }
+    return ok;
+}
+
+static BOOL WINAPI VerQueryValueA(const void *block, const char *sub, void **out, UINT *len)
+{
+    if (out)
+        *out = NULL;
+    if (len)
+        *len = 0;
+    WCHAR *w = block && sub ? w32_widen(sub) : NULL;
+    const uint8_t *node = w ? ver_node(block, w) : NULL, *b = block;
+    w32_free(w);
+    if (!node)
+        return FALSE;
     const WCHAR *key;
     const uint8_t *value = node_value(node, &key);
-    uint16_t vlen = *(const uint16_t *)(node + 2);
-    if (!vlen)
-        return FALSE;
+    uint32_t n = *(const uint16_t *)b, mark, vlen = *(const uint16_t *)(node + 2);
+    memcpy(&mark, b + n, 4);
+    if (*(const uint16_t *)(node + 4) == 1 && mark == ANSI_ROOM) { /* text: its ANSI copy */
+        char *a = (char *)b + n + 4 + (value - b) / 2;
+        size_t k = w32_wide_to_cp((const WCHAR *)value, (int)vlen, a, vlen, w32_acp());
+        a[MIN(k, (size_t)vlen - 1)] = 0;
+        value = (const uint8_t *)a;
+    }
     if (out)
         *out = (void *)value;
     if (len)
@@ -286,10 +343,14 @@ static BOOL WINAPI VerQueryValueW(const void *block, LPCWSTR sub, void **out, UI
 }
 
 static const struct w32_export version_exports[] = {
-    W32_FN(GetFileVersionInfoSizeW), W32_AS("GetFileVersionInfoSizeA", GetFileVersionInfoSizeW),
-    W32_FN(GetFileVersionInfoW),     W32_AS("GetFileVersionInfoA", GetFileVersionInfoW),
-    W32_FN(GetFileVersionInfoSizeExW), W32_FN(GetFileVersionInfoExW),
-    W32_FN(VerQueryValueW),          W32_AS("VerQueryValueA", VerQueryValueW),
+    W32_FN(GetFileVersionInfoSizeW),
+    W32_FN(GetFileVersionInfoSizeA),
+    W32_FN(GetFileVersionInfoW),
+    W32_FN(GetFileVersionInfoA),
+    W32_FN(GetFileVersionInfoSizeExW),
+    W32_FN(GetFileVersionInfoExW),
+    W32_FN(VerQueryValueW),
+    W32_FN(VerQueryValueA),
 };
 
 struct cert_context {
@@ -843,6 +904,7 @@ static uint32_t WINAPI not_supported3(uint32_t a, uint32_t b, uint32_t c)
     return ERROR_NOT_SUPPORTED;
 }
 
+#ifndef SYNTH_X32
 static uint32_t WINAPI not_supported5(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e)
 {
     UNUSED(a);
@@ -852,6 +914,7 @@ static uint32_t WINAPI not_supported5(uint32_t a, uint32_t b, uint32_t c, uint32
     UNUSED(e);
     return ERROR_NOT_SUPPORTED;
 }
+#endif
 
 static DWORD WINAPI NotifyAddrChange(HANDLE *handle, void *overlapped)
 {
@@ -880,9 +943,11 @@ static const struct w32_export iphlpapi_exports[] = {
     W32_AS("GetIfTable2Ex", not_supported2),
     W32_AS("GetIfTable2", not_supported1),
     W32_AS("ConvertInterfaceLuidToNameW", not_supported3),
+#ifndef SYNTH_X32 /* adapters.c answers these in the 64-bit kernel */
     W32_AS("GetAdaptersAddresses", not_supported5),
     W32_AS("GetAdaptersInfo", not_supported2),
     W32_AS("GetNetworkParams", not_supported2),
+#endif
     W32_AS("GetBestInterface", not_supported2),
 };
 

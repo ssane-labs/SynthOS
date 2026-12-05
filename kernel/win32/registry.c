@@ -403,6 +403,50 @@ static void set_dword(struct reg_key *k, const char *name, uint32_t v)
         set_value(k, name, REG_DWORD, &v, 4);
 }
 
+static void cpuid_leaf(uint32_t leaf, uint32_t r[4])
+{
+    __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(0));
+}
+
+/* HARDWARE\DESCRIPTION\System\CentralProcessor\N: the name, vendor, family and clock tools show for each
+ * processor */
+static void seed_processors(struct reg_key *m)
+{
+    uint32_t r[4];
+    char vendor[13], id[64], key[64];
+    cpuid_leaf(0, r);
+    memcpy(vendor, &r[1], 4);
+    memcpy(vendor + 4, &r[3], 4);
+    memcpy(vendor + 8, &r[2], 4);
+    vendor[12] = 0;
+    cpuid_leaf(1, r);
+    uint32_t family = r[0] >> 8 & 15, model = r[0] >> 4 & 15;
+    if (family == 15)
+        family += r[0] >> 20 & 0xff;
+    if (family >= 6)
+        model |= (r[0] >> 16 & 15) << 4;
+    ksnprintf(id, sizeof(id), "Intel64 Family %u Model %u Stepping %u", family, model, r[0] & 15);
+    const char *name = hal_machine(), *at = strstr(name, "@ ");
+    uint32_t mhz = at ? (uint32_t)(str_to_long(at + 2, NULL, 10) * 1000) : 2000;
+    if (at && strchr(at, '.'))
+        mhz += (uint32_t)str_to_long(strchr(at, '.') + 1, NULL, 10) * 10;
+    for (int i = 0; i < MAX(hal_cpu_count(), 1); i++) {
+        ksnprintf(key, sizeof(key), "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\%d", i);
+        struct reg_key *k = walk(m, key, true, NULL);
+        if (!k)
+            continue;
+        set_string(k, "ProcessorNameString", REG_SZ, name, false);
+        set_string(k, "VendorIdentifier", REG_SZ, vendor, false);
+        set_string(k, "Identifier", REG_SZ, id, false);
+        set_dword(k, "~MHz", mhz);
+    }
+    struct reg_key *bios = walk(m, "HARDWARE\\DESCRIPTION\\System\\BIOS", true, NULL);
+    if (bios) {
+        set_string(bios, "SystemManufacturer", REG_SZ, "SynthOS", true);
+        set_string(bios, "SystemProductName", REG_SZ, "SynthOS PC", true);
+    }
+}
+
 /* what a fresh Windows 10 has and programs look for; missing values come back on every start */
 static void seed_machine(struct reg_key *m)
 {
@@ -454,6 +498,7 @@ static void seed_machine(struct reg_key *m)
     walk(m, "SOFTWARE\\RegisteredApplications", true, NULL);
     walk(m, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", true, NULL);
     walk(m, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths", true, NULL);
+    seed_processors(m);
     struct reg_key *env = walk(m, "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", true, NULL);
     if (env) {
         set_string(env, "OS", REG_SZ, "Windows_NT", true);

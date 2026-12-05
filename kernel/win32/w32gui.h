@@ -300,6 +300,7 @@ const struct ui_font *w32_pick_font(int height, int weight, const char *face, in
 uint32_t w32_stream_call(void *stream, int slot, const void *buf, uint32_t n, uint32_t *done);
 HANDLE w32_dc_font(HANDLE dc);
 COLORREF w32_dc_text_color(HANDLE dc);
+void w32_dc_set_text_color(HANDLE dc, COLORREF color);
 
 struct w32_paint {
     HANDLE dc;
