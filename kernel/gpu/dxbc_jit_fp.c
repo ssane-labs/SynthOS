@@ -1,8 +1,10 @@
-/* Compiles straight runs of DXBC arithmetic to x86-64 code (SSE2). The interpreter (dxbc_fp.c) keeps branches, loops,
-   textures and memory; when it reaches the start of a compiled run it calls the run's code, which does, lane after
-   lane, what the interpreter would: the same registers in the same layout ([register][lane][component]), the same
-   operations in the same order, so the results are the same bits. An instruction this compiler does not know ends
-   the run; a shader without such runs is left to the interpreter. */
+/* Compiles runs of DXBC arithmetic to x86-64 code (SSE2), with the branches and loops that lie whole inside a run
+   (if, else, endif, loop, break, breakc, continue, continuec, endloop). The interpreter (dxbc_fp.c) keeps textures,
+   memory, switch, discard and returns; when it reaches the start of a compiled run it calls the run's code, which
+   does, lane after lane, what the interpreter would: the same registers in the same layout
+   ([register][lane][component]), the same operations in the same order, so the results are the same bits. Each lane
+   takes its own branches; a loop gives up after LOOP_LIMIT turns of a lane, as if it broke. An instruction this
+   compiler does not know ends the run; a shader without such runs is left to the interpreter. */
 
 #if defined(__x86_64__) || defined(RS_HOST)
 
@@ -33,12 +35,24 @@ enum {
     D_IMM = 64 + 512,
 };
 
+#define LOOP_LIMIT (1u << 22) /* the interpreter's limit of steps */
+
+/* an open if or loop of the lane being written: where its jumps go */
+struct ctl {
+    bool loop;
+    size_t top;   /* loop: its first instruction */
+    size_t skip;  /* if: the jump past the then part (else: past the else part); 0 none */
+    size_t exits; /* loop: the breaks to patch, a chain through their displacements (site + 1; 0 none) */
+};
+
 struct emit {
     uint8_t *code;
     size_t at, cap;
     uint32_t *data;
     size_t data_at, data_cap; /* in bytes, past D_IMM */
     bool full;
+    struct ctl ctl[64];
+    int nctl;
 };
 
 static void b(struct emit *e, uint8_t v)
@@ -119,6 +133,53 @@ static void patch(struct emit *e, size_t where)
         uint32_t rel = (uint32_t)(e->at - (where + 4));
         for (int i = 0; i < 4; i++)
             e->code[where + i] = (uint8_t)(rel >> (8 * i));
+    }
+}
+
+/* a jump (0xe9) or conditional jump (0x0f, cc) to a place already written */
+static void jump_back(struct emit *e, uint8_t cc, size_t to)
+{
+    if (cc)
+        b(e, 0x0f), b(e, cc);
+    else
+        b(e, 0xe9);
+    d32(e, (uint32_t)((int64_t)to - (int64_t)(e->at + 4)));
+}
+
+/* a jump forward, its displacement to patch later: where that is */
+static size_t jump_fwd(struct emit *e, uint8_t cc)
+{
+    if (cc)
+        b(e, 0x0f), b(e, cc);
+    else
+        b(e, 0xe9);
+    size_t at = e->at;
+    d32(e, 0);
+    return at;
+}
+
+/* a break: chained to the loop's others through the displacement until the loop's end is known */
+static void jump_exit(struct emit *e, uint8_t cc, struct ctl *c)
+{
+    if (cc)
+        b(e, 0x0f), b(e, cc);
+    else
+        b(e, 0xe9);
+    size_t at = e->at;
+    d32(e, (uint32_t)c->exits);
+    c->exits = at + 1;
+}
+
+static void patch_exits(struct emit *e, size_t chain)
+{
+    while (chain) {
+        size_t at = chain - 1;
+        if (!e->code || at + 4 > e->cap)
+            return; /* the first pass only counts */
+        size_t next = (size_t)e->code[at] | (size_t)e->code[at + 1] << 8 | (size_t)e->code[at + 2] << 16 |
+                      (size_t)e->code[at + 3] << 24;
+        patch(e, at);
+        chain = next;
     }
 }
 
@@ -226,8 +287,22 @@ static int sources(int op)
     return native(op) ? native(op) : helped(op);
 }
 
+static bool control(int op)
+{
+    return op == OP_IF || op == OP_ELSE || op == OP_ENDIF || op == OP_LOOP || op == OP_ENDLOOP || op == OP_BREAK ||
+           op == OP_BREAKC || op == OP_CONTINUE || op == OP_CONTINUEC;
+}
+
+/* tests one component of a source: if, breakc, continuec */
+static bool conditional(int op)
+{
+    return op == OP_IF || op == OP_BREAKC || op == OP_CONTINUEC;
+}
+
 static bool compilable(const struct dxbc_shader *sh, const struct dxbc_ins *in)
 {
+    if (control(in->op))
+        return conditional(in->op) ? in->nops >= 1 && src_ok(sh, &in->o[0]) : true;
     int n = sources(in->op);
     if (!n || !how(in) || in->nops != n + 1 || !dst_ok(sh, &in->o[0]))
         return false;
@@ -364,9 +439,76 @@ static void call_alu(struct emit *e, int op, int nsrc)
     b(e, 0x48), b(e, 0x83), b(e, 0xc4), b(e, 72); /* add rsp, 72 */
 }
 
+/* the lane's condition in eax and tested: the jump that leaves when it fails (if) or holds (breakc, continuec) */
+static uint8_t test_lane(struct emit *e, const struct dxbc_ins *in, int lane, bool when_true)
+{
+    load_src(e, &in->o[0], lane, true, 0);
+    b(e, 0x66), b(e, 0x0f), b(e, 0x7e), b(e, 0xc0); /* movd eax, xmm0 */
+    b(e, 0x85), b(e, 0xc0);                         /* test eax, eax */
+    bool jump_if_zero = in->test_nz ? !when_true : when_true;
+    return jump_if_zero ? 0x84 : 0x85; /* jz, jnz */
+}
+
+static struct ctl *inner_loop(struct emit *e)
+{
+    for (int k = e->nctl - 1; k >= 0; k--)
+        if (e->ctl[k].loop)
+            return &e->ctl[k];
+    return NULL;
+}
+
+static void ctl_lane(struct emit *e, const struct dxbc_ins *in, int lane)
+{
+    struct ctl *c = e->nctl ? &e->ctl[e->nctl - 1] : NULL, *l = inner_loop(e);
+    switch (in->op) {
+    case OP_IF:
+        if (e->nctl == 64) {
+            e->full = true;
+            return;
+        }
+        e->ctl[e->nctl++] = (struct ctl){false, 0, jump_fwd(e, test_lane(e, in, lane, false)), 0};
+        return;
+    case OP_ELSE: {
+        size_t past = jump_fwd(e, 0);
+        patch(e, c->skip);
+        c->skip = past;
+        return;
+    }
+    case OP_ENDIF:
+        patch(e, c->skip);
+        e->nctl--;
+        return;
+    case OP_LOOP: /* a turn counter of its own on the stack, 16 bytes to keep calls aligned */
+        if (e->nctl == 64) {
+            e->full = true;
+            return;
+        }
+        b(e, 0x48), b(e, 0x83), b(e, 0xec), b(e, 16);                      /* sub rsp, 16 */
+        b(e, 0xc7), b(e, 0x04), b(e, 0x24), d32(e, 0);                    /* mov dword [rsp], 0 */
+        e->ctl[e->nctl++] = (struct ctl){true, e->at, 0, 0};
+        b(e, 0x83), b(e, 0x04), b(e, 0x24), b(e, 1);                       /* add dword [rsp], 1 */
+        b(e, 0x81), b(e, 0x3c), b(e, 0x24), d32(e, LOOP_LIMIT);           /* cmp dword [rsp], limit */
+        jump_exit(e, 0x87, &e->ctl[e->nctl - 1]);                         /* ja: out */
+        return;
+    case OP_ENDLOOP:
+        jump_back(e, 0, c->top);
+        patch_exits(e, c->exits);
+        b(e, 0x48), b(e, 0x83), b(e, 0xc4), b(e, 16); /* add rsp, 16 */
+        e->nctl--;
+        return;
+    case OP_BREAK: jump_exit(e, 0, l); return;
+    case OP_BREAKC: jump_exit(e, test_lane(e, in, lane, true), l); return;
+    case OP_CONTINUE: jump_back(e, 0, l->top); return;
+    case OP_CONTINUEC: jump_back(e, test_lane(e, in, lane, true), l->top); return;
+    default: return;
+    }
+}
+
 static void ins_lane(struct emit *e, const struct dxbc_ins *in, int lane)
 {
     int op = in->op, n = sources(op);
+    if (control(op))
+        return ctl_lane(e, in, lane);
     if (in->o[0].type == T_NULL)
         return;
     bool integer = dxbc_int_op(op), sse = how(in) == 1;
@@ -488,6 +630,7 @@ static void run_code(struct emit *e, const struct dxbc_shader *sh, int start, in
         b(e, 0x0f), b(e, 0x84);                                /* jz next lane */
         size_t skip = e->at;
         d32(e, 0);
+        e->nctl = 0;
         for (int pc = start; pc < end; pc++)
             ins_lane(e, &sh->code[pc], lane);
         patch(e, skip);
@@ -572,19 +715,40 @@ SETTING(s_jit);
 #endif
 
 /* the runs: [start, end) of consecutive compilable instructions, at least MIN_RUN long */
+/* runs of compilable instructions whose ifs and loops open and close inside them, and whose breaks and continues
+   leave a loop of the run: each ends after the last instruction where none is open */
 static int find_runs(const struct dxbc_shader *sh, int32_t *end)
 {
     int runs = 0;
     for (int pc = 0; pc < sh->ncode;) {
-        int s = pc;
-        while (pc < sh->ncode && compilable(sh, &sh->code[pc]))
+        int s = pc, safe = pc, depth = 0, loops = 0;
+        bool open_loop[64];
+        while (pc < sh->ncode && compilable(sh, &sh->code[pc])) {
+            int op = sh->code[pc].op;
+            if (op == OP_IF || op == OP_LOOP) {
+                if (depth == 64)
+                    break;
+                open_loop[depth++] = op == OP_LOOP;
+                loops += op == OP_LOOP;
+            } else if (op == OP_ELSE) {
+                if (!depth || open_loop[depth - 1])
+                    break;
+            } else if (op == OP_ENDIF || op == OP_ENDLOOP) {
+                if (!depth || open_loop[depth - 1] != (op == OP_ENDLOOP))
+                    break;
+                loops -= open_loop[--depth];
+            } else if (control(op) && !loops) {
+                break; /* a break or continue of a loop outside the run */
+            }
             pc++;
-        if (pc - s >= MIN_RUN) {
-            end[s] = pc;
+            if (!depth)
+                safe = pc;
+        }
+        if (safe - s >= MIN_RUN) {
+            end[s] = safe;
             runs++;
         }
-        if (pc == s)
-            pc++;
+        pc = safe > s ? safe : s + 1;
     }
     return runs;
 }
@@ -614,7 +778,7 @@ void dxbc_jit_compile(struct dxbc_shader *sh)
             ins += j->end[pc] - pc;
             data_cap += (size_t)(j->end[pc] - pc) * 3 * 16;
         }
-    struct emit e = {NULL, 0, 0, NULL, 0, data_cap, false};
+    struct emit e = {.data_cap = data_cap};
     for (int pc = 0; pc < sh->ncode; pc++)
         if (j->end[pc])
             run_code(&e, sh, pc, j->end[pc]);
@@ -638,7 +802,7 @@ void dxbc_jit_compile(struct dxbc_shader *sh)
             data[(D_MASK + m * 16) / 4 + (unsigned)c] = (m >> c) & 1 ? 0xffffffffu : 0;
             data[(D_NOTMASK + m * 16) / 4 + (unsigned)c] = (m >> c) & 1 ? 0 : 0xffffffffu;
         }
-    e = (struct emit){base + data_bytes, 0, code_size, data, 0, data_cap, false};
+    e = (struct emit){.code = base + data_bytes, .cap = code_size, .data = data, .data_cap = data_cap};
     for (int pc = 0; pc < sh->ncode; pc++)
         if (j->end[pc]) {
             j->fn[pc] = (dxbc_block_fn)(void *)(e.code + e.at);

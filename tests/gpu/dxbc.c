@@ -185,6 +185,75 @@ static void jit_fuzz(struct dxbc_env *env)
     expect(failures == before, "random arithmetic: compiled code gives the interpreter's bits");
 }
 
+/* random arithmetic inside random ifs and loops (each loop counts its turns in r6 and stops after a few; breakc and
+   continuec on random conditions), interpreted and compiled */
+static void random_arith(void)
+{
+    static const int ops[][2] = {{0, 2}, {1, 2}, {24, 2}, {29, 2}, {33, 2}, {49, 2}, {50, 3}, {54, 1}, {55, 3},
+                                 {56, 2}, {57, 2}, {60, 2}, {79, 2}, {30, 2}};
+    int k = (int)rnd(sizeof(ops) / sizeof(ops[0]));
+    op(ops[k][0], 0), dst(TEMP, (int)rnd(6), 1 + (int)rnd(15));
+    for (int j = 0; j < ops[k][1]; j++)
+        random_src(0);
+    end();
+}
+
+static void random_block(int depth, int loops)
+{
+    int count = 1 + (int)rnd(4);
+    for (int i = 0; i < count && n < 340; i++) { /* room left in code for what closes the blocks */
+        int kind = (int)rnd(depth < 3 ? 8 : 4);
+        if (kind < 4) {
+            random_arith();
+        } else if (kind < 6) { /* if_z or if_nz, sometimes with else */
+            op(31, rnd(2) ? 1 << 18 : 0), sel(TEMP, (int)rnd(6), (int)rnd(4)), end();
+            random_block(depth + 1, loops);
+            if (rnd(2)) {
+                op(18, 0), end();
+                random_block(depth + 1, loops);
+            }
+            op(21, 0), end();
+        } else if (kind == 6 && loops < 2) { /* a loop of at most 3 turns, counted in r6.x or r6.y */
+            int c = loops;
+            op(54, 0), dst(TEMP, 6, 1 << c), immu(0), end();
+            op(48, 0), end();
+            op(30, 0), dst(TEMP, 6, 1 << c), sel(TEMP, 6, c), immu(1), end();
+            op(33, 0), dst(TEMP, 6, 4 << c), sel(TEMP, 6, c), immu(4), end();
+            op(3, 1 << 18), sel(TEMP, 6, 2 + c), end(); /* breakc_nz */
+            random_block(depth + 1, loops + 1);
+            op(22, 0), end();
+        } else if (loops) { /* breakc or continuec on a random condition */
+            op(rnd(2) ? 3 : 8, rnd(2) ? 1 << 18 : 0), sel(TEMP, (int)rnd(6), (int)rnd(4)), end();
+        } else {
+            random_arith();
+        }
+    }
+}
+
+static void jit_flow_fuzz(struct dxbc_env *env)
+{
+    int before = failures;
+    for (int round = 0; round < 2000 && failures == before; round++) {
+        n = 0;
+        for (int r = 0; r < 4; r++)
+            for (int l = 0; l < 4; l++)
+                for (int c = 0; c < 4; c++)
+                    v[r][l][c] = value();
+        for (int t = 0; t < 6; t++) {
+            op(54, 0), dst(TEMP, t, 15), src(IN, t & 3, (int)rnd(256)), end();
+        }
+        op(54, 0), dst(TEMP, 6, 15), imm4(0, 0, 0, 0), end();
+        random_block(0, 0);
+        for (int t = 0; t < 7; t++) {
+            op(54, 0), dst(OUT, t, 15), src(TEMP, t, XYZW), end();
+        }
+        op(62, 0), end();
+        if (!run(1, 7, env, 1 + rnd(15)))
+            failures++;
+    }
+    expect(failures == before, "random branches and loops: compiled code gives the interpreter's bits");
+}
+
 /* how much faster a typical vertex shader's arithmetic runs compiled: informational */
 static void jit_speed(const struct dxbc_env *env)
 {
@@ -453,6 +522,7 @@ int dxbc_tests(void)
 
     tgsi_tests();
     jit_fuzz(&env);
+    jit_flow_fuzz(&env);
     jit_speed(&env);
     expect(jitted > 0, "the compiler took part of the shaders");
     printf("  %d instructions compiled\n", jitted);

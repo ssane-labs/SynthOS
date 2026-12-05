@@ -597,7 +597,8 @@ static uint32_t to_gpu(struct gd_resource *r)
            transfer and no wait */
         send_bytes(r, 0, r->d.width);
         r->where = HOST_SAME;
-    }    if (r->where == HOST_CPU_NEWER) {
+    }
+    if (r->where == HOST_CPU_NEWER) {
         flush(false); /* draws sent before see the old contents */
         transfer(r, true);
         r->where = HOST_SAME;
