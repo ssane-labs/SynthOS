@@ -2625,9 +2625,23 @@ static uint64_t m_clear_state(struct cobj *o, uint64_t *a, const uint64_t *f)
     return 0;
 }
 
+/* SetResourceMinLOD(resource, lod) */
+static uint64_t m_set_min_lod(struct cobj *o, uint64_t *a, const uint64_t *f)
+{
+    struct cobj *r = unwrap(a[1]);
+    if (is_resource(r))
+        gd_set_min_lod(r->res.r, argf(f, 2));
+    return 0;
+}
+
+/* GetResourceMinLOD(resource): a float, which goes back in xmm0 as well as rax */
 static uint64_t m_get_min_lod(struct cobj *o, uint64_t *a, const uint64_t *f)
 {
-    return 0; /* 0.0f */
+    struct cobj *r = unwrap(a[1]);
+    float lod = is_resource(r) ? gd_min_lod(r->res.r) : 0;
+    uint32_t bits;
+    memcpy(&bits, &lod, 4);
+    return bits;
 }
 
 /* SOGetTargets(count, buffers) */
@@ -3018,7 +3032,7 @@ static const method context_fns[] = {
     m_om_set_targets_uavs, m_om_set_blend, m_om_set_depth, m_so_set_targets, m_draw_auto,
     m_draw_indexed_indirect, m_draw_indirect, m_dispatch, m_dispatch_indirect,
     m_rs_set_state, m_rs_set_viewports, m_rs_set_scissors, m_copy_region, m_copy_resource, m_update,
-    m_copy_structure_count, m_clear_rtv, m_clear_uav_uint, m_clear_uav_float, m_clear_dsv, m_generate_mips, m_zero /* SetResourceMinLOD */,
+    m_copy_structure_count, m_clear_rtv, m_clear_uav_uint, m_clear_uav_float, m_clear_dsv, m_generate_mips, m_set_min_lod,
     m_get_min_lod, m_resolve, m_execute, m_hs_set_srvs, m_hs_set_shader, m_hs_set_samplers,
     m_hs_set_cbs, m_ds_set_srvs, m_ds_set_shader, m_ds_set_samplers, m_ds_set_cbs, m_cs_set_srvs,
     m_cs_set_uavs, m_cs_set_shader, m_cs_set_samplers, m_cs_set_cbs,

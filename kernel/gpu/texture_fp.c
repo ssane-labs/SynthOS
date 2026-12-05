@@ -798,6 +798,8 @@ void gd_lod(const struct gd_view *v, const struct gd_sampler *s, const float coo
     float lod = derived_lod(s, dims, &l0, du, dv, dw) + s->mip_lod_bias;
     out[1] = lod;
     lod = lod < s->min_lod ? s->min_lod : lod > s->max_lod ? s->max_lod : lod;
+    float rmin = v->r->min_lod - (float)v->d.first_mip; /* SetResourceMinLOD, in the view's levels */
+    lod = lod < rmin ? rmin : lod;
     float last = (float)(view_mips(v) - 1);
     out[0] = lod < 0 ? 0 : lod > last ? last : lod;
 }
@@ -838,8 +840,9 @@ void gd_sample(const struct gd_view *v, const struct gd_sampler *s, const float 
     if (lod < -1e30f)
         lod = derived_lod(s, dims, &l0, du, dv, dw);
     lod += bias + s->mip_lod_bias;
-    float maxl = s->max_lod, minl = s->min_lod;
+    float maxl = s->max_lod, minl = s->min_lod, rmin = v->r->min_lod - (float)v->d.first_mip;
     lod = lod < minl ? minl : lod > maxl ? maxl : lod;
+    lod = lod < rmin ? rmin : lod; /* SetResourceMinLOD */
     uint32_t mips = view_mips(v);
     bool linear = lod > 0 ? min_lin : mag_lin;
     if (lod < 0)

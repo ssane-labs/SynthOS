@@ -19,6 +19,7 @@ struct gd_resource {
     uint32_t host;
     uint32_t host_gen; /* the host context it was last used in (a lost context leaves the resource to attach again) */
     uint8_t where; /* HOST_SAME, HOST_CPU_NEWER, HOST_GPU_NEWER */
+    float min_lod; /* SetResourceMinLOD: no sampling of more detailed levels (levels of the resource) */
     /* a program's view of the pages (Map) in its address space: buffers send only the pages it dirtied, unless the
        kernel wrote too (cpu_wrote) */
     bool cpu_wrote;

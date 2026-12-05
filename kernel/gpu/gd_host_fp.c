@@ -1100,9 +1100,13 @@ static bool stage_resources(struct gd_context *c, int dstage, uint32_t type, str
             static const struct gd_sampler dflt = {.filter = 0x15, .address_u = 3, .address_v = 3, .address_w = 3,
                                                    .max_anisotropy = 1, .compare = 1, .border = {1, 1, 1, 1},
                                                    .min_lod = -1000, .max_lod = 1000};
+            struct gd_sampler clamped = *(st->sampler_set[smp] ? ss : &dflt);
+            float rmin = v ? v->r->min_lod - (float)v->d.first_mip : 0; /* SetResourceMinLOD */
+            if (rmin > clamped.min_lod)
+                clamped.min_lod = rmin;
             while (ns < u)
                 samps[ns++] = 0;
-            samps[ns++] = sampler_state((int)type, u, st->sampler_set[smp] ? ss : &dflt);
+            samps[ns++] = sampler_state((int)type, u, &clamped);
         }
     }
     if (nv) {

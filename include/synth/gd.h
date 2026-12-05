@@ -176,6 +176,9 @@ void gd_clear_rtv(struct gd_view *v, const float color[4]);
 /* flags: 1 depth, 2 stencil */
 void gd_clear_dsv(struct gd_view *v, uint32_t flags, float depth, uint32_t stencil);
 void gd_generate_mips(struct gd_view *v);
+/* SetResourceMinLOD: sampling clamps the level of detail to at least lod (in the resource's levels) */
+void gd_set_min_lod(struct gd_resource *r, float lod);
+float gd_min_lod(const struct gd_resource *r);
 /* ClearUnorderedAccessViewUint (floats false) and ...Float: every element of the view */
 void gd_clear_uav(struct gd_view *v, const uint32_t value[4], bool floats);
 /* the hidden counter of an append or counter buffer view (CopyStructureCount) */

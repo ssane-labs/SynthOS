@@ -820,6 +820,17 @@ void gd_set_sampler(struct gd_context *c, uint32_t stage, uint32_t slot, const s
     c->stage[stage].sampler[slot] = s ? *s : default_sampler;
 }
 
+void gd_set_min_lod(struct gd_resource *r, float lod)
+{
+    if (r)
+        r->min_lod = lod > 0 ? lod : 0;
+}
+
+float gd_min_lod(const struct gd_resource *r)
+{
+    return r ? r->min_lod : 0;
+}
+
 void gd_set_viewports(struct gd_context *c, uint32_t count, const struct gd_viewport *v)
 {
     c->nviewports = count < GD_VIEWPORTS ? count : GD_VIEWPORTS;

@@ -136,6 +136,10 @@ static void sample_tests(void)
     gd_sample(v, &point, (const float[4]){0.25f, 0.25f, 0, 0}, (const float[4]){1, 0, 0, 0},
               (const float[4]){0, 1, 0, 0}, -1e31f, 0, off, NULL, o);
     expect(near(o[3], 0, 0.01f), "the level from the derivatives");
+    gd_set_min_lod(r, 1); /* SetResourceMinLOD: level 0 is out of reach, level 1 (zeros) is read */
+    gd_sample(v, &point, (const float[4]){0.25f, 0.25f, 0, 0}, zero, zero, 0, 0, off, NULL, o);
+    expect(near(o[0], 0, 0.01f) && near(o[3], 0, 0.01f) && gd_min_lod(r) == 1, "the resource's least level of detail");
+    gd_set_min_lod(r, 0);
     uint32_t info[4];
     gd_view_size(v, 0, info);
     expect(info[0] == 2 && info[1] == 2 && info[3] == 2, "resinfo: size and levels");
@@ -769,6 +773,30 @@ static void draw_tests(void)
                         printf("  %06x\n", pixel(20, 30));
                     gd_shader_unref(ps_two);
                 }
+            }
+            /* SetResourceMinLOD on a texture with two levels: level 1 (zeros) instead of level 0 */
+            {
+                struct gd_resource *two = texture(2, 1, 2, texels);
+                struct gd_view *tsrv =
+                    two ? gd_view_create(two, &(struct gd_view_desc){.kind = GD_VIEW_SRV}, &err) : NULL;
+                if (tsrv) {
+                    struct gd_sampler pt = smp;
+                    pt.filter = 0;
+                    gd_set_sampler(ctx, 0, 0, &pt);
+                    gd_set_shader(ctx, 0, ps_tex);
+                    gd_set_shader_resource(ctx, 0, 0, tsrv);
+                    draw_verts(tv, 6);
+                    uint32_t full = pixel(10, 30);
+                    gd_set_min_lod(two, 1);
+                    draw_verts(tv, 6);
+                    expect(close_rgb(full, 0x000080) && pixel(10, 30) == 0, "SetResourceMinLOD");
+                    if (pixel(10, 30) != 0)
+                        printf("  %06x %06x\n", full, pixel(10, 30));
+                    gd_set_shader_resource(ctx, 0, 0, srv);
+                    gd_view_unref(tsrv);
+                }
+                if (two)
+                    gd_resource_unref(two);
             }
             /* resinfo_rcpFloat of the 2 by 1 texture: (1 / 2, 1 / 1) */
             {
