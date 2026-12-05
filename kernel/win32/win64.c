@@ -543,7 +543,7 @@ static bool build_peb64(void)
     put32(params + 4, 0x400);
     put32(params + 8, 1);
     for (int i = 0; i < 3; i++)
-        put64(params + 0x20 + i * 8, U(w32_std_handle(i)));
+        put64(params + 0x20 + i * 8, U(w32_program_std_handle(i)));
     put_ustr(params + 0x60, w32->wargv[0]);
     put_ustr(params + 0x70, w32->cmdline_w);
     put64(params + 0x80, U(w32->env_block_w));

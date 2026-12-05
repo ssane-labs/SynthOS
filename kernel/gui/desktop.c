@@ -3014,7 +3014,8 @@ static void list_app(const struct gui_app *app, void *ctx)
     sh_role(sh, ROLE_TEXT);
 }
 
-COMMAND(launch, "xopen,open", "system", "launch [app|file] [file]", "start a desktop app or open a file in one")
+COMMAND(launch, "xopen,open", "system", "launch [app|file] [file|program arguments...]",
+        "start a desktop app, open a file in one or start a Windows program with arguments")
 {
     if (argc < 2) {
         gui_app_foreach(list_app, sh);
@@ -3037,6 +3038,16 @@ COMMAND(launch, "xopen,open", "system", "launch [app|file] [file]", "start a des
         return gui_open_url(argv[1]) ? 0 : 1;
     if (!exists)
         return sh_error(sh, "launch", "no such app or file: %s", argv[1]);
+    size_t n = strlen(path);
+    if (argc > 2 && n > 4 && !str_casecmp(path + n - 4, ".exe")) {
+        char args[512] = "";
+        for (int i = 2; i < argc; i++) {
+            if (i > 2)
+                str_append(args, " ", sizeof(args));
+            str_append(args, argv[i], sizeof(args));
+        }
+        return gui_start_program(path, args) ? 0 : sh_error(sh, "launch", "%s did not start", argv[1]);
+    }
     return gui_open_file(path) ? 0 : sh_error(sh, "launch", "nothing can open %s", argv[1]);
 }
 

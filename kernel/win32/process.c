@@ -167,6 +167,18 @@ HANDLE w32_std_handle(int which)
     return (HANDLE)(uintptr_t)(HANDLE_BASE + (uintptr_t)which * 4);
 }
 
+/* GetStdHandle: a windowed program started without redirection has no standard handles, as on Windows (some
+   programs take a handle there as a sign they run on a console, without windows) */
+HANDLE w32_program_std_handle(int which)
+{
+    if (w32->gui_app && w32->handles[which].type == (enum w32_object_type)(WH_STDIN + which)) {
+        struct stream *s = which == 0 ? w32->ctx->in : which == 1 ? w32->ctx->out : w32->ctx->err;
+        if (!s || s == stream_null() || stream_is_console(s))
+            return NULL;
+    }
+    return w32_std_handle(which);
+}
+
 void w32_object_release(struct w32_object *o)
 {
     if (o->file)
@@ -911,10 +923,21 @@ static void cleanup(void)
     w32->stack = NULL;
 }
 
+static long read_head(const char *path, uint8_t *head, size_t cap);
+
+static bool gui_subsystem(const char *path)
+{
+    uint8_t head[512];
+    long n = read_head(path, head, sizeof(head));
+    uint32_t pe = n >= 64 ? (uint32_t)head[0x3c] | (uint32_t)head[0x3d] << 8 : 0;
+    return pe && pe + 24 + 70 <= (uint32_t)n && head[pe + 24 + 68] == 2;
+}
+
 static int run(struct exec_ctx *ctx)
 {
     w32->ctx = ctx;
     w32->win64 = image_win64;
+    w32->gui_app = gui_subsystem(ctx->path);
     if (w32->win64 && !arch_long_supported()) {
         ksnprintf(w32->message, sizeof(w32->message), "is a 64-bit program and this processor has no 64-bit mode");
         return 1;
@@ -1138,7 +1161,11 @@ void w32_dump_status(void)
     struct w32_process *p = ring;
     if (!p)
         return;
+    struct vmm_space *old = vmm_space_current();
     do {
+        /* names of recent calls can live in the process's own memory */
+        if (p->space && vmm_space_current() != p->space)
+            vmm_space_switch(p->space);
         ksnprintf(line, sizeof(line), "pid %u %s %s: %d live threads%s%s\n", p->child ? p->child->pid : 0,
                   p->main ? p->main->name : "?", p->tag, p->live_threads, p->frozen ? " frozen" : "",
                   p->dead ? " dead" : "");
@@ -1175,6 +1202,8 @@ void w32_dump_status(void)
                 }
             } while ((t = t->next) != p->threads);
     } while ((p = p->ring_next) && p != ring);
+    if (vmm_space_current() != old)
+        vmm_space_switch(old);
     w32_pipe_dump();
 }
 
@@ -1681,8 +1710,9 @@ int w32_start(struct shell *sh, const char *path, int argc, char **argv, const c
         return E_NOSYS;
     uint8_t head[512];
     long n = read_head(path, head, sizeof(head));
-    if (n < 64 || !w32_is_pe(head, (size_t)n) || w32_is_pe64(head, (size_t)n))
+    if (n < 64 || !w32_is_pe(head, (size_t)n) || (w32_is_pe64(head, (size_t)n) && !arch_long_supported()))
         return E_NOEXEC;
+    /* the subsystem field sits at the same offset in the 32-bit and the 64-bit optional header */
     uint32_t pe = (uint32_t)head[0x3c] | (uint32_t)head[0x3d] << 8;
     if (pe + 24 + 70 > (uint32_t)n || head[pe + 24 + 68] != 2)
         return E_NOEXEC;

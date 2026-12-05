@@ -50,11 +50,11 @@ static HANDLE WINAPI GetStdHandle(DWORD which)
 {
     switch (which) {
     case STD_INPUT:
-        return w32_std_handle(0);
+        return w32_program_std_handle(0);
     case STD_OUTPUT:
-        return w32_std_handle(1);
+        return w32_program_std_handle(1);
     case STD_ERROR:
-        return w32_std_handle(2);
+        return w32_program_std_handle(2);
     default:
         w32_set_error(ERROR_INVALID_HANDLE);
         return INVALID_HANDLE_VALUE;

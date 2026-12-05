@@ -198,7 +198,10 @@ static int tab_w(struct w32_window *w, struct tabs *s, int i)
 {
     if ((w->style & TCS_FIXEDWIDTH) && s->fixed_w)
         return s->fixed_w;
-    int width = gfx_text_width(w32_ctl_font(w), s->t[i].text ? s->t[i].text : "") + 2 * s->pad_x;
+    char label[128];
+    str_copy(label, s->t[i].text ? s->t[i].text : "", sizeof(label));
+    w32_strip_prefix(label); /* the & of a mnemonic is not drawn */
+    int width = gfx_text_width(w32_ctl_font(w), label) + 2 * s->pad_x;
     if (s->images && s->t[i].image >= 0)
         width += 20;
     return MAX(width, s->min_w > 0 ? s->min_w : 40);
@@ -405,8 +408,10 @@ static void paint(struct w32_window *w, struct tabs *s)
             tx += 20;
         }
         uint32_t color = !w->enabled ? style.tertiary : sel ? style.text : style.secondary;
-        gfx_text_box(p.c, (struct rect){tx, t.y, t.x + t.w - tx - s->pad_x / 2, t.h}, f, s->t[i].text, color,
-                     ALIGN_LEFT);
+        char label[128];
+        str_copy(label, s->t[i].text ? s->t[i].text : "", sizeof(label));
+        w32_strip_prefix(label);
+        gfx_text_box(p.c, (struct rect){tx, t.y, t.x + t.w - tx - s->pad_x / 2, t.h}, f, label, color, ALIGN_LEFT);
         if (i == s->focus && w32_focus() == w)
             gfx_round_frame(p.c, (struct rect){t.x + 2, t.y + 2, t.w - 4, t.h - 4}, 4, style.accent);
     }

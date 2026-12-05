@@ -258,7 +258,7 @@ void w32_builtin_names(const char *module, void (*fn)(const char *name, void *ar
 const char *w32_builtin_ordinal_name(const char *module, uint32_t ordinal)
 {
     SYNTH_TABLE_FOREACH(synth_win32, struct w32_module_def, def)
-        if (!strcmp(def->name, module) && def->ordinals && ordinal < def->ordinal_count)
+        if (!strcmp(def->name, module) && def->ordinals && ordinal < def->ordinal_count && def->ordinals[ordinal])
             return def->ordinals[ordinal];
     return NULL;
 }
@@ -287,7 +287,8 @@ uint32_t w32_missing_result(const char *module, const char *symbol)
     return 0;
 }
 
-/* a C runtime function returns to a caller that pops its own arguments, so a missing one can just fail */
+/* a missing C runtime function returns to a caller that pops its own arguments, a stdcall one of known size pops
+   them in its stub (missing_stub): either can just fail */
 static uint32_t w32_missing_soft(const char *what)
 {
     const char *bang = strchr(what, '!');
@@ -315,10 +316,16 @@ static void *missing_stub(const char *module, const char *symbol)
     char name[128];
     ksnprintf(name, sizeof(name), "%s!%s", module, symbol);
     char *saved = w32_strdup(name);
-    uint8_t *code = w32_alloc(16);
+    uint8_t *code = w32_alloc(20);
     if (!saved || !code)
         return NULL;
     bool soft = caller_pops(module);
+    /* a stdcall function pops its own arguments: one whose size is known can fail softly as well */
+    int words = -1;
+#ifdef SYNTH_X32
+    if (!soft && (words = w32_stdcall_words(symbol)) >= 0)
+        soft = true;
+#endif
     uint32_t text = (uint32_t)(uintptr_t)saved;
     code[0] = 0x68;
     memcpy(code + 1, &text, 4);
@@ -340,11 +347,16 @@ static void *missing_stub(const char *module, const char *symbol)
     memcpy(code + 6, &rel, 4);
     size_t end = 10;
 #endif
-    if (soft) { /* add esp, 4; ret */
+    if (soft) { /* add esp, 4; ret (or ret N for stdcall) */
         code[end++] = 0x83;
         code[end++] = 0xc4;
         code[end++] = 0x04;
-        code[end] = 0xc3;
+        if (words > 0) {
+            code[end++] = 0xc2;
+            code[end++] = (uint8_t)(words * 4);
+            code[end] = (uint8_t)(words * 4 >> 8);
+        } else
+            code[end] = 0xc3;
     } else
         code[end] = 0xcc;
     return code;

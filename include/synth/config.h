@@ -33,8 +33,13 @@
 #define CONFIG_MAX_ROWS 120
 #endif
 
+/* the kernel log (dmesg); the 64-bit kernel has room for a long one, which tracing Windows programs fills fast */
 #ifndef CONFIG_LOG_SIZE
+#ifdef __x86_64__
+#define CONFIG_LOG_SIZE 65536
+#else
 #define CONFIG_LOG_SIZE 4096
+#endif
 #endif
 
 #ifndef CONFIG_HOSTNAME

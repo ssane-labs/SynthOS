@@ -316,6 +316,7 @@ struct w32_process {
     void *w64;
     void *w64_thunks;
     bool win64;
+    bool gui_app; /* the Windows GUI subsystem */
     uint8_t *stack;
     uint32_t stack_size;
     struct w32_image *images;
@@ -553,6 +554,10 @@ void w32_logfont(void *out, bool wide, LONG height, LONG weight, BYTE italic, BY
 struct w32_object *w32_handle_get(HANDLE h);
 size_t w32_handle_list(struct w32_process *p, uint32_t *out, size_t max);
 HANDLE w32_std_handle(int which);
+HANDLE w32_program_std_handle(int which);
+#ifdef SYNTH_X32
+int w32_stdcall_words(const char *name); /* argsizes.c: stack words of a known stdcall function, or -1 */
+#endif
 bool w32_handle_close(HANDLE h);
 
 int w32_path(const char *win, char *out, size_t cap);
@@ -686,6 +691,8 @@ bool w32_is_system_dll(const char *name);
 const char *w32_builtin_ordinal_name(const char *module, uint32_t ordinal);
 /* the failure a function this system lacks gives back (an NTSTATUS, an HRESULT, an error code or 0) */
 uint32_t w32_missing_result(const char *module, const char *symbol);
+/* drops the & that marks a mnemonic (&& stays as one &) */
+void w32_strip_prefix(char *s);
 
 
 enum w32_engine w32_browser_engine(const char *path);

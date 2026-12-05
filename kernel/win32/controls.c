@@ -269,6 +269,8 @@ static void paint_button(struct w32_window *w)
 
 static bool next_line(const struct ui_font *f, int width, bool wrap, const char *s, size_t *pos, size_t *start,
                       size_t *len);
+static int tab_text_n(struct canvas *c, int x, int y, const struct ui_font *f, const char *s, size_t len,
+                      uint32_t color);
 
 static void paint_static(struct w32_window *w)
 {
@@ -311,6 +313,12 @@ static void paint_static(struct w32_window *w)
     end(w, &p);
 }
 
+/* the width of a piece of a line as edit controls draw it, tabs taken to the next stop */
+static int line_width(const struct ui_font *f, const char *s, size_t n)
+{
+    return memchr(s, '\t', n) ? tab_text_n(NULL, 0, 0, f, s, n, 0) : gfx_text_width_n(f, s, n);
+}
+
 /* one display line from *pos (its bytes, without the line break); false after the last one */
 static bool next_line(const struct ui_font *f, int width, bool wrap, const char *s, size_t *pos, size_t *start,
                       size_t *len)
@@ -322,13 +330,13 @@ static bool next_line(const struct ui_font *f, int width, bool wrap, const char 
     while (s[e] && s[e] != '\n' && s[e] != '\r')
         e++;
     *start = p;
-    if (wrap && width > 0 && gfx_text_width_n(f, s + p, e - p) > width) {
+    if (wrap && width > 0 && line_width(f, s + p, e - p) > width) {
         size_t fit = p, i = p;
         while (i < e) {
             size_t j = i;
             while (j < e && s[j] != ' ')
                 j++;
-            if (gfx_text_width_n(f, s + p, j - p) > width)
+            if (line_width(f, s + p, j - p) > width)
                 break;
             fit = j;
             while (j < e && s[j] == ' ')
@@ -337,7 +345,7 @@ static bool next_line(const struct ui_font *f, int width, bool wrap, const char 
         }
         if (fit == p) {
             fit = p + 1;
-            while (fit < e && gfx_text_width_n(f, s + p, fit + 1 - p) <= width)
+            while (fit < e && line_width(f, s + p, fit + 1 - p) <= width)
                 fit++;
             while (fit < e && ((uint8_t)s[fit] & 0xc0) == 0x80)
                 fit++;

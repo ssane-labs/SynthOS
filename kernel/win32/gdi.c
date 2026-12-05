@@ -2290,7 +2290,7 @@ static int layout_lines(const struct ui_font *f, const char *s, int width, UINT 
     return count;
 }
 
-static void strip_prefix(char *s)
+void w32_strip_prefix(char *s)
 {
     char *out = s;
     for (char *p = s; *p; p++) {
@@ -2311,7 +2311,7 @@ static int draw_text_box(HANDLE h, char *u, RECT *r, UINT format, int tab_chars)
     if (!d)
         return 0;
     if (!(format & DT_NOPREFIX))
-        strip_prefix(u);
+        w32_strip_prefix(u);
     const struct ui_font *f = dc_font(d);
     int width = r->right - r->left;
     int tabs = format & DT_EXPANDTABS ? (tab_chars > 0 ? tab_chars : 8) * MAX(gfx_text_width(f, "x"), 1) : 0;

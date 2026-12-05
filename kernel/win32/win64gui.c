@@ -1,5 +1,6 @@
 #include <synth/heap.h>
 #include <synth/string.h>
+#include <synth/vmm.h>
 
 #include "win64.h"
 
@@ -332,7 +333,9 @@ static uint64_t h_call_window_proc(uint64_t *a, const uint64_t *f, void *t)
     for (struct thunk *th = w32->w64_thunks; th; th = th->next)
         if (U(th) == a[0])
             a[0] = th->fn;
-    if (a[0] >> 32 == 0 && !w64_is_code64(a[0]))
+    /* a built-in window procedure lives in the kernel; anything in the program's memory is its own 64-bit code,
+       a window thunk it built in the heap (ATL) as well */
+    if (a[0] >= VMM_USER_END && a[0] >> 32 == 0 && !w64_is_code64(a[0]))
         return w64_ret((uint32_t)T32(P(a[0]), U(P(a[1])), U(P(a[2])), U(P(a[3])), lparam32(a[2], a[4])));
     return w64_call(a[0], 4, a + 1);
 }
