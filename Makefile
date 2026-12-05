@@ -343,7 +343,8 @@ CORE_SMALL := $(addprefix $(OUT)/obj/kernel/,core/install.o core/update.o core/r
               core/timeline.o core/trash.o core/power.o acpi/aml.o fs/versions.o) $(OUT)/obj/arch/x86/e1000.o $(OUT)/obj/arch/x86/realtek.o $(OUT)/obj/arch/x86/acpi.o $(OUT)/obj/arch/x86/virtio_gpu.o
 $(OUT)/obj/kernel/gui/apps/%.o $(OUT)/obj/kernel/cmds/%.o $(OUT)/obj/kernel/shell/%.o $(GUI_SMALL) $(CORE_SMALL): \
     CFLAGS += -Os
-$(OUT)/obj/kernel/win32/crt/%.o: CFLAGS += -O2
+# the C runtime's hot parts are fast; the rest of it (wrappers the newer runtimes add, time, C++ exceptions) small
+$(addprefix $(OUT)/obj/kernel/win32/crt/,crt.o stdio.o stdlib.o format_fp.o math_fp.o): CFLAGS += -O2
 $(OUT)/obj/kernel/win32/thread.o $(OUT)/obj/kernel/win32/process.o $(OUT)/obj/kernel/win32/files.o $(OUT)/obj/kernel/win32/pe.o: CFLAGS += -O2
 
 $(OUT)/obj/%.o: %.c
