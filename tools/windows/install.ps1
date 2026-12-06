@@ -33,6 +33,8 @@ function Fail([string]$text) {
     if (-not $Yes) { Read-Host 'Нажмите Enter, чтобы закрыть' | Out-Null }
     exit 1
 }
+# Любая непойманная ошибка доходит до Setup.exe текстом, а не пустым экраном
+trap { Fail "$($_.Exception.Message) (install.ps1, строка $($_.InvocationInfo.ScriptLineNumber))" }
 function Ask([string]$question) {
     if ($Yes) { return $true }
     $answer = Read-Host "$question [y/n]"
@@ -158,8 +160,8 @@ if ($img.Length -lt ([long]$systemSectors + $bundle) * 512) { Fail 'system.img �
 $need = [long]($systemSectors + $bundle + $MinData) * 512
 $minGB = [int][Math]::Ceiling($need / 1GB) + 1
 $places = @()
-foreach ($d in (Get-Disk | Where-Object { $_.PartitionStyle -eq 'GPT' -and $_.LogicalSectorSize -eq 512 -and -not $_.IsReadOnly -and -not $_.IsOffline })) {
-    foreach ($p in (Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter })) {
+foreach ($d in @(Get-Disk -ErrorAction SilentlyContinue | Where-Object { $_.PartitionStyle -eq 'GPT' -and $_.LogicalSectorSize -eq 512 -and -not $_.IsReadOnly -and -not $_.IsOffline })) {
+    foreach ($p in @(Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter })) {
         $l = [string]$p.DriveLetter
         try {
             $v = Get-Volume -DriveLetter $l -ErrorAction Stop
@@ -174,7 +176,8 @@ foreach ($d in (Get-Disk | Where-Object { $_.PartitionStyle -eq 'GPT' -and $_.Lo
                 Label = [string]$v.FileSystemLabel; TotalGB = [Math]::Round($p.Size / 1GB, 1); FreeGB = [Math]::Round($v.SizeRemaining / 1GB, 1) }
         }
     }
-    $free = [int][Math]::Floor($d.LargestFreeExtent / 1GB)
+    $free = 0
+    try { $free = [int][Math]::Floor($d.LargestFreeExtent / 1GB) } catch { }
     if ($free -ge $minGB) {
         $places += [pscustomobject]@{ Key = "FREE$($d.Number)"; Text = "свободное место на диске $($d.Number) ($($d.FriendlyName)): $free ГБ, ничего не уменьшается"; Disk = $d; Letter = $null; Max = $free
             Label = ''; TotalGB = $free; FreeGB = $free }
@@ -187,8 +190,9 @@ if (-not $places -and -not $Probe) {
 if ($Probe) {
     $bitlocker = $false
     try { $bitlocker = (Get-BitLockerVolume -MountPoint "$($sysLetter):" -ErrorAction Stop).ProtectionStatus -eq 'On' } catch { }
-    $installed = @(Get-Disk | ForEach-Object { Get-Partition -DiskNumber $_.Number -ErrorAction SilentlyContinue } |
-        Where-Object { $_.GptType -eq $SynthType }).Count -gt 0
+    $installed = $false
+    try { $installed = @(Get-Disk | ForEach-Object { Get-Partition -DiskNumber $_.Number -ErrorAction SilentlyContinue } |
+        Where-Object { $_.GptType -eq $SynthType }).Count -gt 0 } catch { }
     $list = @($places | ForEach-Object {
         [ordered]@{ key = $_.Key; letter = [string]$_.Letter; label = $_.Label; disk = [int]$_.Disk.Number
                     diskName = [string]$_.Disk.FriendlyName; diskGB = [Math]::Round($_.Disk.Size / 1GB, 1)

@@ -2004,7 +2004,7 @@ static struct {
     wchar_t cmd[2048];
     int kind;
 } job;
-static wchar_t last_output[512];
+static wchar_t last_output[1024];
 
 static DWORD WINAPI run_script(void *arg)
 {
@@ -2251,10 +2251,28 @@ static void on_line(int kind, wchar_t *line)
                 g.step = i, g.steps_done = i;
     } else if (!wcsncmp(line, L"@@PCT ", 6)) {
         g.pct = _wtoi(line + 6);
-    } else if (line[0] && wcsncmp(line, L"@@", 2)) {
-        wcsncpy(last_output, line, 511);
+    } else if (wcsncmp(line, L"@@", 2)) {
+        /* keep every visible line (PowerShell errors span several, some only spaces) */
+        const wchar_t *p = line;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        size_t have = wcslen(last_output), room = sizeof(last_output) / sizeof(last_output[0]) - 1;
+        if (*p && *p != '+' && *p != '~' && have + 3 < room) {
+            if (have)
+                wcscat(last_output, L" / "), have += 3;
+            wcsncat(last_output, p, room - have);
+        }
     }
     SetEvent(g.wake);
+}
+
+static void fill_error(DWORD code)
+{
+    if (last_output[0])
+        _snwprintf(g.error, 1024, L"%s (code %lu)", last_output, code);
+    else
+        _snwprintf(g.error, 1024, L"%s (code %lu)", T[S_ERR_GENERIC], code);
+    g.error[1023] = 0;
 }
 
 static void on_exit(int kind, DWORD code)
@@ -2263,7 +2281,7 @@ static void on_exit(int kind, DWORD code)
     if (kind == RUN_PROBE) {
         g.probe = code == 0 ? 1 : 2;
         if (code != 0 && !g.error[0])
-            wcsncpy(g.error, last_output[0] ? last_output : T[S_ERR_GENERIC], 1023);
+            fill_error(code);
         SetEvent(g.wake);
         return;
     }
@@ -2272,7 +2290,7 @@ static void on_exit(int kind, DWORD code)
         go(kind == RUN_REMOVE ? P_REMOVED : P_DONE, 1);
     } else {
         if (!g.error[0])
-            wcsncpy(g.error, last_output[0] ? last_output : T[S_ERR_GENERIC], 1023);
+            fill_error(code);
         go(P_ERROR, 1);
     }
 }
