@@ -516,6 +516,7 @@ static struct w32_image *load_builtin(const char *name)
 }
 
 static bool image_space_free(uint32_t base, uint32_t size);
+static void guess_relocations(const struct pe_info *pe, uint8_t *mem, uint64_t delta);
 
 static uint32_t pick_base(uint64_t preferred, uint32_t size, bool relocatable)
 {
@@ -1084,9 +1085,12 @@ static struct w32_image *load_file(const char *path, const char *name, int *erro
     /* a DLL without fixups (python3.dll forwards everything) moves anyway, as on Windows: only "relocations
        stripped" pins an image to its base */
     bool relocatable = !(pe.characteristics & 0x0001) && ((reloc_rva && reloc_size) || (pe.characteristics & 0x2000));
-    uint32_t base = pick_base(pe.image_base, pe.image_size, relocatable);
+    bool guessed =
+        pe.pe64 && (pe.characteristics & 0x0001) && pe.image_base >> 32 && !(reloc_rva && reloc_size);
+    uint32_t base = pick_base(pe.image_base, pe.image_size, relocatable || guessed);
     struct image_cache *cache = NULL;
-    if (base && pe.image_size >= CACHE_MIN && ((pe.characteristics & 0x2000) || pe.image_size < CACHE_EXE_MAX)) {
+    if (base && !guessed && pe.image_size >= CACHE_MIN &&
+        ((pe.characteristics & 0x2000) || pe.image_size < CACHE_EXE_MAX)) {
         if ((cache = cache_find(path, base, pe.image_size, &st))) {
             vfs_close(f);
         } else if ((cache = cache_new(path, f, &st, &pe, base))) {
@@ -1151,7 +1155,10 @@ static struct w32_image *load_file(const char *path, const char *name, int *erro
             memcpy(mem + pe.opt + 24, &base64, 8);
         else
             memcpy(mem + pe.opt + 28, &base, 4);
-        apply_relocations(&pe, mem, delta);
+        if (guessed)
+            guess_relocations(&pe, mem, delta);
+        else
+            apply_relocations(&pe, mem, delta);
     }
     if (base != pe.image_base && (!cache || cache->users == 1))
         klog("win32: %s relocated to 0x%08x", name, base);
@@ -1173,6 +1180,50 @@ static struct w32_image *load_file(const char *path, const char *name, int *erro
     else if (!img->dll)
         img->initialized = true;
     return img;
+}
+
+/* A 64-bit program linked at a fixed base above 4 GB without fixups (AutoHotkey, /FIXED builds) loads low
+   anyway: such code cannot hold an address of itself in a 32-bit displacement, so it reaches its own data
+   RIP-relative and the only absolute addresses are 64-bit pointers in data, aligned or not, (vtables, pointer
+   tables, TLS and load-config entries) and movabs immediates in code. Each value inside the image's range
+   moves by delta; resources and unwind data, which hold only offsets, are left alone. */
+static void guess_relocations(const struct pe_info *pe, uint8_t *mem, uint64_t delta)
+{
+    uint64_t lo = pe->image_base, hi = pe->image_base + pe->image_size;
+    const uint8_t *sec = mem + pe->opt + rd16(mem + pe->coff + 16);
+    for (uint16_t i = 0; i < pe->sections; i++, sec += 40) {
+        uint32_t va = rd32(sec + 12), vsize = MAX(rd32(sec + 8), rd32(sec + 16)), flags = rd32(sec + 36);
+        if (va >= pe->image_size || !memcmp(sec, ".rsrc", 6) || !memcmp(sec, ".pdata", 7) ||
+            !memcmp(sec, ".reloc", 7))
+            continue;
+        uint32_t end = (uint32_t)MIN((uint64_t)va + vsize, (uint64_t)pe->image_size);
+        uint64_t v;
+        if (flags & 0x20000000u) { /* code: REX.W B8+r imm64 */
+            for (uint32_t a = va; a + 10 <= end; a++) {
+                if ((mem[a] & 0xf8) != 0x48 || (mem[a + 1] & 0xf8) != 0xb8)
+                    continue;
+                memcpy(&v, mem + a + 2, 8);
+                if (v >= lo && v <= hi) {
+                    v += delta;
+                    memcpy(mem + a + 2, &v, 8);
+                    a += 9;
+                }
+            }
+            continue;
+        }
+        /* packed structures hold pointers at any offset; a real pointer seen a few bytes early or late is far
+           outside the range, so a byte-by-byte scan finds each one once */
+        for (uint32_t a = va; a + 8 <= end; a++) {
+            if (mem[a + 4] != (uint8_t)(lo >> 32) || mem[a + 5] || mem[a + 6] || mem[a + 7])
+                continue;
+            memcpy(&v, mem + a, 8);
+            if (v >= lo && v <= hi) {
+                v += delta;
+                memcpy(mem + a, &v, 8);
+                a += 7;
+            }
+        }
+    }
 }
 
 static bool find_in_assemblies(const char *name, const char *dir, char *out)
