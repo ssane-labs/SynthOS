@@ -2741,6 +2741,34 @@ void wm_begin_move(struct window *w)
     drag_y = mouse_y - w->frame.y;
 }
 
+/* ... or to resize it from the edges (1 right, 2 bottom, 4 left, 8 top) */
+void wm_begin_resize(struct window *w, int edges)
+{
+    if (drag != DRAG_CLIENT || drag_win != w || !(w->flags & WIN_RESIZABLE) || !edges)
+        return;
+    drag = DRAG_RESIZE;
+    drag_edges = edges;
+    drag_x = mouse_x;
+    drag_y = mouse_y;
+    drag_frame = w->frame;
+}
+
+/* a program that draws its own title bar takes the title band into its content; the window controls stay on
+ * top */
+void wm_set_fullsize(struct window *w, bool on)
+{
+    if (!w || !(w->flags & WIN_FULLSIZE) == !on)
+        return;
+    if (on)
+        w->flags |= WIN_FULLSIZE;
+    else
+        w->flags &= ~WIN_FULLSIZE;
+    w->toolbar_h = on ? TITLE_HEIGHT : 0;
+    alloc_surface(w);
+    send(w, &(struct gui_event){.type = EV_RESIZE});
+    damage_window(w);
+}
+
 static void mouse_up(unsigned button)
 {
     struct window *w = drag_win;

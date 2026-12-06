@@ -105,6 +105,11 @@ enum {
     WM_MBUTTONDOWN = 0x0207,
     WM_MBUTTONUP = 0x0208,
     WM_MOUSEWHEEL = 0x020a,
+    WM_NCMOUSEMOVE = 0x00a0,
+    WM_NCLBUTTONDOWN = 0x00a1,
+    WM_NCLBUTTONUP = 0x00a2,
+    WM_NCLBUTTONDBLCLK = 0x00a3,
+    WM_NCRBUTTONDOWN = 0x00a4,
     WM_NCRBUTTONUP = 0x00a5,
     WM_MOUSEHOVER = 0x02a1,
     WM_MOUSELEAVE = 0x02a3,
@@ -233,6 +238,8 @@ struct w32_window {
     struct rect caption;
     uint64_t caption_due;
     uint8_t caption_tries;
+    bool own_frame;  /* WM_NCCALCSIZE left the title band to the program, which draws its own title bar */
+    int8_t nc_press; /* the WM_NCHITTEST button (minimize, maximize, close) the left button went down on */
     struct subclasses *subs;
     struct w32_scroll bars[3];
     bool rich;

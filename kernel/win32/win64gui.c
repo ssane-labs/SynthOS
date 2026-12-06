@@ -10,6 +10,13 @@
 #define WM_NCCREATE 0x0081
 #define GWLP_WNDPROC (-4)
 #define CS_MAGIC 0x32335343u
+#define MSG_MAGIC 0x3233534du
+#define WM_WINDOWPOSCHANGING 0x0046
+#define WM_WINDOWPOSCHANGED 0x0047
+#define WM_NCCALCSIZE 0x0083
+#define WM_DRAWITEM 0x002b
+#define WM_MEASUREITEM 0x002c
+#define WM_DELETEITEM 0x002d
 
 #define ENUM4 0x104
 #define ENUM3 0x103
@@ -51,10 +58,95 @@ static void put64(void *p, uint64_t v)
     memcpy(p, &v, 8);
 }
 
+/* a window handle, or HWND_TOP/BOTTOM/TOPMOST/NOTOPMOST in WINDOWPOS.hwndInsertAfter, as 64-bit code has it
+ */
+static uint64_t hwnd64(uint32_t v)
+{
+    return v >= 0xfffffff0u ? (uint64_t)(int64_t)(int32_t)v : v;
+}
+
+/* WINDOWPOS: two window handles, then x, y, cx, cy and flags (28 bytes; 40 in 64-bit code) */
+static void pos_to64(uint8_t *d, const uint8_t *s)
+{
+    put64(d, hwnd64(rd32(s)));
+    put64(d + 8, hwnd64(rd32(s + 4)));
+    memcpy(d + 16, s + 8, 20);
+}
+
+/* The structures the system hands a window procedure that hold handles or pointers (WINDOWPOS,
+   NCCALCSIZE_PARAMS, DRAWITEMSTRUCT, MEASUREITEMSTRUCT, DELETEITEMSTRUCT) in their 64-bit layout, followed by
+   a tag and the 32-bit structure's address (lparam32() goes back to it). Returns the 64-bit copy or 0. */
+static uint32_t msg64_make(uint32_t msg, uint32_t wp, uint32_t lp, uint8_t *b)
+{
+    const uint8_t *s = P(lp);
+    uint32_t tag = 0;
+    switch (msg) {
+    case WM_WINDOWPOSCHANGING:
+    case WM_WINDOWPOSCHANGED:
+        pos_to64(b, s);
+        tag = 40;
+        break;
+    case WM_NCCALCSIZE: /* three RECTs and a WINDOWPOS pointer; the WINDOWPOS goes after the tag */
+        if (!wp)
+            return 0;
+        memcpy(b, s, 48);
+        if (rd32(s + 48)) {
+            pos_to64(b + 64, P(rd32(s + 48)));
+            put64(b + 48, U(b + 64));
+        }
+        tag = 56;
+        break;
+    case WM_DRAWITEM: /* five UINTs, the control, the DC, the RECT and the item data */
+        memcpy(b, s, 20);
+        put64(b + 24, rd32(s + 20));
+        put64(b + 32, rd32(s + 24));
+        memcpy(b + 40, s + 28, 16);
+        put64(b + 56, w64_high_back(rd32(s + 44)));
+        tag = 64;
+        break;
+    case WM_MEASUREITEM: /* five UINTs and the item data */
+        memcpy(b, s, 20);
+        put64(b + 24, w64_high_back(rd32(s + 20)));
+        tag = 32;
+        break;
+    case WM_DELETEITEM: /* three UINTs, the control and the item data */
+        memcpy(b, s, 12);
+        put64(b + 16, rd32(s + 12));
+        put64(b + 24, w64_high_back(rd32(s + 16)));
+        tag = 32;
+        break;
+    default:
+        return 0;
+    }
+    put32(b + tag, MSG_MAGIC);
+    put32(b + tag + 4, lp);
+    return U(b);
+}
+
+/* what the window procedure may have changed goes back into the 32-bit structure */
+static void msg_back(uint32_t msg, uint32_t lp, const uint8_t *b)
+{
+    uint8_t *s = P(lp);
+    if (msg == WM_WINDOWPOSCHANGING)
+        memcpy(s + 8, b + 16, 20);
+    else if (msg == WM_NCCALCSIZE)
+        memcpy(s, b, 48);
+    else if (msg == WM_MEASUREITEM)
+        memcpy(s + 12, b + 12, 8);
+}
+
 static uint32_t WINAPI bridge4(struct thunk *t, uint32_t h, uint32_t msg, uint32_t wp, uint32_t lp)
 {
     uint64_t args[4] = {h, msg, w64_high_back(wp), w64_high_back(lp)};
     uint8_t cs[88];
+    uint64_t big[14];
+    uint32_t conv = lp ? msg64_make(msg, wp, lp, (uint8_t *)big) : 0;
+    if (conv) {
+        args[3] = conv;
+        uint32_t r = (uint32_t)w64_call(t->fn, 4, args);
+        msg_back(msg, lp, (const uint8_t *)big);
+        return r;
+    }
     if ((msg == WM_CREATE || msg == WM_NCCREATE) && lp) {
         const uint32_t *src = P(lp);
         memset(cs, 0, sizeof(cs));
@@ -172,16 +264,43 @@ static bool is_stub_for(uint64_t addr, w64_handler fn, void **target)
     return !(addr >> 32) && w64_stub_info(addr, fn, target);
 }
 
-static uint32_t lparam32(uint64_t msg, uint64_t lp)
+static uint32_t lparam32(uint64_t msg, uint64_t wp, uint64_t lp)
 {
-    if (((uint32_t)msg == WM_CREATE || (uint32_t)msg == WM_NCCREATE) && lp && rd32(P(lp + 80)) == CS_MAGIC)
+    uint32_t m = (uint32_t)msg, tag = m == WM_WINDOWPOSCHANGING || m == WM_WINDOWPOSCHANGED ? 40
+                                      : m == WM_NCCALCSIZE && wp                            ? 56
+                                      : m == WM_DRAWITEM                                    ? 64
+                                      : m == WM_MEASUREITEM || m == WM_DELETEITEM           ? 32
+                                                                                            : 0;
+    if ((m == WM_CREATE || m == WM_NCCREATE) && lp && rd32(P(lp + 80)) == CS_MAGIC)
         return rd32(P(lp + 84));
+    if (tag && lp && rd32(P(lp + tag)) == MSG_MAGIC)
+        return rd32(P(lp + tag + 4));
     return U(P(lp));
+}
+
+/* a 32-bit window procedure (DefWindowProc, a built-in control) handled a structure msg64_make() made: what
+   it changed goes into the 64-bit copy the program holds */
+static uint32_t synced(uint32_t r, uint64_t msg, uint64_t wp, uint64_t lp)
+{
+    uint32_t orig = lparam32(msg, wp, lp);
+    if (lp && orig != U(P(lp))) {
+        uint32_t m = (uint32_t)msg;
+        uint8_t *b = P(lp);
+        const uint8_t *s = P(orig);
+        if (m == WM_WINDOWPOSCHANGING)
+            memcpy(b + 16, s + 8, 20);
+        else if (m == WM_NCCALCSIZE)
+            memcpy(b, s, 48);
+        else if (m == WM_MEASUREITEM)
+            memcpy(b + 12, s + 12, 8);
+    }
+    return r;
 }
 
 static uint64_t h_proc32(uint64_t *a, const uint64_t *f, void *t)
 {
-    return w64_ret((uint32_t)T32(t, U(P(a[0])), U(P(a[1])), U(P(a[2])), lparam32(a[1], a[3])));
+    return w64_ret(synced((uint32_t)T32(t, U(P(a[0])), U(P(a[1])), U(P(a[2])), lparam32(a[1], a[2], a[3])),
+                          a[1], a[2], a[3]));
 }
 
 static void class_to32(const uint8_t *c, uint32_t *o, uint32_t style)
@@ -329,20 +448,25 @@ static uint64_t h_call_window_proc(uint64_t *a, const uint64_t *f, void *t)
 {
     void *target;
     if (is_stub_for(a[0], h_proc32, &target))
-        return w64_ret((uint32_t)T32(target, U(P(a[1])), U(P(a[2])), U(P(a[3])), lparam32(a[2], a[4])));
+        return w64_ret(
+            synced((uint32_t)T32(target, U(P(a[1])), U(P(a[2])), U(P(a[3])), lparam32(a[2], a[3], a[4])),
+                   a[2], a[3], a[4]));
     for (struct thunk *th = w32->w64_thunks; th; th = th->next)
         if (U(th) == a[0])
             a[0] = th->fn;
     /* a built-in window procedure lives in the kernel; anything in the program's memory is its own 64-bit code,
        a window thunk it built in the heap (ATL) as well */
     if (a[0] >= VMM_USER_END && a[0] >> 32 == 0 && !w64_is_code64(a[0]))
-        return w64_ret((uint32_t)T32(P(a[0]), U(P(a[1])), U(P(a[2])), U(P(a[3])), lparam32(a[2], a[4])));
+        return w64_ret(
+            synced((uint32_t)T32(P(a[0]), U(P(a[1])), U(P(a[2])), U(P(a[3])), lparam32(a[2], a[3], a[4])),
+                   a[2], a[3], a[4]));
     return w64_call(a[0], 4, a + 1);
 }
 
 static uint64_t h_def_proc(uint64_t *a, const uint64_t *f, void *t)
 {
-    return w64_ret((uint32_t)T32(t, U(P(a[0])), U(P(a[1])), U(P(a[2])), lparam32(a[1], a[3])));
+    return w64_ret(synced((uint32_t)T32(t, U(P(a[0])), U(P(a[1])), U(P(a[2])), lparam32(a[1], a[2], a[3])),
+                          a[1], a[2], a[3]));
 }
 
 static uint64_t h_dialog(uint64_t *a, const uint64_t *f, void *t)

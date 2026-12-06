@@ -502,6 +502,8 @@ void wm_move(struct window *w, int x, int y);
 void wm_resize_client(struct window *w, int cw, int ch);
 void wm_toggle_maximize(struct window *w);
 void wm_begin_move(struct window *w);
+void wm_begin_resize(struct window *w, int edges);
+void wm_set_fullsize(struct window *w, bool on);
 void wm_toggle_fullscreen(struct window *w);
 /* A window without a frame over a whole screen (a game's borderless one): in front of the menu bar and the Dock */
 void wm_cover_screen(struct window *w, bool on);

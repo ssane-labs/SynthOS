@@ -760,13 +760,15 @@ static struct thumb {
     uint32_t size;
     struct canvas c;
     bool failed;
-} thumbs[THUMBS];
+} *thumbs; /* THUMBS of them, made when the first is needed */
 static int thumb_next;
 
 static const struct canvas *thumbnail(struct files *f, const struct entry *e)
 {
     char path[PATH_MAX_LEN];
     child_path(f, e->name, path);
+    if (!thumbs && !(thumbs = kzalloc(THUMBS * sizeof(*thumbs))))
+        return NULL;
     for (int i = 0; i < THUMBS; i++)
         if (thumbs[i].size == e->size && !strcmp(thumbs[i].path, path))
             return thumbs[i].failed ? NULL : &thumbs[i].c;

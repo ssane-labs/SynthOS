@@ -650,6 +650,8 @@ static uint32_t mods_to_mk(void)
 }
 
 /* the pointer left w: controls always hear it, other windows when they asked with TrackMouseEvent */
+static void frame_calc(struct w32_window *w);
+
 static void mouse_left(struct w32_window *w, bool always)
 {
     if (!w || !w32_win(w))
@@ -808,7 +810,8 @@ static HANDLE create_window(DWORD ex, const char *class_name, const char *title,
         HANDLE after;
     } cbt = {&cs, NULL};
     bool created = !w32_call_hooks(WH_CBT, HCBT_CREATEWND, (WPARAM)(uintptr_t)w, (LPARAM)&cbt) &&
-                   w32_send(w, WM_NCCREATE, 0, (LPARAM)&cs) && w32_send(w, WM_CREATE, 0, (LPARAM)&cs) != -1;
+                   w32_send(w, WM_NCCREATE, 0, (LPARAM)&cs) && (frame_calc(w), true) &&
+                   w32_send(w, WM_CREATE, 0, (LPARAM)&cs) != -1;
     w32_free(wide_title);
     w32_free(wide_class);
     if (!created) {
@@ -939,6 +942,7 @@ static BOOL WINAPI DestroyWindow(HANDLE h)
 static void send_size_move(struct w32_window *w)
 {
     w->need_size = false;
+    frame_calc(w);
     WPARAM how = w->wm && (w->wm->flags & WIN_MAXIMIZED) ? 2 /* SIZE_MAXIMIZED */ : 0;
     w32_send(w, WM_SIZE, how, (LPARAM)((uint32_t)w->rect.w | (uint32_t)w->rect.h << 16));
     w32_send(w, WM_MOVE, 0, (LPARAM)((uint32_t)(uint16_t)w->rect.x | (uint32_t)(uint16_t)w->rect.y << 16));
@@ -1165,6 +1169,44 @@ static BOOL WINAPI AdjustWindowRect(RECT *r, DWORD style, BOOL menu)
     return AdjustWindowRectEx(r, style, menu, 0);
 }
 
+/* WM_NCCALCSIZE: a titled top-level window whose program keeps the title band for itself (its client area
+   starts at the top of the window) gets a full-size window manager window, the window controls over its top
+   left corner */
+static void frame_calc(struct w32_window *w)
+{
+    if (!w->wm || is_child(w) || (w->wm->flags & WIN_BARE) || w->destroyed)
+        return;
+    struct rect f = w->wm->frame;
+    struct {
+        HANDLE hwnd, after;
+        int x, y, cx, cy;
+        UINT flags;
+    } pos = {w, NULL, f.x, f.y, f.w, f.h, 0x20};
+    struct {
+        RECT r[3];
+        void *pos;
+    } p = {{{f.x, f.y, f.x + f.w, f.y + f.h},
+            {f.x, f.y, f.x + f.w, f.y + f.h},
+            {f.x, f.y, f.x + f.w, f.y + f.h}},
+           &pos};
+    w32_send(w, WM_NCCALCSIZE, TRUE, (LPARAM)&p);
+    bool own = p.r[0].top < f.y + TITLE_HEIGHT / 2;
+    if (own == w->own_frame)
+        return;
+    w->own_frame = own;
+    /* a whole title bar of its own has its own buttons: they take the place of the window controls */
+    if (own)
+        w->wm->flags |= WIN_OWNCONTROLS;
+    else
+        w->wm->flags &= ~WIN_OWNCONTROLS;
+    w->caption = (struct rect){0, 0, 0, 0};
+    w->caption_due = own ? 0 : hal_ticks_ms() + 200;
+    w->caption_tries = 0;
+    wm_set_fullsize(w->wm, own);
+    struct rect cr = wm_client_rect(w->wm);
+    w->rect = (struct rect){0, 0, cr.w, cr.h};
+}
+
 static void send_pos_changed(struct w32_window *w, bool move, bool size)
 {
     struct rect r = screen_rect(w);
@@ -1192,6 +1234,8 @@ static void move_window(struct w32_window *w, int x, int y, int width, int heigh
             struct rect f = w->wm->frame;
             cover_check(w->wm, move ? x : f.x, move ? y : f.y, size ? width : f.w, size ? height : f.h);
         }
+        if (size && !bare)
+            frame_calc(w);
         if (size && !(w->wm->flags & WIN_FULLSCREEN && bare)) {
             int ch = height - (w->wm->flags & WIN_FULLSIZE ? 0 : TITLE_HEIGHT);
             wm_resize_client(w->wm, MAX(width, bare ? 1 : 120), MAX(ch, bare ? 1 : 40));
@@ -1301,6 +1345,8 @@ static BOOL WINAPI SetWindowPos(HANDLE h, HANDLE after, int x, int y, int cx, in
         }
         move_window(w, x, y, cx, cy, move, size);
     }
+    if (flags & 0x20) /* SWP_FRAMECHANGED */
+        frame_calc(w);
     if (flags & 0x40)
         show(w, flags & 0x10 ? SW_SHOWNA : 5);
     if (flags & 0x80)
@@ -1506,6 +1552,37 @@ static LRESULT text_message(struct w32_window *w, UINT msg, WPARAM wp, LPARAM lp
 }
 
 static void system_menu(struct w32_window *w, int x, int y);
+enum { HT_CAPTION = 2, HT_MIN = 8, HT_MAX = 9, HT_LEFT = 10, HT_BOTTOMRIGHT = 17, HT_CLOSEBOX = 20 };
+
+/* the left button on the parts of a title bar a program draws itself (what WM_NCHITTEST said is there) */
+static LRESULT nc_button(struct w32_window *w, UINT msg, int hit)
+{
+    /* HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT as window manager
+     * edges */
+    static const uint8_t edges[] = {4, 1, 8, 12, 9, 2, 6, 3};
+    w = w32_top(w);
+    if (!w || !w->wm)
+        return 0;
+    bool max = w->wm->flags & WIN_MAXIMIZED;
+    if (msg == WM_NCLBUTTONDBLCLK && hit == HT_CAPTION && (w->style & WS_MAXIMIZEBOX))
+        w32_send(w, WM_SYSCOMMAND, max ? SC_RESTORE : SC_MAXIMIZE, 0);
+    else if (msg == WM_NCLBUTTONDOWN && hit == HT_CAPTION)
+        wm_begin_move(w->wm);
+    else if (msg == WM_NCLBUTTONDOWN && hit >= HT_LEFT && hit <= HT_BOTTOMRIGHT)
+        wm_begin_resize(w->wm, edges[hit - HT_LEFT]);
+    else if (msg == WM_NCLBUTTONDOWN)
+        w->nc_press = (int8_t)(hit == HT_MIN || hit == HT_MAX || hit == HT_CLOSEBOX ? hit : 0);
+    else if (msg == WM_NCLBUTTONUP && hit && hit == w->nc_press) {
+        w->nc_press = 0;
+        w32_send(w, WM_SYSCOMMAND,
+                 hit == HT_MIN        ? SC_MINIMIZE
+                 : hit == HT_CLOSEBOX ? SC_CLOSE
+                 : max                ? SC_RESTORE
+                                      : SC_MAXIMIZE,
+                 0);
+    }
+    return 0;
+}
 
 static LRESULT def_proc(HANDLE h, UINT msg, WPARAM wp, LPARAM lp, bool unicode)
 {
@@ -1546,6 +1623,18 @@ static LRESULT def_proc(HANDLE h, UINT msg, WPARAM wp, LPARAM lp, bool unicode)
         return 0;
     case WM_GETFONT: return (LRESULT)w->font;
     case WM_NCHITTEST: return 1;
+    case WM_NCCALCSIZE: {
+        RECT *r =
+            (RECT *)lp; /* NCCALCSIZE_PARAMS starts with the proposed window rectangle, as does a RECT */
+        struct w32_window *top = w32_top(w);
+        if (r && top == w && w->wm && !(w->wm->flags & WIN_BARE))
+            r->top += TITLE_HEIGHT;
+        return 0;
+    }
+    case WM_NCLBUTTONDOWN:
+    case WM_NCLBUTTONUP:
+    case WM_NCLBUTTONDBLCLK:
+        return nc_button(w, msg, (int)wp);
     case WM_MOUSEACTIVATE: return 1;
     case WM_RBUTTONUP: {
         int sx, sy;
@@ -2351,7 +2440,9 @@ static void probe_captions(uint32_t me)
         if (!w->caption_due || now < w->caption_due || w->thread != me || !w->wm || !w->visible || w->destroyed)
             continue;
         w->caption = (struct rect){0, 0, 0, 0};
-        if (probe_caption(w)) {
+        if (w->own_frame) {
+            w->caption_due = 0;
+        } else if (probe_caption(w)) {
             w->caption_due = 0;
             cover_caption(w);
             w32_damage(w, w->caption);
@@ -4675,6 +4766,40 @@ static struct w32_window *window_at(struct w32_window *w, int x, int y)
     return NULL;
 }
 
+/* a program that draws its own title bar says with WM_NCHITTEST where its caption, edges and buttons are; the
+   mouse there makes non-client messages, which DefWindowProc turns into moving, resizing and the window
+   commands */
+static bool nc_mouse(struct w32_window *top, struct w32_window *w, struct gui_event *e)
+{
+    int sx, sy;
+    client_origin(top, &sx, &sy);
+    LPARAM lp = (LPARAM)((uint32_t)(uint16_t)(e->x + sx) | (uint32_t)(uint16_t)(e->y + sy) << 16);
+    int hit = (int)w32_send(w, WM_NCHITTEST, 0, lp);
+    while (hit == -1 && w != top && is_child(w)) { /* HTTRANSPARENT: the window under it answers */
+        w = w->parent;
+        hit = (int)w32_send(w, WM_NCHITTEST, 0, lp);
+    }
+    if (hit == 1 || hit <= 0)
+        return false;
+    UINT msg = WM_NCMOUSEMOVE;
+    if (e->type == EV_MOUSE_DOWN && e->button == BUTTON_RIGHT)
+        msg = WM_NCRBUTTONDOWN;
+    else if (e->type == EV_MOUSE_DOWN && e->button == BUTTON_LEFT)
+        msg = e->clicks >= 2 ? WM_NCLBUTTONDBLCLK : WM_NCLBUTTONDOWN;
+    else if (e->type == EV_MOUSE_UP && e->button == BUTTON_RIGHT)
+        msg = WM_NCRBUTTONUP;
+    else if (e->type == EV_MOUSE_UP && e->button == BUTTON_LEFT)
+        msg = WM_NCLBUTTONUP;
+    else if (e->type != EV_MOUSE_MOVE)
+        return false;
+    if (msg == WM_NCMOUSEMOVE && hover) {
+        mouse_left(hover, false);
+        hover = NULL;
+    }
+    w32_post(w, msg, (WPARAM)hit, lp);
+    return true;
+}
+
 static void mouse_message(struct w32_window *top, struct gui_event *e)
 {
     struct w32_window *target = capture && w32_top(capture) == top ? capture : NULL;
@@ -4684,6 +4809,8 @@ static void mouse_message(struct w32_window *top, struct gui_event *e)
             target = top;
     }
     if (!target->enabled)
+        return;
+    if (top->own_frame && target != capture && e->type != EV_WHEEL && nc_mouse(top, target, e))
         return;
     struct rect a = w32_area(target);
     int x = e->x - a.x, y = e->y - a.y;
@@ -5107,6 +5234,7 @@ static void bridge_dispatch(struct window *wm, struct gui_event *e)
         w32_post(w, WM_KILLFOCUS, 0, 0);
         break;
     case EV_RESIZE: {
+        frame_calc(w);
         struct rect r = wm_client_rect(wm);
         w->rect.w = r.w;
         w->rect.h = r.h;
