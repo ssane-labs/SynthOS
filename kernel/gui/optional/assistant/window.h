@@ -180,6 +180,48 @@ static void stop_answer(void)
     chat_invalidate();
 }
 
+/* ---- the same conversation from Remote Access ---- */
+
+static bool remote_send(const char *text)
+{
+    char path[160];
+    if (busy() || reading.active || (!loaded && !default_model(path, sizeof(path))))
+        return false;
+    gui_send(text);
+    return true;
+}
+
+static int remote_state(char *reply, size_t cap, char *label, size_t label_cap)
+{
+    char path[160];
+    label[0] = reply[0] = 0;
+    if (reading.active)
+        return 3;
+    if (!loaded && (reading.error[0] || !default_model(path, sizeof(path)))) {
+        str_copy(reply,
+                 reading.error[0] ? reading.error : "There is no model yet: open the Assistant to get one",
+                 cap);
+        return -1;
+    }
+    if (gui_agent.state == AG_APPROVE)
+        str_copy(label, gui_agent.call_label, label_cap);
+    const char *src = gui_agent.state == AG_PREFILL || gui_agent.state == AG_DECODE ? gui_agent.reply : "";
+    for (int i = gui_agent.count - 1; !*src && i >= 0; i--)
+        if (gui_agent.msgs[i].role == R_ASSISTANT)
+            src = gui_agent.msgs[i].text;
+        else if (gui_agent.msgs[i].role == R_USER)
+            break;
+    visible_reply(src, reply, cap);
+    return gui_agent.state == AG_APPROVE ? 2 : gui_agent.state == AG_IDLE ? 0 : 1;
+}
+
+static void remote_approve(bool allowed)
+{
+    if (gui_agent.state == AG_APPROVE)
+        agent_finish_tool(&gui_agent, allowed);
+    chat_invalidate();
+}
+
 /* ---- the orb: the assistant without a chat window ----
    A glass drop slides out from under the menu bar (the window's own glass, round). In it the "core": a bead of the
    SynthOS colours that swirls slowly when idle, faster while it thinks, and breathes with the voice when listening or

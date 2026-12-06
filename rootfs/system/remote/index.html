@@ -1,0 +1,514 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#f2f2f7">
+<title>SynthOS Remote</title>
+<style>
+:root {
+  --bg: #f2f2f7; --card: rgba(255,255,255,.78); --solid: #fff; --text: #1d1d1f; --second: #6e6e73; --third: #a1a1a6;
+  --sep: rgba(60,60,67,.14); --accent: #007aff; --red: #ff3b30; --green: #34c759; --field: rgba(118,118,128,.12);
+  --bubble: #e9e9eb; --shadow: 0 8px 30px rgba(0,0,0,.08);
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #000; --card: rgba(28,28,30,.78); --solid: #1c1c1e; --text: #f5f5f7; --second: #98989d; --third: #636366;
+    --sep: rgba(84,84,88,.5); --accent: #0a84ff; --red: #ff453a; --green: #30d158; --field: rgba(118,118,128,.24);
+    --bubble: #2c2c2e; --shadow: 0 8px 30px rgba(0,0,0,.4); }
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+  font: 16px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Inter, Roboto, sans-serif; }
+button { font: inherit; color: var(--accent); background: none; border: 0; padding: 0; cursor: pointer; }
+input, textarea { font: inherit; color: var(--text); }
+.hidden { display: none !important; }
+
+/* sign in */
+#login { min-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px; }
+.mark { font-weight: 900; font-size: 54px; letter-spacing: 2px; line-height: 1; margin-bottom: 6px; position: relative; }
+.mark span { color: var(--accent); }
+.sub { color: var(--second); margin-bottom: 28px; text-align: center; }
+.card { background: var(--card); backdrop-filter: blur(30px) saturate(1.8); -webkit-backdrop-filter: blur(30px) saturate(1.8);
+  border: 0.5px solid var(--sep); border-radius: 14px; box-shadow: var(--shadow); }
+.form { width: 100%; max-width: 360px; overflow: hidden; }
+.form input { display: block; width: 100%; border: 0; background: transparent; padding: 14px 16px; outline: none; }
+.form input + input { border-top: 0.5px solid var(--sep); }
+.primary { display: block; width: 100%; max-width: 360px; margin-top: 16px; padding: 13px; border-radius: 12px;
+  background: var(--accent); color: #fff; font-weight: 600; }
+.primary:disabled { opacity: .5; }
+.error { color: var(--red); min-height: 22px; margin-top: 12px; font-size: 14px; text-align: center; max-width: 360px; }
+
+/* the app */
+#app { height: 100%; display: flex; flex-direction: column; }
+header { display: flex; align-items: center; gap: 10px; padding: calc(env(safe-area-inset-top) + 10px) 16px 10px;
+  background: var(--card); backdrop-filter: blur(30px) saturate(1.8); -webkit-backdrop-filter: blur(30px) saturate(1.8);
+  border-bottom: 0.5px solid var(--sep); position: relative; z-index: 2; }
+header h1 { font-size: 17px; font-weight: 600; margin: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+main { flex: 1; overflow: auto; -webkit-overflow-scrolling: touch; }
+nav { display: flex; background: var(--card); backdrop-filter: blur(30px) saturate(1.8); -webkit-backdrop-filter: blur(30px) saturate(1.8);
+  border-top: 0.5px solid var(--sep); padding-bottom: env(safe-area-inset-bottom); }
+nav button { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 7px 0 6px;
+  color: var(--third); font-size: 10.5px; font-weight: 500; }
+nav button.on { color: var(--accent); }
+nav svg { width: 25px; height: 25px; }
+.icon { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.pad { padding: 16px; }
+
+/* files */
+.crumbs { display: flex; gap: 4px; overflow-x: auto; white-space: nowrap; font-size: 14px; color: var(--second); padding: 12px 16px 4px; }
+.crumbs button { color: var(--accent); font-size: 14px; }
+.list { margin: 8px 16px 24px; overflow: hidden; }
+.row { display: flex; align-items: center; gap: 12px; padding: 10px 14px; min-height: 52px; cursor: pointer; position: relative; }
+.row + .row::before { content: ""; position: absolute; top: 0; left: 56px; right: 0; border-top: 0.5px solid var(--sep); }
+.row:active { background: var(--field); }
+.row .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .meta { font-size: 13px; color: var(--second); }
+.ficon { width: 30px; height: 30px; flex: none; }
+.empty { color: var(--second); text-align: center; padding: 40px 16px; }
+.tools { display: flex; gap: 18px; }
+
+/* sheet */
+.dim { position: fixed; inset: 0; background: rgba(0,0,0,.32); z-index: 10; display: flex; align-items: flex-end; justify-content: center; }
+.sheet { width: 100%; max-width: 640px; max-height: 92%; display: flex; flex-direction: column; border-radius: 14px 14px 0 0;
+  background: var(--solid); padding-bottom: env(safe-area-inset-bottom); animation: up .32s cubic-bezier(.2,.9,.3,1); }
+@keyframes up { from { transform: translateY(100%); } }
+.sheet .bar { display: flex; align-items: center; gap: 12px; padding: 14px 16px; border-bottom: 0.5px solid var(--sep); }
+.sheet .bar b { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sheet .view { flex: 1; overflow: auto; min-height: 120px; display: flex; align-items: center; justify-content: center; }
+.sheet .view img, .sheet .view video { max-width: 100%; max-height: 60vh; }
+.sheet .view pre { align-self: stretch; margin: 0; padding: 14px 16px; white-space: pre-wrap; word-break: break-word; font: 13px/1.45 ui-monospace, Menlo, monospace; }
+.sheet .view iframe { width: 100%; height: 60vh; border: 0; }
+.actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; padding: 12px 16px; }
+.actions button { padding: 11px; border-radius: 10px; background: var(--field); font-weight: 500; }
+.actions .danger { color: var(--red); }
+
+/* chat */
+#chat { display: flex; flex-direction: column; height: 100%; }
+#msgs { flex: 1; overflow: auto; padding: 16px; display: flex; flex-direction: column; gap: 8px; }
+.msg { max-width: 82%; padding: 9px 13px; border-radius: 18px; white-space: pre-wrap; word-break: break-word; }
+.msg.me { align-self: flex-end; background: var(--accent); color: #fff; }
+.msg.ai { align-self: flex-start; background: var(--bubble); }
+.msg.note { align-self: center; background: none; color: var(--second); font-size: 13px; text-align: center; }
+.approve { align-self: stretch; padding: 14px; }
+.approve .btns { display: flex; gap: 8px; margin-top: 10px; }
+.approve .btns button { flex: 1; padding: 10px; border-radius: 10px; background: var(--field); font-weight: 600; }
+.approve .btns .yes { background: var(--accent); color: #fff; }
+.compose { display: flex; gap: 8px; padding: 8px 12px; border-top: 0.5px solid var(--sep); background: var(--card); }
+.compose input { flex: 1; border: 0.5px solid var(--sep); border-radius: 18px; padding: 8px 14px; background: var(--solid); outline: none; }
+.send { width: 36px; height: 36px; border-radius: 18px; background: var(--accent); color: #fff; display: flex; align-items: center; justify-content: center; }
+.send:disabled { opacity: .4; }
+.dots::after { content: "..."; animation: dots 1.2s steps(4) infinite; display: inline-block; width: 1.2em; overflow: hidden; vertical-align: bottom; }
+@keyframes dots { from { width: 0; } }
+
+/* terminal */
+#term { display: flex; flex-direction: column; height: 100%; background: #1e1e1e; color: #e5e5e5; }
+#out { flex: 1; overflow: auto; margin: 0; padding: 12px; white-space: pre-wrap; word-break: break-word; font: 13px/1.45 ui-monospace, Menlo, Consolas, monospace; }
+#out .cmd { color: #64d2ff; }
+.tline { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-top: 1px solid #333; font: 13px ui-monospace, Menlo, monospace; }
+.tline span { color: #64d2ff; white-space: nowrap; max-width: 40%; overflow: hidden; text-overflow: ellipsis; }
+.tline input { flex: 1; background: transparent; border: 0; outline: none; color: #fff; font: inherit; }
+
+/* screen */
+#screen { display: flex; flex-direction: column; height: 100%; background: #000; }
+#stage { flex: 1; overflow: hidden; position: relative; touch-action: none; display: flex; align-items: center; justify-content: center; }
+#canvas { image-rendering: auto; touch-action: none; transform-origin: 0 0; position: absolute; left: 0; top: 0; }
+#pointer { position: absolute; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 7px; border: 2px solid #fff;
+  background: rgba(0,122,255,.7); pointer-events: none; box-shadow: 0 0 0 1px rgba(0,0,0,.4); }
+.keys { display: flex; gap: 6px; padding: 6px 8px; overflow-x: auto; background: #1c1c1e; }
+.keys button { flex: none; color: #fff; background: #3a3a3c; border-radius: 7px; padding: 7px 10px; font-size: 14px; min-width: 40px; }
+.keys button.on { background: var(--accent); }
+#kbd { position: absolute; left: -1000px; width: 10px; opacity: 0; }
+.status { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); color: #fff; background: rgba(0,0,0,.6);
+  padding: 4px 12px; border-radius: 12px; font-size: 13px; pointer-events: none; }
+</style>
+</head>
+<body>
+
+<section id="login" class="hidden">
+  <div class="mark">SYNTH</div>
+  <div class="sub" id="loginsub">Sign in to use this computer remotely</div>
+  <form class="card form" id="lf" autocomplete="on">
+    <input id="lu" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" placeholder="Account name" required>
+    <input id="lp" name="password" type="password" autocomplete="current-password" placeholder="Password">
+  </form>
+  <button class="primary" id="lb" form="lf" type="submit">Sign In</button>
+  <div class="error" id="le"></div>
+</section>
+
+<section id="app" class="hidden">
+  <header>
+    <h1 id="title">Files</h1>
+    <div class="tools" id="tools"></div>
+  </header>
+  <main id="main"></main>
+  <nav id="tabs"></nav>
+</section>
+
+<input type="file" id="picker" multiple class="hidden">
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const svg = (paths, cls) => `<svg class="${cls || "icon"}" viewBox="0 0 24 24">${paths}</svg>`;
+const I = {
+  files: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  chat: '<path d="M4 5h16v11H9l-5 4z"/>',
+  term: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M12 15h5"/>',
+  screen: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',
+  up: '<path d="M12 19V5M6 11l6-6 6 6"/>', upload: '<path d="M12 16V4M7 9l5-5 5 5M5 20h14"/>',
+  folderplus: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v6M9 13h6"/>',
+  out: '<path d="M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10"/>', send: '<path d="M12 19V5M6 11l6-6 6 6"/>',
+  close: '<path d="M6 6l12 12M18 6 6 18"/>', kbd: '<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/>',
+  zoom: '<circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5M11 8v6M8 11h6"/>', lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+};
+const FOLDER = '<svg class="ficon" viewBox="0 0 30 30"><path d="M3 8.5A2.5 2.5 0 0 1 5.5 6h6l2.5 2.5h10.5A2.5 2.5 0 0 1 27 11v12a2.5 2.5 0 0 1-2.5 2.5h-19A2.5 2.5 0 0 1 3 23z" fill="#5ac8fa"/><path d="M3 12h24v11a2.5 2.5 0 0 1-2.5 2.5h-19A2.5 2.5 0 0 1 3 23z" fill="#34aadc"/></svg>';
+const FILE = (c) => `<svg class="ficon" viewBox="0 0 30 30"><path d="M7 3h11l6 6v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" fill="var(--field)" stroke="var(--sep)"/><path d="M18 3v6h6" fill="none" stroke="var(--sep)"/><rect x="8" y="17" width="14" height="5" rx="1.5" fill="${c}"/></svg>`;
+
+let me = null, tab = "files", cwd = "", busy = false;
+
+async function api(path, body, opts) {
+  const init = body ? { method: "POST", body: body instanceof Blob ? body : new URLSearchParams(body) } : {};
+  const r = await fetch(path, Object.assign(init, opts || {}));
+  if (r.status === 401 && path !== "/api/login") { showLogin(); throw new Error("Signed out"); }
+  return r;
+}
+async function json(path, body) {
+  const r = await api(path, body);
+  const j = r.status === 204 ? {} : await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+function toast(text) {
+  const t = el("div", "status", text); t.style.position = "fixed"; t.style.top = "auto"; t.style.bottom = "90px"; t.style.zIndex = 20;
+  document.body.append(t); setTimeout(() => t.remove(), 2600);
+}
+
+/* ---- sign in ---- */
+function showLogin() {
+  stopScreen(); $("app").classList.add("hidden"); $("login").classList.remove("hidden"); $("lu").focus();
+}
+$("lf").onsubmit = async (e) => {
+  e.preventDefault(); $("le").textContent = ""; $("lb").disabled = true;
+  try {
+    await json("/api/login", { user: $("lu").value.trim(), pass: $("lp").value });
+    $("lp").value = ""; await start();
+  } catch (err) { $("le").textContent = err.message; }
+  $("lb").disabled = false;
+};
+async function start() {
+  try { me = await json("/api/me"); } catch { showLogin(); return; }
+  $("login").classList.add("hidden"); $("app").classList.remove("hidden");
+  cwd = cwd || me.home;
+  const tabs = [["files", "Files", I.files]];
+  if (me.assistant && me.control) tabs.push(["chat", "Assistant", I.chat]);
+  if (me.admin) tabs.push(["term", "Terminal", I.term]);
+  if (me.control) tabs.push(["screen", "Screen", I.screen]);
+  const nav = $("tabs"); nav.innerHTML = "";
+  for (const [id, label, icon] of tabs) {
+    const b = el("button"); b.innerHTML = svg(icon) + `<span>${label}</span>`; b.dataset.tab = id;
+    b.onclick = () => show(id); nav.append(b);
+  }
+  show(tabs.some((t) => t[0] === tab) ? tab : "files");
+}
+function setTools(list) {
+  const t = $("tools"); t.innerHTML = "";
+  for (const [icon, label, fn] of list) { const b = el("button"); b.innerHTML = svg(icon); b.title = label; b.setAttribute("aria-label", label); b.onclick = fn; t.append(b); }
+}
+function show(id) {
+  if (tab === "screen" && id !== "screen") stopScreen();
+  tab = id;
+  for (const b of $("tabs").children) b.classList.toggle("on", b.dataset.tab === id);
+  const titles = { files: "Files", chat: "Assistant", term: "Terminal", screen: "Screen" };
+  $("title").textContent = titles[id];
+  const m = $("main"); m.innerHTML = ""; m.style.overflow = id === "files" ? "auto" : "hidden";
+  ({ files: showFiles, chat: showChat, term: showTerm, screen: showScreen })[id]();
+}
+async function logout() { await api("/api/logout", {}).catch(() => {}); me = null; showLogin(); }
+
+/* ---- files ---- */
+const size = (n) => n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(0) + " KB" : n < 1073741824 ? (n / 1048576).toFixed(1) + " MB" : (n / 1073741824).toFixed(1) + " GB";
+const join = (dir, name) => (dir.endsWith("/") ? dir : dir + "/") + name;
+const parent = (p) => p.replace(/\/[^/]+\/?$/, "") || "/";
+const kind = (n) => /\.(png|jpe?g|gif|bmp|webp|svg)$/i.test(n) ? "image" : /\.(mp4|webm)$/i.test(n) ? "video" : /\.(mp3|wav|ogg|flac)$/i.test(n) ? "audio"
+  : /\.pdf$/i.test(n) ? "pdf" : /\.(txt|md|c|h|py|sh|log|conf|csv|json|html?|css|js|ini|cfg|bat|xml|ya?ml)$/i.test(n) || !/\./.test(n) ? "text" : "other";
+const color = { image: "#34c759", video: "#ff9500", audio: "#ff2d55", pdf: "#ff3b30", text: "#8e8e93", other: "#007aff" };
+
+async function showFiles() {
+  setTools([[I.up, "Up", () => { if (cwd !== "/") { cwd = parent(cwd); showFiles(); } }], [I.folderplus, "New Folder", newFolder],
+    [I.upload, "Upload", () => $("picker").click()], [I.out, "Sign Out", logout]]);
+  const m = $("main"); let data;
+  try { data = await json("/api/list?path=" + encodeURIComponent(cwd)); }
+  catch (err) { if (cwd !== me.home) { cwd = me.home; return showFiles(); } m.innerHTML = ""; m.append(el("div", "empty", err.message)); return; }
+  if (tab !== "files") return;
+  m.innerHTML = "";
+  const crumbs = el("div", "crumbs"); let acc = "";
+  const parts = data.path.split("/").filter(Boolean);
+  const root = el("button", "", "/"); root.onclick = () => { cwd = "/"; showFiles(); }; crumbs.append(root);
+  for (const p of parts) { acc += "/" + p; const at = acc; const b = el("button", "", p); b.onclick = () => { cwd = at; showFiles(); }; crumbs.append(el("span", "", "›"), b); }
+  m.append(crumbs);
+  data.entries.sort((a, b) => b.d - a.d || a.n.localeCompare(b.n, undefined, { numeric: true, sensitivity: "base" }));
+  const list = el("div", "card list");
+  for (const e of data.entries) {
+    if (e.n.startsWith(".")) continue;
+    const r = el("div", "row"); const k = e.d ? "" : kind(e.n);
+    r.innerHTML = e.d ? FOLDER : FILE(color[k]);
+    const name = el("div", "name", e.n); r.append(name);
+    if (!e.d) r.append(el("div", "meta", size(e.s)));
+    r.onclick = () => { if (e.d) { cwd = join(data.path, e.n); showFiles(); } else preview(join(data.path, e.n), e); };
+    list.append(r);
+  }
+  if (!list.children.length) m.append(el("div", "empty", "This folder is empty")); else m.append(list);
+}
+async function newFolder() {
+  const name = prompt("Name of the new folder"); if (!name) return;
+  try { await json("/api/mkdir", { path: join(cwd, name) }); showFiles(); } catch (err) { toast(err.message); }
+}
+$("picker").onchange = async () => {
+  const files = [...$("picker").files]; $("picker").value = "";
+  for (const f of files) {
+    toast("Uploading " + f.name);
+    try {
+      const r = await api(`/api/upload?dir=${encodeURIComponent(cwd)}&name=${encodeURIComponent(f.name)}`, f);
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+    } catch (err) { toast(f.name + ": " + err.message); }
+  }
+  if (tab === "files") showFiles();
+};
+function sheet(title) {
+  const dim = el("div", "dim"), s = el("div", "sheet"), bar = el("div", "bar"), x = el("button");
+  x.innerHTML = svg(I.close); x.onclick = () => dim.remove();
+  bar.append(el("b", "", title), x); s.append(bar); dim.append(s); dim.onclick = (e) => { if (e.target === dim) dim.remove(); };
+  document.body.append(dim); return { dim, s };
+}
+async function preview(path, e) {
+  const { dim, s } = sheet(e.n); const view = el("div", "view"); s.append(view);
+  const url = "/api/file?path=" + encodeURIComponent(path), k = kind(e.n);
+  if (k === "image") { const img = el("img"); img.src = url; view.append(img); }
+  else if (k === "video" || k === "audio") { const v = el(k); v.src = url; v.controls = true; v.playsInline = true; view.append(v); }
+  else if (k === "pdf") { const f = el("iframe"); f.src = url; view.append(f); }
+  else if (k === "text" && e.s < 2097152) { const pre = el("pre", "", "Loading…"); view.append(pre); api(url).then((r) => r.text()).then((t) => { pre.textContent = t; }); }
+  else view.append(el("div", "empty", size(e.s)));
+  const acts = el("div", "actions");
+  const add = (label, fn, cls) => { const b = el("button", cls, label); b.onclick = fn; acts.append(b); };
+  add("Download", () => { const a = el("a"); a.href = url + "&dl=1"; a.download = e.n; document.body.append(a); a.click(); a.remove(); });
+  if (me.control) add("Open on Computer", async () => { try { await json("/api/open", { path }); toast("Opened on the computer"); } catch (err) { toast(err.message); } });
+  add("Rename", async () => {
+    const name = prompt("New name", e.n); if (!name || name === e.n) return;
+    try { await json("/api/rename", { path, to: join(parent(path), name) }); dim.remove(); showFiles(); } catch (err) { toast(err.message); }
+  });
+  add("Move to Trash", async () => {
+    if (!confirm(`Move “${e.n}” to the Trash?`)) return;
+    try { await json("/api/trash", { path }); dim.remove(); showFiles(); } catch (err) { toast(err.message); }
+  }, "danger");
+  s.append(acts);
+}
+
+/* ---- the Assistant ---- */
+let chatLog = [], chatTimer = 0, chatState = 0;
+function showChat() {
+  setTools([[I.out, "Sign Out", logout]]);
+  const m = $("main"), box = el("div"); box.id = "chat";
+  const msgs = el("div"); msgs.id = "msgs";
+  const form = el("form", "compose"), input = el("input"), send = el("button", "send");
+  input.placeholder = "Ask the Assistant"; input.enterKeyHint = "send"; send.innerHTML = svg(I.send); send.type = "submit";
+  form.append(input, send); box.append(msgs, form); m.append(box);
+  form.onsubmit = async (e) => {
+    e.preventDefault(); const q = input.value.trim(); if (!q || chatState === 1) return;
+    input.value = ""; chatLog.push({ me: true, text: q }); chatLog.push({ text: "" }); drawChat();
+    try { applyChat(await json("/api/ask", { q })); } catch (err) { chatLog.pop(); chatLog.push({ note: true, text: err.message }); drawChat(); }
+  };
+  drawChat(); pollChat();
+}
+function applyChat(j) {
+  chatState = j.state;
+  const last = chatLog[chatLog.length - 1];
+  if (j.state === -1) { if (!last || last.text !== j.text) chatLog.push({ note: true, text: j.text }); }
+  else if (last && !last.me && !last.note) { last.text = j.text; last.label = j.state === 2 ? j.label : ""; last.loading = j.state === 3; }
+  drawChat();
+  clearTimeout(chatTimer);
+  if (j.state === 1 || j.state === 3) chatTimer = setTimeout(pollChat, 450);
+}
+async function pollChat() { if (tab !== "chat") return; try { applyChat(await json("/api/chat")); } catch {} }
+function drawChat() {
+  const msgs = $("msgs"); if (!msgs) return;
+  msgs.innerHTML = "";
+  if (!chatLog.length) msgs.append(el("div", "msg note", "Ask anything. The Assistant runs on your computer and answers in the same conversation as on its screen."));
+  for (const m of chatLog) {
+    if (m.note) { msgs.append(el("div", "msg note", m.text)); continue; }
+    const b = el("div", "msg " + (m.me ? "me" : "ai"));
+    if (!m.me && !m.text) { b.append(el("span", "dots", m.loading ? "Reading the model" : "")); } else b.textContent = m.text;
+    msgs.append(b);
+    if (m.label) {
+      const c = el("div", "card approve"); c.append(el("div", "", "The Assistant wants to: " + m.label));
+      const btns = el("div", "btns"), no = el("button", "", "Don’t Allow"), yes = el("button", "yes", "Allow");
+      no.onclick = async () => applyChat(await json("/api/approve", { allow: 0 }));
+      yes.onclick = async () => applyChat(await json("/api/approve", { allow: 1 }));
+      btns.append(no, yes); c.append(btns); msgs.append(c);
+    }
+  }
+  msgs.scrollTop = msgs.scrollHeight;
+}
+
+/* ---- the terminal ---- */
+let termOut = null, history = [], hpos = 0, prompt_ = "~";
+function showTerm() {
+  setTools([[I.out, "Sign Out", logout]]);
+  const m = $("main"), box = el("div"); box.id = "term";
+  const out = el("pre"); out.id = "out";
+  if (termOut) out.innerHTML = termOut; else out.textContent = me.system + "\n";
+  const line = el("form", "tline"), p = el("span", "", prompt_ + " >"), input = el("input");
+  input.autocapitalize = "none"; input.autocomplete = "off"; input.spellcheck = false; input.setAttribute("autocorrect", "off"); input.enterKeyHint = "go";
+  line.append(p, input); box.append(out, line); m.append(box);
+  out.scrollTop = out.scrollHeight;
+  line.onsubmit = async (e) => {
+    e.preventDefault(); const cmd = input.value; if (!cmd.trim() || busy) return;
+    input.value = ""; history.push(cmd); hpos = history.length;
+    const c = el("span", "cmd", prompt_ + " > " + cmd + "\n"); out.append(c);
+    if (cmd.trim() === "clear") { out.textContent = ""; termOut = ""; return; }
+    busy = true;
+    try {
+      const j = await json("/api/run", { cmd });
+      out.append(document.createTextNode(j.out + (j.out && !j.out.endsWith("\n") ? "\n" : "")));
+      if (j.cwd) { prompt_ = j.cwd === me.home ? "~" : j.cwd.replace(me.home + "/", "~/"); p.textContent = prompt_ + " >"; }
+    } catch (err) { out.append(document.createTextNode(err.message + "\n")); }
+    busy = false; termOut = out.innerHTML; out.scrollTop = out.scrollHeight;
+  };
+  input.onkeydown = (e) => {
+    if (e.key === "ArrowUp" && hpos > 0) { input.value = history[--hpos]; e.preventDefault(); }
+    if (e.key === "ArrowDown") { hpos = Math.min(hpos + 1, history.length); input.value = history[hpos] || ""; e.preventDefault(); }
+  };
+  input.focus();
+}
+
+/* ---- the screen ---- */
+let scr = null;
+function stopScreen() { if (scr) { scr.stop = true; window.removeEventListener("keydown", scr.onkey); scr = null; } }
+function showScreen() {
+  setTools([[I.lock, "Lock the Computer", async () => { if (confirm("Lock the computer?")) await json("/api/action", { a: "lock" }).catch((e) => toast(e.message)); }],
+    [I.zoom, "Zoom", () => { if (scr) { scr.zoom = scr.zoom >= 3 ? 1 : scr.zoom + 1; layout(); } }],
+    [I.kbd, "Keyboard", () => { const k = $("kbd"); k.focus(); }]]);
+  const m = $("main"), box = el("div"); box.id = "screen";
+  const stage = el("div"); stage.id = "stage";
+  const canvas = el("canvas"); canvas.id = "canvas";
+  const dot = el("div"); dot.id = "pointer";
+  const status = el("div", "status", "Connecting…");
+  const kbd = el("input"); kbd.id = "kbd"; kbd.autocapitalize = "none"; kbd.autocomplete = "off"; kbd.setAttribute("autocorrect", "off");
+  stage.append(canvas, dot, status, kbd);
+  const keys = el("div", "keys"); const mods = { Shift: 1, Ctrl: 2, Alt: 4, Win: 8 };
+  for (const [label, key] of [["Esc", "Escape"], ["Tab", "Tab"], ["Ctrl", null], ["Alt", null], ["Shift", null], ["Win", null], ["←", "ArrowLeft"], ["↑", "ArrowUp"], ["↓", "ArrowDown"], ["→", "ArrowRight"], ["⌫", "Backspace"], ["Enter", "Enter"], ["Del", "Delete"], ["Home", "Home"], ["End", "End"], ["F5", "F5"]]) {
+    const b = el("button", "", label);
+    b.onclick = () => {
+      if (key) { input({ t: "key", k: key, m: scr.mods }); clearMods(); }
+      else if (label === "Win" && !scr.mods) { input({ t: "key", k: "Meta", m: 8 }); }
+      else { scr.mods ^= mods[label]; b.classList.toggle("on", !!(scr.mods & mods[label])); }
+    };
+    b.dataset.mod = mods[label] || 0; keys.append(b);
+  }
+  box.append(stage, keys); m.append(box);
+  stopScreen();
+  scr = { stage, canvas, dot, status, ctx: canvas.getContext("2d"), W: 0, H: 0, scale: innerWidth < 900 ? 2 : 1, zoom: 1, mods: 0, stop: false, x: 0, y: 0 };
+  function clearMods() { scr.mods = 0; for (const b of keys.children) b.classList.remove("on"); }
+  function input(p) { return api("/api/input", p).catch(() => {}); }
+  scr.input = input;
+  kbd.oninput = () => { const v = kbd.value; kbd.value = ""; if (!v) return; if (scr.mods & 6) { input({ t: "key", k: v.slice(-1), m: scr.mods }); clearMods(); } else input({ t: "text", s: v }); };
+  kbd.onkeydown = (e) => { const special = { Enter: 1, Backspace: 1, Tab: 1, Escape: 1, ArrowLeft: 1, ArrowRight: 1, ArrowUp: 1, ArrowDown: 1 }; if (special[e.key]) { e.preventDefault(); input({ t: "key", k: e.key, m: scr.mods }); clearMods(); } };
+  scr.onkey = (e) => {
+    if (tab !== "screen" || document.activeElement === kbd || e.isComposing) return;
+    const m = (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+    if (e.key.length === 1 && !(m & 14)) input({ t: "text", s: e.key });
+    else if (!["Shift", "Control", "Alt"].includes(e.key)) input({ t: "key", k: e.key.length === 1 ? e.key : e.key, m });
+    else return;
+    e.preventDefault();
+  };
+  window.addEventListener("keydown", scr.onkey);
+  pointerHandlers();
+  frames();
+}
+function layout() {
+  if (!scr || !scr.W) return;
+  const st = scr.stage, fit = Math.min(st.clientWidth / scr.W, st.clientHeight / scr.H);
+  scr.k = fit * scr.zoom;
+  const w = scr.W * scr.k, h = scr.H * scr.k;
+  scr.ox = Math.max(0, (st.clientWidth - w) / 2); scr.oy = Math.max(0, (st.clientHeight - h) / 2);
+  if (scr.zoom === 1) { scr.px = 0; scr.py = 0; }
+  scr.px = Math.min(0, Math.max(scr.px || 0, st.clientWidth - w)); scr.py = Math.min(0, Math.max(scr.py || 0, st.clientHeight - h));
+  scr.canvas.style.width = w + "px"; scr.canvas.style.height = h + "px";
+  scr.canvas.style.left = scr.ox + scr.px + "px"; scr.canvas.style.top = scr.oy + scr.py + "px";
+  moveDot();
+}
+function moveDot() { if (!scr || !scr.k) return; scr.dot.style.left = scr.ox + scr.px + scr.x / scr.scale * scr.k + "px"; scr.dot.style.top = scr.oy + scr.py + scr.y / scr.scale * scr.k + "px"; }
+window.addEventListener("resize", layout);
+async function frames() {
+  const s = scr; let full = 1, errors = 0;
+  while (!s.stop) {
+    try {
+      const r = await fetch(`/api/frame?scale=${s.scale}&full=${full}`);
+      if (s.stop) break;
+      if (r.status === 401) { showLogin(); break; }
+      if (r.status === 403) { s.status.textContent = (await r.json()).error; break; }
+      if (r.status === 200) {
+        const [x, y, w, h, W, H] = r.headers.get("X-Rect").split(" ").map(Number);
+        const bmp = await createImageBitmap(await r.blob());
+        if (W !== s.W || H !== s.H) { s.W = W; s.H = H; s.canvas.width = W; s.canvas.height = H; layout(); }
+        s.ctx.drawImage(bmp, x, y); bmp.close && bmp.close();
+        full = 0; s.status.classList.add("hidden");
+      }
+      errors = 0;
+    } catch (e) {
+      if (s.stop) break;
+      s.status.textContent = "Reconnecting…"; s.status.classList.remove("hidden");
+      full = 1; await new Promise((ok) => setTimeout(ok, Math.min(5000, 500 * ++errors)));
+    }
+  }
+}
+function pointerHandlers() {
+  const c = scr.stage; const pts = new Map(); let press = null, longTimer = 0, moved = false, pan = null, last = 0;
+  const at = (e) => { const r = scr.canvas.getBoundingClientRect(); return { x: Math.round((e.clientX - r.left) / r.width * scr.W) * scr.scale, y: Math.round((e.clientY - r.top) / r.height * scr.H) * scr.scale }; };
+  const send = (t, p, extra) => { scr.x = p.x; scr.y = p.y; moveDot(); return scr.input(Object.assign({ t, x: p.x, y: p.y, m: scr.mods }, extra || {})); };
+  c.onpointerdown = (e) => {
+    e.preventDefault(); c.setPointerCapture(e.pointerId); pts.set(e.pointerId, e);
+    if (pts.size === 2) { clearTimeout(longTimer); if (press && press.down) send("up", press.p, { b: 0 }); press = null; const [a, b] = [...pts.values()]; pan = { y: (a.clientY + b.clientY) / 2, x: (a.clientX + b.clientX) / 2 }; return; }
+    if (pts.size > 2) return;
+    const p = at(e); moved = false;
+    if (e.pointerType === "mouse") { send("down", p, { b: e.button === 2 ? 1 : e.button === 1 ? 2 : 0 }); press = { p, down: true, mouse: true }; return; }
+    press = { p, down: false, x: e.clientX, y: e.clientY };
+    send("move", p);
+    longTimer = setTimeout(() => { if (press && !moved) { send("down", press.p, { b: 1 }).then(() => send("up", press.p, { b: 1 })); press = null; } }, 550);
+  };
+  c.onpointermove = (e) => {
+    if (pts.has(e.pointerId)) pts.set(e.pointerId, e);
+    if (pan && pts.size === 2) {
+      const [a, b] = [...pts.values()]; const x = (a.clientX + b.clientX) / 2, y = (a.clientY + b.clientY) / 2;
+      if (scr.zoom > 1) { scr.px += x - pan.x; scr.py += y - pan.y; layout(); }
+      else if (Math.abs(y - pan.y) > 18) { scr.input({ t: "wheel", x: scr.x, y: scr.y, d: y > pan.y ? -1 : 1 }); pan.y = y; return; }
+      pan.x = x; pan.y = y; return;
+    }
+    if (e.pointerType === "mouse" && !pts.size) { const now = performance.now(); if (now - last > 40) { last = now; send("move", at(e)); } return; }
+    if (!press) return;
+    if (!press.mouse && !moved && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 8) {
+      moved = true; clearTimeout(longTimer); send("down", press.p, { b: 0 }); press.down = true;
+    }
+    const now = performance.now(); if ((moved || press.mouse) && now - last > 30) { last = now; send("move", at(e)); }
+  };
+  const end = (e) => {
+    pts.delete(e.pointerId); clearTimeout(longTimer);
+    if (pan) { if (!pts.size) pan = null; return; }
+    if (!press) return;
+    const p = at(e);
+    if (press.mouse) send("up", p, { b: e.button === 2 ? 1 : e.button === 1 ? 2 : 0 });
+    else if (press.down) send("up", p, { b: 0 });
+    else send("down", press.p, { b: 0 }).then(() => send("up", press.p, { b: 0 }));
+    press = null;
+  };
+  c.onpointerup = end; c.onpointercancel = end;
+  c.oncontextmenu = (e) => e.preventDefault();
+  c.onwheel = (e) => { e.preventDefault(); const now = performance.now(); if (now - last < 50) return; last = now; scr.input({ t: "wheel", x: scr.x, y: scr.y, d: e.deltaY > 0 ? 1 : -1 }); };
+}
+
+start();
+</script>
+</body>
+</html>
