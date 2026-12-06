@@ -2074,12 +2074,6 @@ static void handle_key(int key)
     wm_key(key);
 }
 
-/* a key from somewhere else (Remote Access) as if it had been typed here */
-void gui_key_inject(int key)
-{
-    handle_key(key);
-}
-
 static bool pumping;
 
 #define DRAG_FRAME_MS 8

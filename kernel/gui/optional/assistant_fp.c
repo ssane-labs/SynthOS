@@ -1010,8 +1010,7 @@ COMMAND(ai, NULL, "system",
 }
 
 static const struct command *const commands[] = {&cmddef_ai, &cmddef_screen, &cmddef_web, &cmddef_dictate};
-static const struct assistant_service service = {toggle,      ask_about,    dictate_toggle,
-                                                 remote_send, remote_state, remote_approve};
+static const struct assistant_service service = {toggle, ask_about, dictate_toggle};
 static const struct module_ext ext = {commands, ARRAY_SIZE(commands), NULL, NULL, NULL, NULL, NULL, "assistant",
                                       &service};
 static const struct gui_app assistant_app = {

@@ -153,12 +153,8 @@ static void output(struct sock *s)
         if (sent >= wnd)
             break;
         uint32_t n = (uint32_t)MIN((size_t)(s->tx_len - sent), (size_t)MIN((uint32_t)s->mss, wnd - sent));
-        if (segment(s, s->snd_nxt, ACK | PSH, s->tx + sent, n)) {
-            if (!s->rto_at) /* not sent (the card's queue was full): with nothing in flight no ACK would retry
-                               it */
-                arm(s);
+        if (segment(s, s->snd_nxt, ACK | PSH, s->tx + sent, n))
             break;
-        }
         s->snd_nxt += n;
         sent += n;
         if (!s->rto_at)

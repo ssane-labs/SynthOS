@@ -141,7 +141,6 @@ void wm_stop(void);
 void wm_render(void);
 void wm_pointer(const struct pointer_event *ev);
 void wm_key(int key);
-void gui_key_inject(int key); /* as if typed here: shortcuts and the key layout apply */
 void wm_cycle(void);
 void wm_timers(void);
 void wm_close_popups(void);
@@ -436,12 +435,6 @@ struct assistant_service {
     /* a conversation about what an app shows: title and text of a page or a selection; question NULL only opens */
     void (*ask)(const char *title, const char *context, const char *question);
     void (*dictate)(void); /* Win+H: dictation into the focused window starts or stops */
-    /* the chat of Remote Access (a phone's browser): the same conversation as the window. send: false while
-       it is busy; state: 0 idle, 1 thinking, 2 waiting to be allowed to do label, 3 reading the model, -1 no
-       model (the reason in reply); reply is the answer so far, or the last one */
-    bool (*remote_send)(const char *text);
-    int (*remote_state)(char *reply, size_t cap, char *label, size_t label_cap);
-    void (*remote_approve)(bool allowed);
 };
 const struct assistant_service *assistant(void); /* NULL until it is installed */
 void assistant_toggle(void);
