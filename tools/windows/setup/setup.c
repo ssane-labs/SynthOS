@@ -1055,7 +1055,7 @@ static void wordmark(float x, float y, float size, float a)
                 continue;
             float u = (px - x0) / HK, cov = m / 255.0f, first = 0;
             for (int w = 0; w < 2; w++) {
-                float mid = 0.58f + 0.2f * w + 0.035f * sinf(u * 2.4f + 0.6f + w * 1.3f);
+                float mid = 0.5f + 0.2f * w + 0.035f * sinf(u * 2.4f + 0.6f + w * 1.3f);
                 float half = 0.034f - 0.006f * w;
                 cov *= clampf((fabsf(v - mid) - half) * HK + 0.5f, 0, 1);
                 if (!w)

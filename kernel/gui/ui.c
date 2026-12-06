@@ -895,6 +895,13 @@ void ui_settings_icon(struct canvas *c, int x, int y, int size, enum symbol_id s
 
 int ui_wrap_text(struct canvas *c, struct rect r, const struct ui_font *f, const char *s, uint32_t color)
 {
+    return ui_wrap_text_align(c, r, f, s, color, ALIGN_LEFT);
+}
+
+/* the same, each line placed by align */
+int ui_wrap_text_align(struct canvas *c, struct rect r, const struct ui_font *f, const char *s,
+                       uint32_t color, enum text_align align)
+{
     int y = r.y;
     const char *p = s;
     while (*p) {
@@ -912,8 +919,14 @@ int ui_wrap_text(struct canvas *c, struct rect r, const struct ui_font *f, const
             line_end = last_space;
         if (line_end == p && *p && *p != '\n')
             utf8_next(&line_end);
-        if (c)
-            gfx_text_n(c, r.x, y, f, p, (size_t)(line_end - p), color);
+        if (c) {
+            int x = r.x;
+            if (align != ALIGN_LEFT) {
+                int w = gfx_text_width_n(f, p, (size_t)(line_end - p));
+                x += align == ALIGN_CENTER ? (r.w - w) / 2 : r.w - w;
+            }
+            gfx_text_n(c, x, y, f, p, (size_t)(line_end - p), color);
+        }
         y += f->height + 2;
         p = line_end;
         while (*p == ' ')

@@ -35,6 +35,9 @@ struct ui_font {
 };
 
 extern const struct ui_font font_sans, font_bold, font_small, font_title, font_large, font_mono, font_clock, font_display;
+#ifdef __x86_64__
+extern const struct ui_font font_hero; /* 40 px headings: the greeting of the first setup */
+#endif
 extern const struct ui_font font_clock_light, font_clock_heavy, font_clock_mono, font_clock_serif;
 
 enum icon_id {
@@ -640,6 +643,8 @@ bool ui_alert(struct window *owner, const char *title, const char *text, enum ic
 void ui_prompt(struct window *owner, const char *title, const char *label, const char *initial, ui_prompt_fn done);
 void ui_prompt_secret(struct window *owner, const char *title, const char *label, ui_prompt_fn done);
 int ui_wrap_text(struct canvas *c, struct rect r, const struct ui_font *f, const char *s, uint32_t color);
+int ui_wrap_text_align(struct canvas *c, struct rect r, const struct ui_font *f, const char *s,
+                       uint32_t color, enum text_align align);
 
 struct gui_app {
     K64(const char *name);

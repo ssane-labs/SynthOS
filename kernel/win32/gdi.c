@@ -180,6 +180,10 @@ const struct ui_font *w32_pick_font(int height, int weight, const char *face, in
         return weight >= 600 ? &font_bold : &font_sans;
     if (h <= 23)
         return &font_title;
+#ifdef __x86_64__
+    if (h >= 36)
+        return &font_hero;
+#endif
     return &font_large;
 }
 
