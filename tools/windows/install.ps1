@@ -170,7 +170,7 @@ foreach ($d in @(Get-Disk -ErrorAction SilentlyContinue | Where-Object { $_.Part
             $range = Get-PartitionSupportedSize -DriveLetter $l -ErrorAction Stop
         } catch { continue }
         $keep = if ($l -eq $sysLetter) { 15GB } else { 1GB }
-        $max = [int][Math]::Floor([Math]::Min($p.Size - $range.SizeMin, $v.SizeRemaining - $keep) / 1GB)
+        $max = [int][Math]::Floor([Math]::Min([double]$p.Size - [double]$range.SizeMin, [double]$v.SizeRemaining - [double]$keep) / 1GB)
         if ($max -ge $minGB) {
             $label = if ($v.FileSystemLabel) { " «$($v.FileSystemLabel)»" } else { '' }
             $places += [pscustomobject]@{ Key = $l.ToUpper(); Text = "том $($l):$label на диске $($d.Number) ($($d.FriendlyName)), можно отдать до $max ГБ"; Disk = $d; Letter = $l; Max = $max
