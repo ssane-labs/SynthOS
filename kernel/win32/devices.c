@@ -550,8 +550,10 @@ static const struct w32_export ndfapi_exports[] = {
 /* what the Steam client probes: no services, event logs, mixers, TCP tables or device nodes */
 STUB(CancelSynchronousIo, 1, 0, ERROR_NOT_FOUND)
 STUB(SetSystemPowerState, 2, 0, 5u)
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
 STUB(StartServiceW, 3, 0, 1058u)
 STUB(ControlService, 3, 0, 1062u)
+#endif
 STUB(OpenEventLogA, 2, 0, 5u)
 STUB(ReadEventLogW, 7, 0, 38u)
 STUB(mixer3, 3, 6, 0)
@@ -599,9 +601,15 @@ static const struct w32_export probe_kernel32[] = {
 };
 
 static const struct w32_export probe_advapi32[] = {
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_FN(StartServiceW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("StartServiceA", StartServiceW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_FN(ControlService),
+#endif
     W32_FN(OpenEventLogA),
     W32_AS("OpenEventLogW", OpenEventLogA),
     W32_AS("CloseEventLog", w32_one1),

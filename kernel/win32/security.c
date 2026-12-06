@@ -211,6 +211,7 @@ static DWORD WINAPI SetEntriesInAclA(ULONG count, void *entries, void *old, void
     return 0;
 }
 
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
 /* The service control manager opens, and lists no services: none are installed, so none can be opened. */
 #define ERROR_SERVICE_DOES_NOT_EXIST 1060
 
@@ -318,6 +319,8 @@ static HANDLE WINAPI CreateServiceW(HANDLE scm, const void *name, const void *di
         w32_set_error(ERROR_ACCESS_DENIED);
     return NULL;
 }
+
+#endif
 
 /* A token object: value holds the type (1 primary, 2 impersonation) and the impersonation level, max the integrity
    RID, owner whether it was restricted. Nothing is enforced; a program sees what it set up. */
@@ -1154,22 +1157,38 @@ static const struct w32_export security_exports[] = {
     W32_FN(RegUnLoadKeyW),
     W32_AS("RegUnLoadKeyA", RegUnLoadKeyW),
     W32_AS("GetKernelObjectSecurity", w32_fail5),
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("ChangeServiceConfigA", w32_fail11),
+#endif
     W32_AS("CreateProcessWithLogonW", w32_fail11),
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_FN(CreateServiceW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("CreateServiceA", CreateServiceW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("DeleteService", w32_fail1),
+#endif
     W32_AS("QueryServiceObjectSecurity", w32_fail5),
     W32_AS("SetServiceObjectSecurity", w32_fail3),
     W32_FN(IsTextUnicode),
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("ChangeServiceConfig2W", w32_fail3),
+#endif
     W32_FN(ImpersonateLoggedOnUser),
     W32_AS("MakeAbsoluteSD", w32_fail11),
     W32_AS("SetSecurityDescriptorOwner", w32_one3),
     W32_AS("SetSecurityDescriptorGroup", w32_one3),
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("StartServiceCtrlDispatcherW", w32_fail1),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("RegisterServiceCtrlHandlerW", w32_fail2),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("SetServiceStatus", w32_fail2),
+#endif
     W32_AS("AddMandatoryAce", w32_one5),
     W32_AS("AddConditionalAce", w32_one8),
     W32_AS("AddAccessAllowedAce", w32_one4),
@@ -1201,9 +1220,15 @@ static const struct w32_export security_exports[] = {
     W32_FN(SaferIdentifyLevel),
     W32_AS("SaferCloseLevel", w32_one1),
     W32_AS("SaferComputeTokenFromLevel", w32_zero5),
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("ChangeServiceConfigW", w32_fail11),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("QueryServiceConfigW", w32_fail4),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("QueryServiceStatus", w32_fail2),
+#endif
     W32_AS("CryptGetProvParam", w32_fail5),
     W32_AS("CryptSetHashParam", w32_fail4),
     W32_AS("CryptSignHashW", w32_fail6),
@@ -1261,16 +1286,36 @@ static const struct w32_export security_exports[] = {
     W32_FN(InitializeSecurityDescriptor),
     W32_FN(SetSecurityDescriptorDacl),
     W32_FN(SetEntriesInAclA),
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_FN(OpenSCManagerA),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_FN(OpenSCManagerW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("OpenServiceA", OpenServiceW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_FN(OpenServiceW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_FN(EnumServicesStatusW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("EnumServicesStatusA", EnumServicesStatusW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_FN(EnumServicesStatusExW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("EnumServicesStatusExA", EnumServicesStatusExW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_FN(CloseServiceHandle),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_FN(QueryServiceStatusEx),
+#endif
     W32_FN(OpenProcessToken),
     W32_FN(OpenThreadToken),
     W32_FN(GetTokenInformation),

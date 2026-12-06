@@ -196,14 +196,15 @@ static const struct w32_export shlwapi_fillers[] = {
 };
 
 static const struct w32_export advapi32_fillers[] = {
-    W32_AS("ImpersonateSelf", w32_one1),
-    W32_AS("LookupPrivilegeNameW", w32_zero4),
+    W32_AS("ImpersonateSelf", w32_one1),         W32_AS("LookupPrivilegeNameW", w32_zero4),
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("GetServiceDisplayNameW", w32_zero4),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("QueryServiceConfig2W", w32_zero5),
-    W32_AS("LockServiceDatabase", w32_zero1),
-    W32_AS("UnlockServiceDatabase", w32_zero1),
-    W32_AS("EncryptFileA", w32_zero1),
-    W32_AS("DecryptFileA", w32_zero2),
+#endif
+    W32_AS("LockServiceDatabase", w32_zero1),    W32_AS("UnlockServiceDatabase", w32_zero1),
+    W32_AS("EncryptFileA", w32_zero1),           W32_AS("DecryptFileA", w32_zero2),
 };
 
 static const struct w32_export power_fillers[] = {
