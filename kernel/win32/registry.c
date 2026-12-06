@@ -447,6 +447,61 @@ static void seed_processors(struct reg_key *m)
     }
 }
 
+#if defined(SYNTH_X32)
+struct x32k_net_info {
+    uint32_t ip, mask, gateway, dns;
+    uint8_t mac[6];
+    uint8_t wireless, up, dhcp, configured;
+    uint64_t rx_bytes, tx_bytes;
+    char name[16];
+};
+bool x32k_net_info(int index, struct x32k_net_info *out);
+
+/* an address as REG_SZ, or as a one-item REG_MULTI_SZ */
+static void set_ip(struct reg_key *k, const char *name, uint32_t type, uint32_t ip)
+{
+    char text[16];
+    WCHAR w[18];
+    ksnprintf(text, sizeof(text), "%u.%u.%u.%u", ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255);
+    size_t n = strlen(text);
+    for (size_t i = 0; i <= n; i++)
+        w[i] = (WCHAR)text[i];
+    w[n + 1] = 0;
+    set_value(k, name, type, w, (uint32_t)(n + (type == REG_MULTI_SZ ? 2 : 1)) * 2);
+}
+
+/* Tcpip\Parameters\Interfaces\{adapter}: the addresses tools such as BGInfo read for the DHCP and DNS
+   servers; the keys have the GUIDs GetAdaptersInfo names the adapters by, and the values follow the network
+   at each start */
+static void seed_interfaces(struct reg_key *m)
+{
+    struct x32k_net_info f;
+    for (int i = 0; i < 4 && x32k_net_info(i, &f); i++) {
+        char key[128];
+        ksnprintf(key, sizeof(key),
+                  "SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\"
+                  "{5A1E0000-0000-4000-8000-0000000000%02X}",
+                  i + 1);
+        struct reg_key *k = walk(m, key, true, NULL);
+        if (!k)
+            continue;
+        uint32_t dhcp = f.dhcp;
+        set_value(k, "EnableDHCP", REG_DWORD, &dhcp, 4);
+        set_ip(k, dhcp ? "DhcpIPAddress" : "IPAddress", dhcp ? REG_SZ : REG_MULTI_SZ, f.ip);
+        set_ip(k, dhcp ? "DhcpSubnetMask" : "SubnetMask", dhcp ? REG_SZ : REG_MULTI_SZ, f.mask);
+        set_ip(k, dhcp ? "DhcpDefaultGateway" : "DefaultGateway", REG_MULTI_SZ, f.gateway);
+        if (dhcp)
+            set_ip(k, "DhcpServer", REG_SZ, f.gateway);
+        set_ip(k, dhcp ? "DhcpNameServer" : "NameServer", REG_SZ, f.dns ? f.dns : f.gateway);
+    }
+}
+#else
+static void seed_interfaces(struct reg_key *m)
+{
+    UNUSED(m);
+}
+#endif
+
 /* what a fresh Windows 10 has and programs look for; missing values come back on every start */
 static void seed_machine(struct reg_key *m)
 {
@@ -499,6 +554,15 @@ static void seed_machine(struct reg_key *m)
     walk(m, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", true, NULL);
     walk(m, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths", true, NULL);
     seed_processors(m);
+    seed_interfaces(m);
+    struct reg_key *po = walk(m, "SYSTEM\\CurrentControlSet\\Control\\ProductOptions", true, NULL);
+    if (po)
+        set_string(po, "ProductType", REG_SZ, "WinNT", true);
+    struct reg_key *ie = walk(m, "SOFTWARE\\Microsoft\\Internet Explorer", true, NULL);
+    if (ie) {
+        set_string(ie, "Version", REG_SZ, "9.11.19041.0", true);
+        set_string(ie, "svcVersion", REG_SZ, "11.0.19041.0", true);
+    }
     struct reg_key *env = walk(m, "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", true, NULL);
     if (env) {
         set_string(env, "OS", REG_SZ, "Windows_NT", true);
@@ -540,6 +604,12 @@ static void seed_user(struct reg_key *u, const char *name)
         set_string(intl, "LocaleName", REG_SZ, "en-US", true);
         set_string(intl, "sDecimal", REG_SZ, ".", true);
         set_string(intl, "sShortDate", REG_SZ, "M/d/yyyy", true);
+    }
+    struct reg_key *desk = walk(u, "Control Panel\\Desktop", true, NULL);
+    if (desk) {
+        set_string(desk, "Wallpaper", REG_SZ, "", true);
+        set_string(desk, "WallpaperStyle", REG_SZ, "10", true);
+        set_string(desk, "TileWallpaper", REG_SZ, "0", true);
     }
     struct reg_key *env = walk(u, "Environment", true, NULL);
     if (env) {
