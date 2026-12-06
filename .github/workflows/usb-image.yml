@@ -17,7 +17,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential gcc-multilib clang nasm gcc-mingw-w64-i686 g++-mingw-w64-i686 \
-            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 dosfstools mtools openssl python3-cryptography
+            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 dosfstools mtools openssl python3-cryptography python3-pil
       # The same Secure Boot key for every build when the repository has the secrets SB_KEY and SB_CERT (PEM);
       # otherwise each build makes its own key and the MOK step comes back after an update.
       - name: Secure Boot key
