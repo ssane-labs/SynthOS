@@ -862,16 +862,7 @@ void widgets_start(void)
     load();
     if (!ws)
         return;
-    /* a new desktop holds one thing: the clock, top centre */
-    if (no_file) {
-        struct widget *clock = add_widget(WK_CLOCK);
-        if (clock) {
-            clock->col = MAX(0, (grid_cols() - clock->cw) / 2);
-            clock->row = 0;
-            widget_opt_set(clock, "center", 1);
-            save();
-        }
-    }
+    /* a new desktop is empty, as on a Mac: widgets come from the gallery */
     started = true;
     last_tick = 0;
     pressed = drag = hover = -1;

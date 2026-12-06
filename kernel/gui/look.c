@@ -10,15 +10,15 @@
 
 #include "internal.h"
 
+/* The first is the one a new system starts with: light glass, the menu bar on top and the Dock below, as on a
+   Mac, with no effects of its own. */
 static const struct gui_look defaults[] = {
+    {"mist", "Mist", "Light glass as on a Mac: the menu bar on top, the Dock below", false,
+     RGB(120, 140, 170), RGB(0, 122, 255), DOCK_CENTER, STATUS_MENUBAR, 0, "glacier"},
     {"mono", "Mono", "Black glass: a menu bar on top and a quiet dock below", true, RGB(150, 150, 156),
      RGB(142, 142, 147), DOCK_CENTER, STATUS_MENUBAR, 0, "mono"},
-    {"halo", "Halo", "Eclipse light, floating islands on top and a glowing dock", true, RGB(120, 104, 220),
-     RGB(124, 108, 255), DOCK_CENTER, STATUS_ISLANDS, 0, "halo"},
     {"dune", "Dune", "Warm desert sand seen from orbit, launcher in the corner", false, RGB(214, 150, 96),
      RGB(212, 116, 46), DOCK_CORNER, STATUS_PILL, 0, "dunes"},
-    {"mist", "Mist", "Cold light of a glacier, menu bar and a floating dock", false, RGB(120, 140, 170),
-     RGB(78, 112, 214), DOCK_CENTER, STATUS_MENUBAR, 0, "glacier"},
 };
 
 #define LOOKS ARRAY_SIZE(defaults)
@@ -153,8 +153,8 @@ static int set_look(struct shell *sh, const char *value)
     return E_INVAL;
 }
 
-static const struct setting s_look = {"look", "mono|halo|dune|mist", "desktop design: colors, wallpaper and layout",
-                                      get_look, set_look};
+static const struct setting s_look = {"look", "mist|mono|dune",
+                                      "desktop design: colors, wallpaper and layout", get_look, set_look};
 SETTING(s_look);
 
 static void get_part(char *buf, size_t cap, int which)

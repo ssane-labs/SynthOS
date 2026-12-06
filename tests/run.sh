@@ -282,7 +282,7 @@ parallel work: ok on 1 processor
 widgets add clock; widgets add tasks; config widgets
 clock,tasks
 head -n 1 ~/.widgets
-mono clock 4x2 rounded clear -1 -1
+mist clock 4x2 rounded clear -1 -1
 config widgets all; widgets list | grep -c desktop
 12
 widgets add clock; widgets list | grep clock
@@ -290,7 +290,7 @@ widgets add clock; widgets list | grep clock
 config widgets analog,worldclock,photo,notes,system,apps; config widgets
 analog,worldclock,photo,notes,system,apps
 grep worldclock ~/.widgets
-mono worldclock 2x2 rounded glass -1 -1 Tokyo|540
+mist worldclock 2x2 rounded glass -1 -1 Tokyo|540
 widgets add moon
 no widget called moon
 config widgets clock,weather,music; config widgets
@@ -314,9 +314,9 @@ dnd = on
 config desktopdrives off; config desktopdisk off; config desktopdrives; config desktopdisk on; config desktopdrives on
 desktopdrives = off
 config minbutton
-minbutton = off
+minbutton = on
 config magnify
-magnify = on
+magnify = off
 config glasseffect prism; config glasseffect
 glasseffect = prism
 config glasseffect fog
@@ -441,14 +441,14 @@ clip info
 image 1280x800
 config termstatus off; config termstatus
 termstatus = off
-config dockapps 'Files|/home/notes.txt|Terminal'; grep mono ~/.dock
-mono Files|/home/notes.txt|Terminal
+config dockapps 'Files|/home/notes.txt|Terminal'; grep mist ~/.dock
+mist Files|/home/notes.txt|Terminal
 config dockapps default; config dockapps
 Launchpad|Files|Chromium|Terminal
 config chromeauto off; config chromeauto; config chromeauto on
 off
 config dockstyle side; config statusbar menubar; head -n 1 ~/.looks
-mono dock=side status=menubar
+mist dock=side status=menubar
 config dockstyle corner; config statusbar pill; config dockstyle
 corner
 config dockmode autohide; config dockhide
@@ -457,7 +457,7 @@ config dockmode off; config dockmode
 off
 config dockmode show; config dockmode; config dockhide
 show
-config docksleep 5; config docksleep; config docksleep 30
+config docksleep 5; config docksleep; config docksleep 0
 docksleep = 5
 config dockhalo off; config dockhalo; config dockhalo on
 dockhalo = off
@@ -476,7 +476,7 @@ filesmode = windows
 config wallpaper saturn; config wallpaper; config wallpaper auto
 wallpaper = saturn
 config look; config wallpaper
-mono
+mist
 which ls hello
 hello: /bin/hello.sx
 formats | grep -c DOS

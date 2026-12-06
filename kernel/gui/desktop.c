@@ -2604,7 +2604,7 @@ static const struct setting s_strength = {"glassstrength", "0..100",
 SETTING(s_strength);
 
 static const char *const glass_effects[] = {"regular", "clear", "tinted", "smoky", "prism", "halo"};
-static int glass_effect = GLASS_FX_HALO, glass_edge = 50, glass_frost = 50;
+static int glass_effect = GLASS_FX_REGULAR, glass_edge = 50, glass_frost = 50;
 
 int gui_glass_effect(void)
 {

@@ -846,7 +846,7 @@ struct ghost {
 
 static struct ghost *ghosts;
 static bool animations = true;
-static bool halo_windows = true;
+static bool halo_windows = false;
 
 static void draw_window(struct canvas *c, struct window *w);
 
@@ -1833,7 +1833,7 @@ static int set_snap(struct shell *sh, const char *value)
 }
 
 /* The yellow minimize light is off unless the user wants it (minimize stays on Cmd+M and in the Window menu). */
-static bool show_minimize = false;
+static bool show_minimize = true;
 
 static void get_minbutton(char *buf, size_t cap)
 {
@@ -2024,9 +2024,10 @@ static bool light_shown(int i)
     return i != 1 || show_minimize;
 }
 
-#define CAPSULE_X 12
-#define CAPSULE_CELL 24
+#define CAPSULE_X 10
+#define CAPSULE_CELL 20
 #define CAPSULE_H 20
+#define LIGHT_R 6
 
 static int light_slot(int i)
 {
@@ -2078,42 +2079,41 @@ static void draw_more(struct canvas *c, struct window *w)
     gfx_symbol(c, r.x + 6, r.y + 3, SYM_MORE, 16, hot || w == focus ? style.text : style.tertiary);
 }
 
-/* The window controls: one small capsule of glass holding the close and zoom marks; the part under the pointer
-   lights up, coral for close and the accent for the others. */
+/* The window controls as on a Mac: red close, yellow minimize and green zoom lights, grey on a window in the
+   background; their marks show while the pointer is over them. */
 static int light_at_point(struct window *w);
 
-/* the capsule at x (its left edge), centred on cy; hot: the light under the pointer, grow: how lit it is (0..1024) */
+/* the lights from x (their left edge), centred on cy; hot: the light under the pointer, grow: how far the
+   marks have come in (0..1024) */
 static void paint_lights(struct canvas *c, const struct window *w, int x, int cy, int hot, int grow, bool active,
                          bool hover)
 {
-    int n = show_minimize ? 3 : 2;
-    struct rect cap = {x, cy - CAPSULE_H / 2, n * CAPSULE_CELL, CAPSULE_H};
-    gfx_round(c, cap, CAPSULE_H / 2, ALPHA(style.text, hover ? 26 : active ? 16 : 9));
+    static const uint32_t colors[3] = {RGB(255, 95, 87), RGB(254, 188, 46), RGB(40, 200, 64)};
     for (int i = 0; i < 3; i++) {
         if (!light_shown(i))
             continue;
         int cx = x + CAPSULE_CELL / 2 + light_slot(i) * CAPSULE_CELL;
         bool on = light_enabled(w, i);
-        uint32_t g = ALPHA(style.text, !on ? 40 : active || hover ? 170 : 80);
-        if (i == hot && on && grow > 0) {
-            uint32_t fill = i == 0 ? RGB(255, 94, 98) : style.accent;
-            if (pressed_light == i && drag_win == w)
-                fill = color_shade(fill, -40);
-            struct rect cell = {cx - CAPSULE_CELL / 2 + 1, cap.y + 1, CAPSULE_CELL - 2, CAPSULE_H - 2};
-            gfx_round(c, cell, cell.h / 2, ALPHA(fill, grow * 255 / 1024));
-            g = color_mix(g | 0xff000000u, RGB(255, 255, 255), grow * 255 / 1024);
-        }
+        uint32_t fill = on && (active || hover) ? colors[i]
+                        : style.dark            ? RGB(88, 88, 92)
+                                                : RGB(208, 208, 212);
+        if (on && pressed_light == i && drag_win == w)
+            fill = color_shade(fill, -40);
+        gfx_circle(c, cx, cy, LIGHT_R, color_shade(fill, -22));
+        gfx_circle(c, cx, cy, LIGHT_R - 1, fill);
+        if (!on || !hover || grow <= 0)
+            continue;
+        uint32_t g = ALPHA(RGB(70, 20, 10), (hot >= 0 ? 190 : 150) * grow / 1024);
         if (i == 0) {
-            gfx_thick_line(c, cx - 3, cy - 3, cx + 3, cy + 3, 2, g);
-            gfx_thick_line(c, cx - 3, cy + 3, cx + 3, cy - 3, 2, g);
-        } else if (i == 1) {
-            gfx_fill(c, (struct rect){cx - 4, cy, 8, 2}, g);
-        } else {
-            for (int k = 0; k < 4; k++) {
-                gfx_fill(c, (struct rect){cx - 4, cy - 4 + k, 4 - k, 1}, g);
-                gfx_fill(c, (struct rect){cx + k + 1, cy + 3 - k, 4 - k, 1}, g);
-            }
+            gfx_thick_line(c, cx - 2, cy - 2, cx + 2, cy + 2, 1, g);
             gfx_thick_line(c, cx - 2, cy + 2, cx + 2, cy - 2, 1, g);
+        } else if (i == 1) {
+            gfx_fill(c, (struct rect){cx - 3, cy, 7, 1}, g);
+        } else {
+            for (int k = 0; k < 3; k++) {
+                gfx_fill(c, (struct rect){cx - 3, cy - 3 + k, 3 - k, 1}, g);
+                gfx_fill(c, (struct rect){cx + k + 1, cy + 2 - k, 3 - k, 1}, g);
+            }
         }
     }
 }

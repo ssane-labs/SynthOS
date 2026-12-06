@@ -81,7 +81,7 @@ static const struct gui_app *grid[GRID_MAX];
 static struct rect grid_r[GRID_MAX];
 static int grid_count, grid_hover = -1, grid_pressed = -1;
 static int base_size = 52;
-static bool magnify = true;
+static bool magnify = false;
 static bool autohide, dock_off;
 static struct spring slide;
 static int hover_x = -1, hover_item = -1, pressed_item = -1;
@@ -99,11 +99,11 @@ static enum dock_kind kind;
 /* Sleep: after docksleep seconds untouched the Dock fades to gray (and dims in dark mode) until the pointer comes
    back; the panel itself fades out and only the icons stay. Halo: every icon casts its own color into the glass
    under it. */
-static int sleep_after = 30;
+static int sleep_after = 0;
 static bool halo = false;
 /* More effects of the Dock (Settings -> Desktop & Dock -> Dock Effects): a light on the glass that follows the
    pointer, and how strong the effects are (percent). */
-static bool spot = true;
+static bool spot = false;
 static int fx_strength = 100;
 static uint64_t last_use;
 static struct spring doze;
