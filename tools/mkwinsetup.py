@@ -4,8 +4,8 @@
   mkwinsetup.py icon OUT.ico
       the SynthOS mark (the one setup.c draws) at the icon sizes Windows uses
   mkwinsetup.py pack PROGRAM OUT.exe WALLPAPER NAME=PATH...
-      the program with its payload appended: the wallpaper scaled and blurred for the window (raw RGB), then each
-      file under its name. The layout is what setup.c reads: per entry a u32 name length, the UTF-8 name, a u64
+      the program with its payload appended: the wallpaper scaled for the window (raw RGB), then each file under
+      its name. The layout is what setup.c reads: per entry a u32 name length, the UTF-8 name, a u64
       size and the bytes; a zero length ends them; the last 16 bytes are "SYNTHPK1" and the payload's offset.
 """
 
@@ -13,18 +13,13 @@ import math
 import struct
 import sys
 
-from PIL import Image, ImageEnhance, ImageFilter
+from PIL import Image
 
 BG_W, BG_H = 1320, 870
 
 
-def mix(a, b, t):
-    t = min(max(t, 0.0), 1.0)
-    return tuple(a[i] + (b[i] - a[i]) * t for i in range(3))
-
-
 def mark(size):
-    """The mark at size x size, 4x supersampled: a sun cut by two waves in the accent gradient."""
+    """The mark at size x size, 4x supersampled: a sun cut by two waves, in the system's blue accent."""
     ss = 4
     n = size * ss
     img = Image.new("RGBA", (n, n), (0, 0, 0, 0))
@@ -45,10 +40,7 @@ def mark(size):
                 cov *= min(max(dist / ss + 0.5, 0), 1)
             if cov <= 0:
                 continue
-            t = (v + 1) / 2
-            col = mix((255, 211, 165), (240, 139, 200), t * 2) if t < 0.5 else \
-                mix((240, 139, 200), (138, 124, 248), (t - 0.5) * 2)
-            px[x, y] = (int(col[0]), int(col[1]), int(col[2]), int(255 * cov))
+            px[x, y] = (0, 122, 255, int(255 * cov))
     return img.resize((size, size), Image.LANCZOS)
 
 
@@ -64,17 +56,14 @@ def wallpaper(path):
     scale = max(BG_W / img.width, BG_H / img.height)
     img = img.resize((math.ceil(img.width * scale), math.ceil(img.height * scale)), Image.LANCZOS)
     left, top = (img.width - BG_W) // 2, (img.height - BG_H) // 2
-    sharp = img.crop((left, top, left + BG_W, top + BG_H))
-    blur = sharp.filter(ImageFilter.GaussianBlur(42))
-    blur = ImageEnhance.Color(blur).enhance(1.35)
-    return sharp.tobytes(), blur.tobytes()
+    return img.crop((left, top, left + BG_W, top + BG_H)).tobytes()
 
 
 def pack(program, out, wall, files):
     with open(program, "rb") as f:
         data = f.read()
     start = len(data)
-    sharp, blur = wallpaper(wall)
+    sharp = wallpaper(wall)
     with open(out, "wb") as o:
         o.write(data)
 
@@ -97,7 +86,6 @@ def pack(program, out, wall, files):
                     o.write(chunk)
 
         entry("bg/sharp.rgb", sharp)
-        entry("bg/blur.rgb", blur)
         for spec in files:
             name, path = spec.split("=", 1)
             entry(name, path=path)

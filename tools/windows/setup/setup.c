@@ -1,8 +1,9 @@
 /* SynthOS Setup: the Windows app that puts SynthOS next to Windows (no USB stick, no firmware settings).
    One file: the system image, the boot files and the install scripts are appended to the program
-   (mkwinsetup.py). The window is drawn by the program itself, the way SynthOS draws its own: a photo
-   wallpaper, frosted glass, soft shadows and eased animations paced by the display's refresh (DwmFlush). The
-   disk work is done by install.ps1 / uninstall.ps1, run hidden in their -Gui mode, which report progress as
+   (mkwinsetup.py). The window is drawn by the program itself, the way SynthOS draws its own: the default
+   wallpaper, the system's liquid glass, its controls and its animations, paced by the display's refresh
+   (DwmFlush). The disk work is done by install.ps1 / uninstall.ps1, run hidden in their -Gui mode, which
+   report progress as
    "@@" lines. */
 
 #ifndef UNICODE
@@ -267,11 +268,12 @@ static struct {
     int fw, fh, ox, oy, cw, ch; /* frame size, content origin and size (device) */
     uint32_t *px;               /* frame, premultiplied BGRA */
     uint32_t *base;             /* wallpaper, card and shadows: the part that does not move */
-    HDC mdc, tdc;
-    HBITMAP mbmp, tbmp;
+    HDC mdc, tdc, adc;
+    HBITMAP mbmp, tbmp, abmp;
+    uint32_t *apx;             /* the frame scaled, while the window opens or closes */
     uint32_t *tpx;             /* text mask */
-    uint8_t *wall, *wall_blur; /* BG_W x BG_H RGB from the payload, or NULL */
-    uint32_t *sharp, *blur;    /* scaled to the content size */
+    uint8_t *wall;             /* BG_W x BG_H RGB from the payload, or NULL */
+    uint32_t *sharp;           /* scaled to the content size */
     wchar_t dir[MAX_PATH];     /* where the scripts and the image are */
     HANDLE wake;
     volatile LONG frame_pending;
@@ -280,6 +282,7 @@ static struct {
 
     int page, prev_page, dir_sign;
     double page_t0;
+    double slide, slide_v; /* the page slide's spring, 1024 = a quarter of the card away */
     double open_t0, close_t0;
     BOOL closing;
     double shake_t0;
@@ -338,11 +341,30 @@ static float ease_out(float t)
     return 1 - u * u * u;
 }
 
+/* the system's spring (anim.c): a critically damped motion sampled over the animation, never passing the end
+ */
 static float ease_spring(float t)
 {
-    /* a little overshoot, settling at 1 */
+    static const uint16_t curve[65] = {
+        0,    7,    27,   56,   92,   133,  178,  224,  271,  318,  364,  409,  453,  495,  535,  573,  608,
+        642,  673,  703,  730,  755,  779,  800,  820,  839,  855,  871,  885,  898,  910,  921,  931,  940,
+        948,  955,  962,  968,  974,  979,  983,  988,  991,  995,  998,  1001, 1003, 1005, 1008, 1009, 1011,
+        1013, 1014, 1015, 1017, 1018, 1019, 1019, 1020, 1021, 1022, 1022, 1023, 1023, 1024,
+    };
+    float f = clampf(t, 0, 1) * 64;
+    int i = (int)f;
+    if (i >= 64)
+        return 1;
+    return (curve[i] + (curve[i + 1] - curve[i]) * (f - i)) / 1024;
+}
+
+static float ease_in_out(float t)
+{
     t = clampf(t, 0, 1);
-    return 1 - expf(-6.5f * t) * cosf(9.0f * t);
+    if (t < 0.5f)
+        return 4 * t * t * t;
+    float u = 1 - t;
+    return 1 - 4 * u * u * u;
 }
 
 static float smooth(float e0, float e1, float x)
@@ -400,15 +422,6 @@ static inline void blend(uint32_t *d, uint32_t rgb, float a)
     *d = b | gg << 8 | r << 16 | al << 24;
 }
 
-static uint32_t mix(uint32_t a, uint32_t b, float t)
-{
-    int ia = (int)(clampf(t, 0, 1) * 256);
-    uint32_t r = (((a >> 16) & 255) * (256 - ia) + ((b >> 16) & 255) * ia) >> 8;
-    uint32_t gg = (((a >> 8) & 255) * (256 - ia) + ((b >> 8) & 255) * ia) >> 8;
-    uint32_t bb = ((a & 255) * (256 - ia) + (b & 255) * ia) >> 8;
-    return r << 16 | gg << 8 | bb;
-}
-
 static float sd_rrect(float px, float py, float cx, float cy, float hw, float hh, float r)
 {
     float qx = fabsf(px - cx) - hw + r, qy = fabsf(py - cy) - hh + r;
@@ -417,13 +430,12 @@ static float sd_rrect(float px, float py, float cx, float cy, float hw, float hh
     return sqrtf(ox * ox + oy * oy) + (in < 0 ? in : 0) - r;
 }
 
-enum { FILL, GRADIENT, STROKE, SHADOW, GLASS };
+enum { FILL, STROKE, SHADOW };
 
-/* a rounded rectangle in device pixels: filled, a left-to-right gradient, a stroke inside the edge, a soft
-   shadow (r2 = blur radius) or frosted glass (the blurred wallpaper under it, tinted with c1 at strength r2)
- */
-static void shape(uint32_t *dst, float x, float y, float w, float h, float r, int mode, uint32_t c1,
-                  uint32_t c2, float a, float r2)
+/* a rounded rectangle in device pixels: filled, a stroke inside the edge (r2 wide) or a soft shadow (r2 =
+ * blur) */
+static void shape(uint32_t *dst, float x, float y, float w, float h, float r, int mode, uint32_t c1, float a,
+                  float r2)
 {
     if (w <= 0 || h <= 0 || a <= 0.002f)
         return;
@@ -447,7 +459,6 @@ static void shape(uint32_t *dst, float x, float y, float w, float h, float r, in
         uint32_t *row = dst + (size_t)py * g.fw;
         for (int px = x0; px < x1; px++) {
             float d = sd_rrect(px + 0.5f, py + 0.5f, cx, cy, hw, hh, r), cov;
-            uint32_t c = c1;
             switch (mode) {
             case STROKE:
                 cov = clampf(r2 / 2 + 0.5f - fabsf(d + r2 / 2), 0, 1);
@@ -459,16 +470,8 @@ static void shape(uint32_t *dst, float x, float y, float w, float h, float r, in
                 cov = clampf(0.5f - d, 0, 1);
                 break;
             }
-            if (cov <= 0)
-                continue;
-            if (mode == GRADIENT)
-                c = mix(c1, c2, (px - x) / w);
-            if (mode == GLASS && g.blur) {
-                int bx = px - g.ox, by = py - g.oy;
-                if (bx >= 0 && by >= 0 && bx < g.cw && by < g.ch)
-                    c = mix(g.blur[(size_t)by * g.cw + bx], c1, r2);
-            }
-            blend(row + px, c, cov * a);
+            if (cov > 0)
+                blend(row + px, c1, cov * a);
         }
     }
 }
@@ -476,22 +479,17 @@ static void shape(uint32_t *dst, float x, float y, float w, float h, float r, in
 /* logical-coordinate versions for page content */
 static void rrect(float x, float y, float w, float h, float r, uint32_t c, float a)
 {
-    shape(g.px, LX(x), LY(y), w * g.s, h * g.s, r * g.s, FILL, c, c, a * g_alpha, 0);
-}
-
-static void rgrad(float x, float y, float w, float h, float r, uint32_t c1, uint32_t c2, float a)
-{
-    shape(g.px, LX(x), LY(y), w * g.s, h * g.s, r * g.s, GRADIENT, c1, c2, a * g_alpha, 0);
+    shape(g.px, LX(x), LY(y), w * g.s, h * g.s, r * g.s, FILL, c, a * g_alpha, 0);
 }
 
 static void rstroke(float x, float y, float w, float h, float r, uint32_t c, float a, float lw)
 {
-    shape(g.px, LX(x), LY(y), w * g.s, h * g.s, r * g.s, STROKE, c, c, a * g_alpha, lw * g.s);
+    shape(g.px, LX(x), LY(y), w * g.s, h * g.s, r * g.s, STROKE, c, a * g_alpha, lw * g.s);
 }
 
 static void rshadow(float x, float y, float w, float h, float r, uint32_t c, float a, float blur)
 {
-    shape(g.px, LX(x), LY(y), w * g.s, h * g.s, r * g.s, SHADOW, c, c, a * g_alpha, blur * g.s);
+    shape(g.px, LX(x), LY(y), w * g.s, h * g.s, r * g.s, SHADOW, c, a * g_alpha, blur * g.s);
 }
 
 static void circle(float cx, float cy, float rad, uint32_t c, float a)
@@ -545,41 +543,335 @@ static void arc(float cx, float cy, float rad, float lw, float a0, float span, u
         }
 }
 
-/* the SynthOS mark: a sun cut by two waves, in the accent gradient */
-static void logo(float cx, float cy, float rad, float a)
+/* ---------- the system's liquid glass ----------
+
+   The same material SynthOS draws its panels and controls with (kernel/gui/glass.c, the default "Mist" look):
+   what lies under the glass is shrunk and frosted; along the edge a band bends a sharper copy of it like a
+   lens, a little apart per colour, and catches light from the top left. The numbers are the system's, in
+   device pixels. */
+
+#define LENS_SCALE 2
+
+/* the colours of the default (Mist) look: dark text on light glass, the blue accent */
+#define C_TEXT 0x2c3039
+#define C_SECOND 0x767a87
+#define C_ACCENT 0x007aff
+#define C_GREEN 0x34c759
+#define C_RED 0xff3b30
+#define C_ORANGE 0xff9500
+#define TINT_MIST 0x788caa /* the Mist look's tint, RGB(120, 140, 170) */
+
+static const uint8_t refract_lut[64] = {
+    233, 255, 249, 236, 222, 207, 193, 179, 166, 155, 143, 133, 123, 114, 106, 98, 91, 84, 78, 72, 67, 62,
+    57,  53,  48,  45,  41,  37,  34,  31,  29,  26,  24,  21,  19,  17,  15,  14, 12, 11, 10, 8,  7,  6,
+    5,   5,   4,   3,   3,   2,   2,   1,   1,   1,   1,   0,   0,   0,   0,   0,  0,  0,  0,  0};
+static const uint8_t rim_lut[64] = {253, 243, 230, 213, 195, 175, 155, 136, 118, 101, 85, 72, 60, 49, 41, 33,
+                                    27,  22,  17,  14,  11,  9,   7,   5,   4,   3,   3,  2,  2,  1,  1,  1};
+
+struct look {
+    uint32_t tint; /* its alpha in the top byte */
+    int scale, blur, saturation, band, refract, rim, brightness, outline;
+    BOOL dispersion;
+};
+
+/* a toward b by t/255 (RGB) */
+static uint32_t cmix(uint32_t a, uint32_t b, int t)
 {
-    cx = LX(cx), cy = LY(cy), rad *= g.s;
-    a *= g_alpha;
-    int x0 = (int)(cx - rad - 2), x1 = (int)(cx + rad + 3), y0 = (int)(cy - rad - 2),
-        y1 = (int)(cy + rad + 3);
-    x0 = x0 < clip_x0 ? clip_x0 : x0, y0 = y0 < clip_y0 ? clip_y0 : y0;
-    x1 = x1 > clip_x1 ? clip_x1 : x1, y1 = y1 > clip_y1 ? clip_y1 : y1;
-    for (int py = y0; py < y1; py++)
-        for (int px = x0; px < x1; px++) {
-            float qx = px + 0.5f - cx, qy = py + 0.5f - cy;
-            float cov = clampf(0.5f - (sqrtf(qx * qx + qy * qy) - rad), 0, 1);
-            if (cov <= 0)
-                continue;
-            float u = qx / rad, v = qy / rad;
-            for (int k = 0; k < 2; k++) {
-                float mid = 0.18f + 0.36f * k + 0.07f * sinf(u * 3.2f + 0.6f + k * 1.3f);
-                float half = 0.075f - 0.01f * k;
-                float dist = fabsf(v - mid) * rad - half * rad;
-                cov *= clampf(dist + 0.5f, 0, 1);
-            }
-            if (cov <= 0)
-                continue;
-            float t = clampf((v + 1) / 2, 0, 1);
-            uint32_t c = t < 0.5f ? mix(0xffd3a5, 0xf08bc8, t * 2) : mix(0xf08bc8, 0x8a7cf8, (t - 0.5f) * 2);
-            blend(g.px + (size_t)py * g.fw + px, c, cov * a);
+    t = t < 0 ? 0 : t > 255 ? 255 : t;
+    uint32_t r = (((a >> 16) & 255) * (uint32_t)(255 - t) + ((b >> 16) & 255) * (uint32_t)t) / 255;
+    uint32_t gg = (((a >> 8) & 255) * (uint32_t)(255 - t) + ((b >> 8) & 255) * (uint32_t)t) / 255;
+    uint32_t bb = ((a & 255) * (uint32_t)(255 - t) + (b & 255) * (uint32_t)t) / 255;
+    return r << 16 | gg << 8 | bb;
+}
+
+static uint32_t with_alpha(uint32_t c, int a)
+{
+    return (c & 0xffffff) | (uint32_t)(a < 0 ? 0 : a > 255 ? 255 : a) << 24;
+}
+
+/* GLASS_PANEL of the light liquid look: the card everything sits on */
+static struct look look_panel(void)
+{
+    struct look l = {with_alpha(cmix(0xfafafc, TINT_MIST, 34), 78), 8, 3, 330, 30, 32, 30, 16, 0, TRUE};
+    return l;
+}
+
+/* GLASS_CONTROL: buttons, radios, the slider; tint colours it (the accent of a primary button), lift
+ * brightens */
+static struct look look_control(uint32_t tint, int lift)
+{
+    struct look l = {
+        with_alpha(cmix(0xffffff, TINT_MIST, 18), 120), 2, 1, 330, 10, 9, 170, 10 + lift, 34, TRUE};
+    if (tint) {
+        int a = (int)(l.tint >> 24);
+        l.tint = with_alpha(cmix(l.tint, tint, 210), a > 200 ? a : 200);
+    }
+    return l;
+}
+
+struct capture {
+    uint32_t *small, *sharp;
+    int sw, sh, hw, hh; /* their sizes */
+    int sx, sy;         /* where they start (device) */
+    int scale, luma;
+};
+
+static void box_pass(uint32_t *px, int w, int h, int horizontal, int radius, uint32_t *tmp)
+{
+    int lines = horizontal ? h : w, len = horizontal ? w : h, window = radius * 2 + 1;
+    unsigned inv = 65536u / (unsigned)window;
+    for (int l = 0; l < lines; l++) {
+        uint32_t *base = horizontal ? px + (size_t)l * w : px + l;
+        int step = horizontal ? 1 : w;
+        unsigned r = 0, gg = 0, b = 0;
+        for (int i = -radius; i <= radius; i++) {
+            uint32_t p = base[(i < 0 ? 0 : i > len - 1 ? len - 1 : i) * step];
+            r += p >> 16 & 0xff, gg += p >> 8 & 0xff, b += p & 0xff;
         }
+        for (int i = 0; i < len; i++) {
+            tmp[i] = (r * inv >> 16) << 16 | (gg * inv >> 16) << 8 | (b * inv >> 16);
+            int o = i - radius, n = i + radius + 1;
+            uint32_t out = base[(o < 0 ? 0 : o) * step], in = base[(n > len - 1 ? len - 1 : n) * step];
+            r += (in >> 16 & 0xff) - (out >> 16 & 0xff);
+            gg += (in >> 8 & 0xff) - (out >> 8 & 0xff);
+            b += (in & 0xff) - (out & 0xff);
+        }
+        for (int i = 0; i < len; i++)
+            base[i * step] = tmp[i];
+    }
+}
+
+static void blur_buf(uint32_t *px, int w, int h, int radius, int passes)
+{
+    uint32_t *tmp = malloc((size_t)(w > h ? w : h) * 4);
+    if (!tmp)
+        return;
+    for (int p = 0; p < passes; p++)
+        box_pass(px, w, h, 1, radius, tmp), box_pass(px, w, h, 0, radius, tmp);
+    free(tmp);
+}
+
+/* averages scale x scale blocks of a w x h picture (stride words a row) from (x, y) into out */
+static void shrink(const uint32_t *from, int stride, int x, int y, int w, int h, int scale, uint32_t *out,
+                   int ow, int oh)
+{
+    for (int oy = 0; oy < oh; oy++)
+        for (int ox = 0; ox < ow; ox++) {
+            unsigned r = 0, gg = 0, b = 0, n = 0;
+            int x0 = x + ox * scale, y0 = y + oy * scale;
+            int x1 = x0 + scale < x + w ? x0 + scale : x + w, y1 = y0 + scale < y + h ? y0 + scale : y + h;
+            for (int yy = y0; yy < y1; yy++)
+                for (int xx = x0; xx < x1; xx++) {
+                    uint32_t p = from[(size_t)yy * stride + xx];
+                    r += p >> 16 & 0xff, gg += p >> 8 & 0xff, b += p & 0xff, n++;
+                }
+            n = n ? n : 1;
+            out[(size_t)oy * ow + ox] = (r / n) << 16 | (gg / n) << 8 | (b / n);
+        }
+}
+
+/* what lies under (x, y, w, h) and m pixels around, within the window's content: shrunk and frosted, and a
+   sharp half-size copy for the lens */
+static BOOL capture(struct capture *c, int x, int y, int w, int h, int m, int scale, int blur)
+{
+    memset(c, 0, sizeof(*c));
+    int x0 = x - m, y0 = y - m, x1 = x + w + m, y1 = y + h + m;
+    x0 = x0 < g.ox ? g.ox : x0, y0 = y0 < g.oy ? g.oy : y0;
+    x1 = x1 > g.ox + g.cw ? g.ox + g.cw : x1, y1 = y1 > g.oy + g.ch ? g.oy + g.ch : y1;
+    if (x1 - x0 < 2 || y1 - y0 < 2)
+        return FALSE;
+    c->sx = x0, c->sy = y0, c->scale = scale;
+    c->hw = (x1 - x0 + LENS_SCALE - 1) / LENS_SCALE, c->hh = (y1 - y0 + LENS_SCALE - 1) / LENS_SCALE;
+    c->sw = (x1 - x0 + scale - 1) / scale, c->sh = (y1 - y0 + scale - 1) / scale;
+    c->sharp = malloc((size_t)c->hw * c->hh * 4);
+    c->small = malloc((size_t)c->sw * c->sh * 4);
+    if (!c->sharp || !c->small) {
+        free(c->sharp), free(c->small);
+        return FALSE;
+    }
+    shrink(g.px, g.fw, x0, y0, x1 - x0, y1 - y0, LENS_SCALE, c->sharp, c->hw, c->hh);
+    shrink(c->sharp, c->hw, 0, 0, c->hw, c->hh, scale / LENS_SCALE, c->small, c->sw, c->sh);
+    blur_buf(c->sharp, c->hw, c->hh, 1, 1);
+    if (blur > 0)
+        blur_buf(c->small, c->sw, c->sh, blur, 2);
+    unsigned sum = 0, count = 0;
+    for (int i = 0; i < c->sw * c->sh; i += 3, count++) {
+        uint32_t p = c->small[i];
+        sum += ((p >> 16 & 0xff) * 77 + (p >> 8 & 0xff) * 151 + (p & 0xff) * 28) >> 8;
+    }
+    c->luma = count ? (int)(sum / count) : 128;
+    return TRUE;
+}
+
+/* the picture at (fx, fy) in 1/256 device pixels, from a copy `scale` times smaller */
+static uint32_t sample_from(const uint32_t *px, int w, int h, int sx, int sy, int scale, int fx, int fy)
+{
+    fx = (fx - sx * 256) / scale - 128;
+    fy = (fy - sy * 256) / scale - 128;
+    fx = fx < 0 ? 0 : fx > (w - 1) * 256 ? (w - 1) * 256 : fx;
+    fy = fy < 0 ? 0 : fy > (h - 1) * 256 ? (h - 1) * 256 : fy;
+    int x0 = fx >> 8, y0 = fy >> 8, tx = fx & 255, ty = fy & 255;
+    int x1 = x0 + 1 < w ? x0 + 1 : w - 1, y1 = y0 + 1 < h ? y0 + 1 : h - 1;
+    uint32_t a = px[y0 * w + x0], b = px[y0 * w + x1], c = px[y1 * w + x0], d = px[y1 * w + x1];
+    uint32_t wa = (uint32_t)((256 - tx) * (256 - ty)) >> 8, wb = (uint32_t)(tx * (256 - ty)) >> 8,
+             wc = (uint32_t)((256 - tx) * ty) >> 8, wd = (uint32_t)(tx * ty) >> 8;
+    uint32_t rb =
+        ((a & 0xff00ffu) * wa + (b & 0xff00ffu) * wb + (c & 0xff00ffu) * wc + (d & 0xff00ffu) * wd) >> 8;
+    uint32_t gch = ((a & 0xff00u) * wa + (b & 0xff00u) * wb + (c & 0xff00u) * wc + (d & 0xff00u) * wd) >> 8;
+    return (rb & 0xff00ffu) | (gch & 0xff00u);
+}
+
+static uint32_t isqrt32(uint32_t v)
+{
+    uint32_t r = 0, bit = 1u << 30;
+    while (bit > v)
+        bit >>= 2;
+    while (bit) {
+        if (v >= r + bit)
+            v -= r + bit, r = (r >> 1) + bit;
+        else
+            r >>= 1;
+        bit >>= 2;
+    }
+    return r;
+}
+
+/* distance from the edge of a rounded rectangle in 1/16 px (negative outside) and the outward normal in 1/256
+ */
+static int edge(int fx, int fy, int fw, int fh, int radius, int x, int y, int *nx, int *ny)
+{
+    int px = x * 16 + 8, py = y * 16 + 8;
+    int l = fx * 16, t = fy * 16, r = (fx + fw) * 16, b = (fy + fh) * 16, rad = radius * 16;
+    int cx = px < l + rad ? l + rad : px > r - rad ? r - rad : px;
+    int cy = py < t + rad ? t + rad : py > b - rad ? b - rad : py;
+    if (cx != px && cy != py) {
+        int vx = px - cx, vy = py - cy;
+        int len = (int)isqrt32((uint32_t)(vx * vx + vy * vy));
+        if (!len) {
+            *nx = *ny = 0;
+            return rad;
+        }
+        *nx = vx * 256 / len, *ny = vy * 256 / len;
+        return rad - len;
+    }
+    int dl = px - l, dr = r - px, dt = py - t, db = b - py;
+    int d = dl < dr ? dl : dr;
+    d = d < dt ? d : dt;
+    d = d < db ? d : db;
+    *nx = d == dl ? -256 : d == dr ? 256 : 0;
+    *ny = *nx ? 0 : d == dt ? -256 : 256;
+    return d;
+}
+
+static inline int clamp8(int v)
+{
+    return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
+/* A pane of the glass at (x, y, w, h) device pixels with corner radius r, drawn into dst over what is there
+   (render_rows of glass.c), at opacity a. */
+static void glass_dev(uint32_t *dst, int fx, int fy, int fw, int fh, int radius, struct look l, float a)
+{
+    if (fw < 4 || fh < 4 || a <= 0.01f)
+        return;
+    int k = (int)lroundf(g.s) < 1 ? 1 : (int)lroundf(g.s);
+    int scale = l.scale * k, band = (int)lroundf(l.band * g.s), refract = (int)lroundf(l.refract * g.s * 256);
+    struct capture c;
+    if (!capture(&c, fx, fy, fw, fh, (int)(6 * g.s), scale, l.blur)) {
+        shape(dst, (float)fx, (float)fy, (float)fw, (float)fh, (float)radius, FILL, l.tint, a, 0);
+        return;
+    }
+    if (radius > fw / 2)
+        radius = fw / 2;
+    if (radius > fh / 2)
+        radius = fh / 2;
+    int m = fw < fh ? fw : fh;
+    band = band < m / 2 ? band : m / 2;
+    int band16 = (band > 1 ? band : 1) * 16, inner = band + radius;
+    int tint_a = (int)(l.tint >> 24), sat = l.saturation, lift = l.brightness;
+    if (tint_a && c.luma < 150)
+        lift += (150 - c.luma) * 3 / 4;
+    int x0 = fx < clip_x0 ? clip_x0 : fx, y0 = fy < clip_y0 ? clip_y0 : fy;
+    int x1 = fx + fw > clip_x1 ? clip_x1 : fx + fw, y1 = fy + fh > clip_y1 ? clip_y1 : fy + fh;
+    int ia = (int)(clampf(a, 0, 1) * 256);
+    for (int y = y0; y < y1; y++) {
+        uint32_t *row = dst + (size_t)y * g.fw;
+        BOOL edge_row = y < fy + inner || y >= fy + fh - inner;
+        for (int x = x0; x < x1; x++) {
+            int cov = 256, d = band16, nx = 0, ny = 0;
+            if (edge_row || x < fx + inner || x >= fx + fw - inner) {
+                d = edge(fx, fy, fw, fh, radius, x, y, &nx, &ny);
+                if (d <= -8)
+                    continue;
+                if (d < 8)
+                    cov = (d + 8) * 16;
+            }
+            uint32_t p;
+            int spec = 0, ta = tint_a, shade = 0, sx = x * 256 + 128, sy = y * 256 + 128;
+            if (band && d < band16) {
+                int i = (d > 0 ? d : 0) * 64 / band16;
+                ta = ta * (112 + i * 2) >> 8;
+                int kk = refract * refract_lut[i] / 255;
+                int dx = nx * kk >> 8, dy = ny * kk >> 8;
+                if (l.dispersion) {
+                    uint32_t pr = sample_from(c.sharp, c.hw, c.hh, c.sx, c.sy, LENS_SCALE, sx + dx * 9 / 8,
+                                              sy + dy * 9 / 8);
+                    uint32_t pg = sample_from(c.sharp, c.hw, c.hh, c.sx, c.sy, LENS_SCALE, sx + dx, sy + dy);
+                    uint32_t pb = sample_from(c.sharp, c.hw, c.hh, c.sx, c.sy, LENS_SCALE, sx + dx * 7 / 8,
+                                              sy + dy * 7 / 8);
+                    p = (pr & 0xff0000u) | (pg & 0xff00u) | (pb & 0xffu);
+                } else {
+                    p = sample_from(c.sharp, c.hw, c.hh, c.sx, c.sy, LENS_SCALE, sx + dx, sy + dy);
+                }
+                p = cmix(sample_from(c.small, c.sw, c.sh, c.sx, c.sy, scale, sx, sy), p, 255 - i * 4);
+                int light = (-nx * 181 - ny * 181) >> 8;
+                int dir = light > 0 ? light * light >> 8 : (light * light >> 8) * 5 / 8;
+                spec = rim_lut[i] * (l.rim * (64 + dir * 3 / 4) >> 8) >> 8;
+                shade = refract_lut[i] * 26 >> 8;
+            } else {
+                p = sample_from(c.small, c.sw, c.sh, c.sx, c.sy, scale, sx, sy);
+            }
+            int r = (int)(p >> 16 & 0xff), gg = (int)(p >> 8 & 0xff), b = (int)(p & 0xff);
+            int luma = (r * 77 + gg * 151 + b * 28) >> 8;
+            r = clamp8(luma + ((r - luma) * sat >> 8) + lift - shade);
+            gg = clamp8(luma + ((gg - luma) * sat >> 8) + lift - shade);
+            b = clamp8(luma + ((b - luma) * sat >> 8) + lift - shade);
+            uint32_t out = (uint32_t)r << 16 | (uint32_t)gg << 8 | (uint32_t)b;
+            if (ta)
+                out = cmix(out, l.tint, ta);
+            if (spec > 0) {
+                spec = spec > 255 ? 255 : spec;
+                r = (int)(out >> 16 & 0xff), gg = (int)(out >> 8 & 0xff), b = (int)(out & 0xff);
+                r += (255 - r) * spec >> 8, gg += (255 - gg) * spec >> 8, b += (255 - b) * spec >> 8;
+                out = (uint32_t)r << 16 | (uint32_t)gg << 8 | (uint32_t)b;
+            }
+            int cv = (cov >= 256 ? 256 : cov) * ia >> 8;
+            if (cv >= 256 && (row[x] >> 24) == 255)
+                row[x] = out | 0xff000000u;
+            else
+                blend(row + x, out, cv / 256.0f);
+        }
+    }
+    free(c.sharp), free(c.small);
+    if (l.outline)
+        shape(dst, fx - 1.0f, fy - 1.0f, fw + 2.0f, fh + 2.0f, radius + 1.0f, STROKE, 0,
+              l.outline / 255.0f * a, 1);
+}
+
+/* the same in logical coordinates for page content: it moves and fades with the page */
+static void glass(float x, float y, float w, float h, float r, struct look l)
+{
+    int x0 = (int)lroundf(LX(x)), y0 = (int)lroundf(LY(y));
+    glass_dev(g.px, x0, y0, (int)lroundf(LX(x + w)) - x0, (int)lroundf(LY(y + h)) - y0, (int)lroundf(r * g.s),
+              l, g_alpha);
 }
 
 /* ---------- text ---------- */
 
-static wchar_t face[64] = L"Segoe UI";
+static wchar_t face[64] = L"Segoe UI", display[64] = L"Segoe UI";
 static struct {
     int px, weight;
+    BOOL display;
     HFONT font;
 } fonts[16];
 static int nfonts;
@@ -591,32 +883,45 @@ static int CALLBACK font_found(const LOGFONTW *lf, const TEXTMETRICW *tm, DWORD 
     return 0;
 }
 
-static void pick_face(void)
+static BOOL face_exists(const wchar_t *name)
 {
     LOGFONTW lf = {0};
     BOOL found = FALSE;
     lf.lfCharSet = DEFAULT_CHARSET;
-    wcscpy(lf.lfFaceName, L"Segoe UI Variable Text");
+    wcscpy(lf.lfFaceName, name);
     HDC dc = GetDC(NULL);
     EnumFontFamiliesExW(dc, &lf, font_found, (LPARAM)&found, 0);
     ReleaseDC(NULL, dc);
-    if (found)
+    return found;
+}
+
+static void pick_face(void)
+{
+    if (face_exists(L"Segoe UI Variable Text"))
         wcscpy(face, L"Segoe UI Variable Text");
+    if (face_exists(L"Segoe UI Variable Display"))
+        wcscpy(display, L"Segoe UI Variable Display");
+}
+
+static HFONT font_face(float size, int weight, BOOL big)
+{
+    int px = (int)lroundf(size * g.s);
+    for (int i = 0; i < nfonts; i++)
+        if (fonts[i].px == px && fonts[i].weight == weight && fonts[i].display == big)
+            return fonts[i].font;
+    HFONT f = CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                          ANTIALIASED_QUALITY, DEFAULT_PITCH, big ? display : face);
+    if (nfonts < 16) {
+        fonts[nfonts].px = px, fonts[nfonts].weight = weight, fonts[nfonts].display = big,
+        fonts[nfonts].font = f;
+        nfonts++;
+    }
+    return f;
 }
 
 static HFONT font(float size, int weight)
 {
-    int px = (int)lroundf(size * g.s);
-    for (int i = 0; i < nfonts; i++)
-        if (fonts[i].px == px && fonts[i].weight == weight)
-            return fonts[i].font;
-    HFONT f = CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-                          ANTIALIASED_QUALITY, DEFAULT_PITCH, face);
-    if (nfonts < 16) {
-        fonts[nfonts].px = px, fonts[nfonts].weight = weight, fonts[nfonts].font = f;
-        nfonts++;
-    }
-    return f;
+    return font_face(size, weight, FALSE);
 }
 
 static void drop_fonts(void)
@@ -685,6 +990,83 @@ static float text(float x, float y, float w, const wchar_t *s, float size, int w
     return h;
 }
 
+/* The SYNTH wordmark: heavy capitals cut by two thin waves, the waves of the SynthOS mark; under the lower
+   wave the letters take the accent. */
+static void wordmark(float x, float y, float size, float a)
+{
+    a *= g_alpha;
+    const wchar_t *s = L"SYNTH";
+    if (a <= 0.004f)
+        return;
+    SIZE sz;
+    SelectObject(g.tdc, font_face(size, 700, TRUE));
+    GetTextExtentPoint32W(g.tdc, s, 5, &sz);
+    int x0 = (int)LX(x), y0 = (int)LY(y), x1 = x0 + sz.cx + 4, y1 = y0 + sz.cy + 2;
+    int cx0 = x0 < clip_x0 ? clip_x0 : x0, cy0 = y0 < clip_y0 ? clip_y0 : y0;
+    int cx1 = x1 > clip_x1 ? clip_x1 : x1, cy1 = y1 > clip_y1 ? clip_y1 : y1;
+    if (cx1 <= cx0 || cy1 <= cy0)
+        return;
+    for (int py = cy0; py < cy1; py++)
+        memset(g.tpx + (size_t)py * g.fw + cx0, 0, (size_t)(cx1 - cx0) * 4);
+    SetTextColor(g.tdc, RGB(255, 255, 255));
+    SetBkMode(g.tdc, TRANSPARENT);
+    HRGN rgn = CreateRectRgn(cx0, cy0, cx1, cy1);
+    SelectClipRgn(g.tdc, rgn);
+    TextOutW(g.tdc, x0, y0, s, 5);
+    SelectClipRgn(g.tdc, NULL);
+    DeleteObject(rgn);
+    GdiFlush();
+    /* the ink's top and bottom (capitals: no descenders), so the waves sit on the letters at any size */
+    int top = -1, bottom = -1;
+    for (int py = cy0; py < cy1; py++)
+        for (int px = cx0; px < cx1; px++)
+            if (g.tpx[(size_t)py * g.fw + px] & 0xff) {
+                if (top < 0)
+                    top = py;
+                bottom = py;
+                break;
+            }
+    if (top < 0)
+        return;
+    /* capitals are about 0.7 of the size; a system that gave a smaller font has the letters scaled up to it
+     */
+    float H = (float)(bottom - top + 1), want = 0.7f * size * g.s, k = H < 0.85f * want ? want / H : 1;
+    int ox1 = x0 + (int)((x1 - x0) * k), oy1 = y0 + (int)((top - y0 + H) * k) + 2;
+    ox1 = ox1 > clip_x1 ? clip_x1 : ox1, oy1 = oy1 > clip_y1 ? clip_y1 : oy1;
+    float ink_top = y0 + (top - y0) * k, HK = H * k;
+    for (int py = cy0; py < oy1; py++) {
+        uint32_t *dst = g.px + (size_t)py * g.fw;
+        float v = (py + 0.5f - ink_top) / HK, fy = y0 + (py + 0.5f - y0) / k - 0.5f;
+        int iy = (int)floorf(fy);
+        float ty = fy - iy;
+        if (iy < cy0 - 1 || iy >= cy1)
+            continue;
+        for (int px = cx0; px < ox1; px++) {
+            float fx = x0 + (px + 0.5f - x0) / k - 0.5f;
+            int ix = (int)floorf(fx);
+            float tx = fx - ix, m = 0;
+            for (int q = 0; q < 4; q++) {
+                int sx = ix + (q & 1), sy = iy + (q >> 1);
+                if (sx >= cx0 && sx < cx1 && sy >= cy0 && sy < cy1)
+                    m += (g.tpx[(size_t)sy * g.fw + sx] & 0xff) * ((q & 1) ? tx : 1 - tx) *
+                         ((q >> 1) ? ty : 1 - ty);
+            }
+            if (m < 1)
+                continue;
+            float u = (px - x0) / HK, cov = m / 255.0f, first = 0;
+            for (int w = 0; w < 2; w++) {
+                float mid = 0.58f + 0.2f * w + 0.035f * sinf(u * 2.4f + 0.6f + w * 1.3f);
+                float half = 0.034f - 0.006f * w;
+                cov *= clampf((fabsf(v - mid) - half) * HK + 0.5f, 0, 1);
+                if (!w)
+                    first = mid;
+            }
+            if (cov > 0)
+                blend(dst + px, v > first ? C_ACCENT : C_TEXT, cov * a);
+        }
+    }
+}
+
 /* ---------- the window's surface ---------- */
 
 static void scale_image(const uint8_t *src, uint32_t *dst, int dw, int dh)
@@ -720,46 +1102,41 @@ static void scale_image(const uint8_t *src, uint32_t *dst, int dw, int dh)
     }
 }
 
-/* without a picture: a deep night gradient with a glow on the horizon */
-static void make_fallback(uint32_t *dst, int dw, int dh, BOOL blurred)
+/* without a picture: the light grey-blue of the default look */
+static void make_fallback(uint32_t *dst, int dw, int dh)
 {
-    for (int y = 0; y < dh; y++)
-        for (int x = 0; x < dw; x++) {
-            float v = (float)y / dh, u = (float)x / dw;
-            uint32_t c = mix(0x0b0d24, 0x2a1840, v);
-            float glow = expf(-((u - 0.6f) * (u - 0.6f) * 6 + (v - 0.85f) * (v - 0.85f) * 18));
-            c = mix(c, 0xd57aa0, glow * 0.55f);
-            if (!blurred && ((x * 7919 + y * 104729) % 977) == 0)
-                c = mix(c, 0xffffff, 0.7f);
-            dst[(size_t)y * dw + x] = c;
-        }
+    for (size_t i = 0; i < (size_t)dw * dh; i++)
+        dst[i] = 0xc4ccd8;
 }
 
 #define CARD_X 32
 #define CARD_Y 52
 #define CARD_W 816
 #define CARD_H 496
+#define CARD_R 26
+#define PAD 40 /* the card's content keeps this far from each of its edges, the buttons too */
+#define BTN_H 34
+#define BTN_Y (CARD_Y + CARD_H - PAD - BTN_H)
+#define BTN_R (CARD_X + CARD_W - PAD)
+#define CX (CARD_X + PAD)
+#define CW (CARD_W - 2 * PAD)
 
 static void build_base(void)
 {
-    free(g.sharp), free(g.blur);
+    free(g.sharp);
     g.sharp = malloc((size_t)g.cw * g.ch * 4);
-    g.blur = malloc((size_t)g.cw * g.ch * 4);
-    if (g.wall && g.wall_blur) {
+    if (g.wall)
         scale_image(g.wall, g.sharp, g.cw, g.ch);
-        scale_image(g.wall_blur, g.blur, g.cw, g.ch);
-    } else {
-        make_fallback(g.sharp, g.cw, g.ch, FALSE);
-        make_fallback(g.blur, g.cw, g.ch, TRUE);
-    }
+    else
+        make_fallback(g.sharp, g.cw, g.ch);
     uint32_t *saved = g.px;
     g.px = g.base;
     memset(g.base, 0, (size_t)g.fw * g.fh * 4);
     clip_all();
     g_dx = 0, g_alpha = 1;
-    float s = g.s, wx = (float)g.ox, wy = (float)g.oy, ww = (float)g.cw, wh = (float)g.ch, wr = 14 * s;
+    float s = g.s, wx = (float)g.ox, wy = (float)g.oy, ww = (float)g.cw, wh = (float)g.ch, wr = 16 * s;
     /* the window's own shadow, then the wallpaper inside its rounded edge */
-    shape(g.base, wx, wy + 8 * s, ww, wh, wr, SHADOW, 0, 0, 0.55f, 16 * s);
+    shape(g.base, wx, wy + 10 * s, ww, wh, wr, SHADOW, 0, 0.42f, 18 * s);
     for (int y = 0; y < g.ch; y++)
         for (int x = 0; x < g.cw; x++) {
             float d = sd_rrect(x + 0.5f, y + 0.5f, ww / 2, wh / 2, ww / 2, wh / 2, wr);
@@ -767,12 +1144,9 @@ static void build_base(void)
             if (cov <= 0)
                 continue;
             uint32_t c = g.sharp[(size_t)y * g.cw + x];
-            /* a little darker toward the edges so the glass reads well */
-            float u = (float)x / g.cw - 0.5f, v = (float)y / g.ch - 0.5f;
-            c = mix(c, 0x000000, 0.18f + 0.5f * (u * u + v * v));
             uint32_t *d32 = g.base + (size_t)(y + g.oy) * g.fw + x + g.ox;
             uint32_t ia = (uint32_t)(cov * 255);
-            /* premultiplied */
+            /* premultiplied, over the shadow */
             uint32_t r = ((c >> 16) & 255) * ia / 255, gg = ((c >> 8) & 255) * ia / 255,
                      b = (c & 255) * ia / 255;
             uint32_t prev = *d32, pa = 255 - ia;
@@ -780,28 +1154,11 @@ static void build_base(void)
                      pb = (prev & 255) * pa / 255, pal = (prev >> 24) * pa / 255;
             *d32 = (b + pb) | (gg + pg) << 8 | (r + pr) << 16 | (ia + pal) << 24;
         }
-    /* the glass card */
-    shape(g.base, LX(CARD_X), LY(CARD_Y + 10), CARD_W * s, CARD_H * s, 26 * s, SHADOW, 0, 0, 0.45f, 26 * s);
-    shape(g.base, LX(CARD_X), LY(CARD_Y), CARD_W * s, CARD_H * s, 26 * s, GLASS, 0x14121f, 0, 1, 0.5f);
-    /* light falling on the top of the glass, fading out downward */
-    for (int y = (int)LY(CARD_Y); y < (int)LY(CARD_Y + CARD_H * 0.5f); y++) {
-        float fall = 0.06f * (1 - (y - LY(CARD_Y)) / (CARD_H * 0.5f * s));
-        for (int x = (int)LX(CARD_X); x < (int)LX(CARD_X + CARD_W); x++) {
-            float d = sd_rrect(x + 0.5f, y + 0.5f, LX(CARD_X + CARD_W / 2), LY(CARD_Y + CARD_H / 2),
-                               CARD_W * s / 2, CARD_H * s / 2, 26 * s);
-            blend(g.base + (size_t)y * g.fw + x, 0xffffff, fall * fall * 12 * clampf(0.5f - d, 0, 1));
-        }
-    }
-    shape(g.base, LX(CARD_X), LY(CARD_Y), CARD_W * s, CARD_H * s, 26 * s, STROKE, 0xffffff, 0, 0.14f, 1 * s);
-    /* the thin rainbow line along the top of SynthOS windows */
-    for (int x = (int)LX(CARD_X + 40); x < (int)LX(CARD_X + CARD_W - 40); x++) {
-        float t = (x - LX(CARD_X + 40)) / ((CARD_W - 80) * s);
-        uint32_t c = t < 0.33f   ? mix(0x7aa2ff, 0xb18cff, t * 3)
-                     : t < 0.66f ? mix(0xb18cff, 0xff8fc7, (t - 0.33f) * 3)
-                                 : mix(0xff8fc7, 0xffc58f, (t - 0.66f) * 3);
-        float fade = smooth(0, 0.15f, t) * smooth(1, 0.85f, t);
-        blend(g.base + (size_t)(int)LY(CARD_Y) * g.fw + x, c, 0.85f * fade);
-    }
+    shape(g.base, wx, wy, ww, wh, wr, STROKE, 0x000000, 0.16f, 1);
+    /* the card: a panel of the system's glass with the soft shadow panels have */
+    shape(g.base, LX(CARD_X), LY(CARD_Y + 6), CARD_W * s, CARD_H * s, CARD_R * s, SHADOW, 0, 0.16f, 18 * s);
+    glass_dev(g.base, (int)lroundf(LX(CARD_X)), (int)lroundf(LY(CARD_Y)), (int)lroundf(CARD_W * s),
+              (int)lroundf(CARD_H * s), (int)lroundf(CARD_R * s), look_panel(), 1);
     g.px = saved;
 }
 
@@ -819,13 +1176,15 @@ static void resize_surface(void)
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     if (g.mbmp)
-        DeleteObject(g.mbmp), DeleteObject(g.tbmp);
+        DeleteObject(g.mbmp), DeleteObject(g.tbmp), DeleteObject(g.abmp);
     if (!g.mdc)
-        g.mdc = CreateCompatibleDC(NULL), g.tdc = CreateCompatibleDC(NULL);
+        g.mdc = CreateCompatibleDC(NULL), g.tdc = CreateCompatibleDC(NULL), g.adc = CreateCompatibleDC(NULL);
     g.mbmp = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&g.px, NULL, 0);
     g.tbmp = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&g.tpx, NULL, 0);
+    g.abmp = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&g.apx, NULL, 0);
     SelectObject(g.mdc, g.mbmp);
     SelectObject(g.tdc, g.tbmp);
+    SelectObject(g.adc, g.abmp);
     free(g.base);
     g.base = malloc((size_t)g.fw * g.fh * 4);
     drop_fonts();
@@ -844,79 +1203,90 @@ static void hit(int id, float x, float y, float w, float h)
     g.nhits++;
 }
 
+/* how a control under the pointer is lit, as the system's: brighter when hovered, darker while pressed */
+static int lift_of(int id)
+{
+    return g.pressed == id && g.hot == id ? -22 : (int)lroundf(12 * g.hover[id]);
+}
+
 enum { B_PRIMARY, B_SECONDARY, B_DANGER };
 
 static void spinner(float cx, float cy, float rad, uint32_t c, float a)
 {
     float t = (float)g.now;
-    arc(cx, cy, rad, rad * 0.28f, fmodf(t * 5.5f, 6.2831853f), 4.4f, c, a);
+    arc(cx, cy, rad, rad * 0.26f, fmodf(t * 5.5f, 6.2831853f), 4.4f, c, a);
     g.animating = TRUE;
 }
 
+/* a button of the system's glass: a capsule, the accent's colour when it is the main one */
 static void button(int id, float x, float y, float w, float h, const wchar_t *label, int style, BOOL enabled,
                    BOOL busy)
 {
-    float hv = g.hover[id], press = (g.pressed == id && g.hot == id) ? 1.0f : 0.0f;
-    float a = enabled ? 1 : 0.45f, in = press * 1.5f;
-    x += in, y += in, w -= 2 * in, h -= 2 * in;
-    if (style == B_SECONDARY) {
-        rrect(x, y, w, h, h / 2, 0xffffff, (0.09f + 0.07f * hv) * a);
-        rstroke(x, y, w, h, h / 2, 0xffffff, (0.14f + 0.1f * hv) * a, 1);
-    } else {
-        uint32_t c1 = style == B_DANGER ? 0xe5484d : 0x7f6df2, c2 = style == B_DANGER ? 0xf47a5a : 0xd86cc9;
-        if (enabled)
-            rshadow(x + 4, y + 6, w - 8, h - 4, h / 2, c2, 0.25f + 0.3f * hv, 12);
-        rgrad(x, y, w, h, h / 2, mix(c1, 0xffffff, 0.12f * hv), mix(c2, 0xffffff, 0.12f * hv), a);
-        rrect(x, y, w, h / 2, h / 2, 0xffffff, 0.08f * a);
-        rstroke(x, y, w, h, h / 2, 0xffffff, 0.22f * a, 1);
-    }
+    float saved = g_alpha;
+    if (!enabled)
+        g_alpha *= 0.5f;
+    int lift = enabled ? lift_of(id) : 0;
+    uint32_t tint = style == B_PRIMARY ? C_ACCENT : style == B_DANGER ? C_RED : 0;
+    uint32_t fg = style == B_SECONDARY ? C_TEXT : 0xffffff;
+    glass(x, y, w, h, h / 2, look_control(tint, lift));
     if (busy) {
-        float tw = text_width(label, 14, 600);
-        spinner(x + w / 2 - tw / 2 - 6, y + h / 2, 7, 0xffffff, a);
-        text(x + w / 2 - tw / 2 + 8, y + (h - 20) / 2, tw + 4, label, 14, 600, 0xffffff, a, LEFT, FALSE);
+        float tw = text_width(label, 13.5f, 600);
+        spinner(x + w / 2 - tw / 2 - 7, y + h / 2, 6.5f, fg, 1);
+        text(x + w / 2 - tw / 2 + 8, y + (h - 19.5f) / 2, tw + 4, label, 13.5f, 600, fg, 1, LEFT, FALSE);
     } else {
-        text(x, y + (h - 20) / 2, w, label, 14, 600, 0xffffff, a, CENTER, FALSE);
+        text(x + 10, y + (h - 19.5f) / 2, w - 20, label, 13.5f, 600, fg, 1, CENTER, FALSE);
     }
+    g_alpha = saved;
     if (enabled && !busy)
         hit(id, x, y, w, h);
 }
 
-/* the row of steps along the top of the card */
+/* the steps along the top of the card: words, the current one dark, with small chevrons between */
 static void steps_row(int current)
 {
     const wchar_t *names[4] = {T[S_STEP1], T[S_STEP2], T[S_STEP3], T[S_STEP4]};
-    float x = CARD_X + 48, y = CARD_Y + 30;
+    float x = CX, y = CARD_Y + 30;
     for (int i = 0; i < 4; i++) {
-        float w = text_width(names[i], 12.5f, 600);
-        BOOL on = i == current, done = i < current;
-        if (on)
-            rrect(x - 12, y - 4, w + 24, 26, 13, 0xffffff, 0.12f);
-        text(x, y, w + 4, names[i], 12.5f, 600, 0xffffff, on ? 0.95f : done ? 0.6f : 0.35f, LEFT, FALSE);
-        x += w + 30;
-        if (i < 3)
-            circle(x - 15, y + 9, 1.6f, 0xffffff, 0.3f);
+        BOOL on = i == current;
+        float w = text_width(names[i], 12.5f, on ? 600 : 400);
+        text(x, y, w + 4, names[i], 12.5f, on ? 600 : 400, on ? C_TEXT : C_SECOND, on ? 1 : 0.8f, LEFT,
+             FALSE);
+        x += w + 14;
+        if (i < 3) {
+            line(x, y + 6, x + 3.5f, y + 9.5f, 1.4f, C_SECOND, 0.6f);
+            line(x + 3.5f, y + 9.5f, x, y + 13, 1.4f, C_SECOND, 0.6f);
+            x += 17;
+        }
     }
 }
 
 static void title(float y, const wchar_t *h, const wchar_t *sub)
 {
-    float x = CARD_X + 48, w = CARD_W - 96;
-    text(x, y, w, h, 28, 600, 0xffffff, 1, LEFT, FALSE);
+    text(CX, y, CW, h, 26, 700, C_TEXT, 1, LEFT, FALSE);
     if (sub)
-        text(x, y + 46, w, sub, 14.5f, 400, 0xffffff, 0.62f, LEFT, TRUE);
+        text(CX, y + 44, CW, sub, 14, 400, C_SECOND, 1, LEFT, TRUE);
 }
-
-#define BTN_Y (CARD_Y + CARD_H - 40 - 30)
-#define BTN_R (CARD_X + CARD_W - 48)
 
 static void buttons(const wchar_t *primary, int style, BOOL enabled, BOOL busy, const wchar_t *secondary)
 {
-    float pw = fmaxf(150, text_width(primary, 14, 600) + (busy ? 64 : 48));
-    button(ID_PRIMARY, BTN_R - pw, BTN_Y, pw, 40, primary, style, enabled, busy);
+    float pw = fmaxf(132, text_width(primary, 13.5f, 600) + (busy ? 64 : 44));
+    button(ID_PRIMARY, BTN_R - pw, BTN_Y, pw, BTN_H, primary, style, enabled, busy);
     if (secondary) {
-        float sw = fmaxf(120, text_width(secondary, 14, 600) + 44);
-        button(ID_SECONDARY, BTN_R - pw - 12 - sw, BTN_Y, sw, 40, secondary, B_SECONDARY, TRUE, FALSE);
+        float sw = fmaxf(110, text_width(secondary, 13.5f, 600) + 44);
+        button(ID_SECONDARY, BTN_R - pw - 10 - sw, BTN_Y, sw, BTN_H, secondary, B_SECONDARY, TRUE, FALSE);
     }
+}
+
+/* a group of rows, as the system's lists and Settings draw them */
+static void group(float x, float y, float w, float h)
+{
+    rrect(x, y, w, h, 12, 0xffffff, 0.55f);
+    rstroke(x, y, w, h, 12, 0x000000, 0.07f, 1);
+}
+
+static void separator(float x, float y, float w)
+{
+    rrect(x, y, w, 1, 0, 0x000000, 0.08f);
 }
 
 static void check(float cx, float cy, float rad, float t, uint32_t c, float a)
@@ -932,73 +1302,110 @@ static void check(float cx, float cy, float rad, float t, uint32_t c, float a)
         line(bx, by, bx + (ex - bx) * t2, by + (ey - by) * t2, lw, c, a);
 }
 
+/* the small coloured squares in front of rows, with a white symbol */
+enum { SYM_WINDOWS, SYM_POWER, SYM_UNDO };
+
+static void badge(float x, float y, uint32_t c, int sym)
+{
+    rrect(x, y, 26, 26, 7, c, 1);
+    float cx = x + 13, cy = y + 13;
+    switch (sym) {
+    case SYM_WINDOWS:
+        for (int i = 0; i < 4; i++)
+            rrect(cx - 6.5f + (i & 1) * 7, cy - 6.5f + (i >> 1) * 7, 6, 6, 1, 0xffffff, 1);
+        break;
+    case SYM_POWER:
+        arc(cx, cy + 0.5f, 6.5f, 1.8f, 0.6f, 5.1f, 0xffffff, 1);
+        line(cx, cy - 7.5f, cx, cy - 1, 1.8f, 0xffffff, 1);
+        break;
+    case SYM_UNDO:
+        arc(cx + 1, cy + 1, 6, 1.8f, 4.6f, 4.4f, 0xffffff, 1);
+        line(cx - 6.5f, cy - 5.5f, cx - 5, cy - 0.5f, 1.8f, 0xffffff, 1);
+        line(cx - 5, cy - 0.5f, cx - 0.5f, cy - 2.5f, 1.8f, 0xffffff, 1);
+        break;
+    }
+}
+
 /* ---------- pages ---------- */
+
+/* parts of a page come in one after another: each rises a little and fades in, on the system's spring */
+static float enter(float appear, float delay, float *rise)
+{
+    float t = clampf((appear - delay) / 0.45f, 0, 1);
+    *rise = (1 - ease_spring(t)) * 14;
+    return ease_out(t * 2);
+}
 
 static void page_welcome(float appear)
 {
-    float t = ease_spring(appear * 1.1f);
-    float lx = CARD_X + 48 + 44, ly = CARD_Y + 150;
-    float glow = 0.5f + 0.5f * t;
-    rshadow(lx - 44, ly - 44, 88, 88, 44, 0xb07cf0, 0.35f * glow, 30);
-    logo(lx, ly, 40 * (0.85f + 0.15f * t), clampf(appear * 2, 0, 1));
-    float rise = (1 - ease_out(appear)) * 14;
-    text(CARD_X + 48, CARD_Y + 210 + rise, 600, L"SynthOS", 40, 600, 0xffffff, ease_out(appear), LEFT, FALSE);
-    text(CARD_X + 48, CARD_Y + 272 + rise * 1.4f, 560, T[S_SUB], 15.5f, 400, 0xffffff,
-         0.68f * ease_out(appear - 0.08f), LEFT, TRUE);
-    float x = CARD_X + 48, y = CARD_Y + 350 + rise * 1.8f;
+    float rise, a = enter(appear, 0, &rise);
+    wordmark(CX - 4, CARD_Y + 44 + rise, 84, a);
+    a = enter(appear, 0.08f, &rise);
+    text(CX, CARD_Y + 160 + rise, 600, T[S_SUB], 15, 400, C_SECOND, a, LEFT, TRUE);
+    a = enter(appear, 0.16f, &rise);
+    float y = CARD_Y + 232 + rise, rh = 44;
+    float saved = g_alpha;
+    g_alpha *= a;
+    group(CX, y, 440, rh * 3);
+    static const uint32_t colors[3] = {C_ACCENT, C_GREEN, C_ORANGE};
     for (int i = 0; i < 3; i++) {
-        const wchar_t *f = T[S_F1 + i];
-        float w = text_width(f, 13, 600) + 40, a = ease_out(appear * 1.4f - 0.2f - 0.1f * i);
-        rrect(x, y, w, 30, 15, 0xffffff, 0.08f * a);
-        circle(x + 16, y + 15, 3.5f, i == 0 ? 0x7cd4a0 : i == 1 ? 0xb18cff : 0xff9fcf, a);
-        text(x + 26, y + 6, w, f, 13, 600, 0xffffff, 0.85f * a, LEFT, FALSE);
-        x += w + 10;
+        badge(CX + 12, y + i * rh + 9, colors[i], i);
+        text(CX + 50, y + i * rh + 12, 380, T[S_F1 + i], 14, 400, C_TEXT, 1, LEFT, FALSE);
+        if (i < 2)
+            separator(CX + 50, y + (i + 1) * rh, 390);
     }
+    g_alpha = saved;
     if (g.installed)
-        text(CARD_X + 48, BTN_Y + 10, 360, T[S_INSTALLED], 13, 400, 0xffd39a, 0.85f, LEFT, FALSE);
+        text(CX, BTN_Y + 8, 360, T[S_INSTALLED], 13, 400, 0xc26a00, 1, LEFT, FALSE);
     BOOL ready = g.probe != 0;
     buttons(ready ? T[S_START] : T[S_CHECKING], B_PRIMARY, ready, !ready, g.installed ? T[S_REMOVE] : NULL);
 }
 
-static void drive_icon(float x, float y, BOOL free_space, float a)
+static void drive_icon(float x, float y, BOOL free_space)
 {
-    rrect(x, y + 4, 34, 24, 6, 0xffffff, 0.18f * a);
-    rstroke(x, y + 4, 34, 24, 6, 0xffffff, 0.35f * a, 1);
+    rrect(x, y + 5, 30, 20, 5, 0x8e8e93, 0.9f);
+    rrect(x + 1, y + 6, 28, 9, 4, 0xffffff, 0.18f);
     if (free_space) {
-        line(x + 17, y + 10, x + 17, y + 22, 2, 0xffffff, 0.8f * a);
-        line(x + 11, y + 16, x + 23, y + 16, 2, 0xffffff, 0.8f * a);
+        line(x + 15, y + 10, x + 15, y + 20, 1.8f, 0xffffff, 1);
+        line(x + 10, y + 15, x + 20, y + 15, 1.8f, 0xffffff, 1);
     } else {
-        line(x + 7, y + 21, x + 20, y + 21, 2, 0xffffff, 0.6f * a);
-        circle(x + 27, y + 21, 1.8f, 0x7cd4a0, a);
+        line(x + 6, y + 19, x + 17, y + 19, 1.8f, 0xffffff, 0.9f);
+        circle(x + 24, y + 19, 1.8f, C_GREEN, 1);
     }
+}
+
+/* a radio of the system's glass: the accent with a white dot when chosen */
+static void radio(int id, float cx, float cy, BOOL on)
+{
+    glass(cx - 8, cy - 8, 16, 16, 8, look_control(on ? C_ACCENT : 0, lift_of(id)));
+    if (on)
+        circle(cx, cy, 3, 0xffffff, 1);
 }
 
 static void page_place(float appear)
 {
     (void)appear;
     steps_row(1);
-    title(CARD_Y + 72, T[S_PLACE_H], T[S_PLACE_SUB]);
-    float x = CARD_X + 48, w = CARD_W - 96, y0 = CARD_Y + 138, rowh = 52, gap = 6;
+    title(CARD_Y + 66, T[S_PLACE_H], T[S_PLACE_SUB]);
+    float x = CX, w = CW, y0 = CARD_Y + 132, rowh = 54;
     int n = g.nplaces > 3 ? 3 : g.nplaces;
-    /* the selection slides from row to row */
-    float target = y0 + g.sel * (rowh + gap);
+    if (!n)
+        return;
+    group(x, y0, w, rowh * n);
+    /* the chosen row is lit, and the light slides from row to row */
+    float target = y0 + g.sel * rowh;
     if (g.sel_y == 0)
         g.sel_y = target;
     approach(&g.sel_y, target, 16);
-    for (int i = 0; i < n; i++) {
-        float y = y0 + i * (rowh + gap), hv = g.hover[ID_PLACE0 + i];
-        rrect(x, y, w, rowh, 14, 0xffffff, 0.05f + 0.05f * hv);
-        hit(ID_PLACE0 + i, x, y, w, rowh);
-    }
-    if (n) {
-        rrect(x, g.sel_y, w, rowh, 14, 0x9d86ff, 0.16f);
-        rstroke(x, g.sel_y, w, rowh, 14, 0xb7a4ff, 0.75f, 1.5f);
-    }
+    rrect(x + 4, g.sel_y + 4, w - 8, rowh - 8, 9, C_ACCENT, 0.1f);
     for (int i = 0; i < n; i++) {
         struct place *p = &g.places[i];
-        float y = y0 + i * (rowh + gap);
+        float y = y0 + i * rowh;
         wchar_t head[128], info[256];
-        drive_icon(x + 16, y + 10, !p->letter, 1);
+        hit(ID_PLACE0 + i, x, y, w, rowh);
+        if (g.hover[ID_PLACE0 + i] > 0.01f && i != g.sel)
+            rrect(x + 4, y + 4, w - 8, rowh - 8, 9, 0x000000, 0.04f * g.hover[ID_PLACE0 + i]);
+        drive_icon(x + 16, y + 12, !p->letter);
         if (p->letter) {
             _snwprintf(head, 128, T[S_DRIVE], p->letter);
             if (p->label[0]) {
@@ -1009,83 +1416,88 @@ static void page_place(float appear)
             _snwprintf(head, 128, T[S_FREEDISK], p->disk);
         }
         _snwprintf(info, 256, T[S_INFO], p->disk_name, p->total_gb, p->free_gb);
-        text(x + 64, y + 7, w - 200, head, 15, 600, 0xffffff, 0.95f, LEFT, FALSE);
-        text(x + 64, y + 28, w - 120, info, 12.5f, 400, 0xffffff, 0.55f, LEFT, FALSE);
+        text(x + 60, y + 8, w - 230, head, 14.5f, 600, C_TEXT, 1, LEFT, FALSE);
+        text(x + 60, y + 29, w - 120, info, 12.5f, 400, C_SECOND, 1, LEFT, FALSE);
         if (p->system)
-            text(x + w - 170, y + 17, 120, T[S_SYSTEM], 12, 600, 0xffffff, 0.45f, RIGHT, FALSE);
-        /* radio */
-        float sel = (float)(i == g.sel);
-        circle(x + w - 22, y + rowh / 2, 8, 0xffffff, 0.25f);
-        if (sel)
-            circle(x + w - 22, y + rowh / 2, 8, 0xb7a4ff, 1),
-                circle(x + w - 22, y + rowh / 2, 3.2f, 0xffffff, 1);
+            text(x + w - 170, y + 18, 124, T[S_SYSTEM], 12, 400, C_SECOND, 1, RIGHT, FALSE);
+        radio(ID_PLACE0 + i, x + w - 24, y + rowh / 2, i == g.sel);
+        if (i < n - 1)
+            separator(x + 60, y + rowh, w - 60);
     }
 
-    /* size: a slider over a bar showing what the drive holds and what SynthOS takes */
-    if (!g.nplaces)
-        return;
+    /* the size: a slider over a bar of what the drive holds and what SynthOS takes */
     struct place *p = &g.places[g.sel];
-    float sy = y0 + n * (rowh + gap) + 10;
+    float sy = y0 + n * rowh + 20;
     wchar_t buf[64];
     approach(&g.size_shown, (float)g.size_gb, 18);
-    text(x, sy, 300, T[S_SIZE], 14, 600, 0xffffff, 0.9f, LEFT, FALSE);
+    text(x, sy, 300, T[S_SIZE], 14, 600, C_TEXT, 1, LEFT, FALSE);
     _snwprintf(buf, 64, L"%d %s", (int)lroundf(g.size_shown), T[S_GB]);
-    text(x + w - 200, sy - 4, 200, buf, 20, 600, 0xffffff, 1, RIGHT, FALSE);
-    float by = sy + 32, bh = 14;
+    text(x + w - 200, sy - 2, 200, buf, 17, 600, C_TEXT, 1, RIGHT, FALSE);
+    float by = sy + 32, bh = 10;
     double total = p->letter ? p->total_gb : p->free_gb;
     if (total <= 0)
         total = 1;
     float used_w = p->letter ? (float)((p->total_gb - p->free_gb) / total) * w : 0;
     float syn_w = (float)(g.size_shown / total) * w;
-    rrect(x, by, w, bh, 7, 0xffffff, 0.12f);
-    if (used_w > 0)
-        rrect(x, by, used_w, bh, 7, 0x9aa4c8, 0.75f);
-    if (syn_w > 0)
-        rgrad(x + w - syn_w, by, syn_w, bh, 7, 0x7f6df2, 0xd86cc9, 1);
-    /* the slider's knob sits on the edge of the SynthOS part */
-    float kx = x + w - syn_w, hv = g.hover[ID_SLIDER];
-    if (kx < x + 9)
-        kx = x + 9;
-    rshadow(kx - 10, by + bh / 2 - 10, 20, 20, 10, 0x000000, 0.4f, 6);
-    circle(kx, by + bh / 2, 10 + 2 * hv + (g.dragging ? 1.5f : 0), 0xffffff, 1);
+    glass(x, by, w, bh, bh / 2, look_control(0, -6));
+    if (used_w > 2)
+        rrect(x + 1, by + 1, used_w - 1, bh - 2, (bh - 2) / 2, 0x8e8e93, 0.85f);
+    if (syn_w > 2)
+        rrect(x + w - syn_w, by + 1, syn_w - 1, bh - 2, (bh - 2) / 2, C_ACCENT, 1);
+    /* the knob, a lens like the system's slider has, sits on the edge of the SynthOS part */
+    float kx = x + w - syn_w;
+    kx = kx < x + 13 ? x + 13 : kx > x + w - 13 ? x + w - 13 : kx;
+    rshadow(kx - 13, by + bh / 2 - 8, 26, 18, 9, 0x000000, 0.22f, 5);
+    glass(kx - 13, by + bh / 2 - 9, 26, 18, 9, look_control(0xffffff, g.dragging ? -10 : 18));
     hit(ID_SLIDER, x, by - 12, w, bh + 24);
-    float ly = by + bh + 12, lx = x;
+    float ly = by + bh + 14, lx = x;
     if (p->letter) {
-        circle(lx + 5, ly + 8, 4, 0x9aa4c8, 1);
-        text(lx + 14, ly, 120, T[S_USED], 12, 400, 0xffffff, 0.6f, LEFT, FALSE);
-        lx += 24 + text_width(T[S_USED], 12, 400);
-        circle(lx + 5, ly + 8, 4, 0xffffff, 0.3f);
-        text(lx + 14, ly, 120, T[S_FREE], 12, 400, 0xffffff, 0.6f, LEFT, FALSE);
-        lx += 24 + text_width(T[S_FREE], 12, 400);
+        circle(lx + 5, ly + 8, 4, 0x8e8e93, 1);
+        text(lx + 14, ly, 120, T[S_USED], 12, 400, C_SECOND, 1, LEFT, FALSE);
+        lx += 26 + text_width(T[S_USED], 12, 400);
+        circle(lx + 5, ly + 8, 4, 0xffffff, 1);
+        rstroke(lx + 1, ly + 4, 8, 8, 4, 0x000000, 0.15f, 1);
+        text(lx + 14, ly, 120, T[S_FREE], 12, 400, C_SECOND, 1, LEFT, FALSE);
+        lx += 26 + text_width(T[S_FREE], 12, 400);
     }
-    circle(lx + 5, ly + 8, 4, 0xb07cf0, 1);
-    text(lx + 14, ly, 120, L"SynthOS", 12, 400, 0xffffff, 0.6f, LEFT, FALSE);
+    circle(lx + 5, ly + 8, 4, C_ACCENT, 1);
+    text(lx + 14, ly, 120, L"SynthOS", 12, 400, C_SECOND, 1, LEFT, FALSE);
     _snwprintf(buf, 64, L"%d – %d %s", g.min_gb, p->max, T[S_GB]);
-    text(x + w - 200, ly, 200, buf, 12, 400, 0xffffff, 0.45f, RIGHT, FALSE);
+    text(x + w - 200, ly, 200, buf, 12, 400, C_SECOND, 1, RIGHT, FALSE);
     buttons(T[S_NEXT], B_PRIMARY, TRUE, FALSE, T[S_BACK]);
 }
 
-static float row(float y, const wchar_t *k, const wchar_t *v)
+/* a row of the review: the name on the left, the value after it, wrapped */
+static float review_row(float y, const wchar_t *k, const wchar_t *v, BOOL last)
 {
-    float x = CARD_X + 48;
-    text(x, y, 150, k, 14, 400, 0xffffff, 0.55f, LEFT, FALSE);
-    return text(x + 160, y, CARD_W - 96 - 160, v, 14, 600, 0xffffff, 0.95f, LEFT, TRUE);
+    float vx = CX + 16 + 170, vw = CW - 32 - 170;
+    float h = text_height(v, 14, 400, vw) + 22;
+    text(CX + 16, y + 11, 160, k, 14, 400, C_SECOND, 1, LEFT, FALSE);
+    text(vx, y + 11, vw, v, 14, 600, C_TEXT, 1, LEFT, TRUE);
+    if (!last)
+        separator(CX + 16, y + h, CW - 16);
+    return h;
 }
 
-static void note(float y, const wchar_t *s, uint32_t dot)
+static float review_h(const wchar_t *v)
 {
-    float x = CARD_X + 48, w = CARD_W - 96;
-    float h = text_height(s, 13, 400, w - 44) + 22;
-    rrect(x, y, w, h, 14, 0xffffff, 0.06f);
-    circle(x + 18, y + 20, 4, dot, 1);
-    text(x + 32, y + 11, w - 44, s, 13, 400, 0xffffff, 0.78f, LEFT, TRUE);
+    return text_height(v, 14, 400, CW - 32 - 170) + 22;
+}
+
+static float note(float y, const wchar_t *s, uint32_t dot)
+{
+    float h = text_height(s, 13, 400, CW - 52) + 22;
+    group(CX, y, CW, h);
+    circle(CX + 20, y + 20, 4, dot, 1);
+    text(CX + 36, y + 11, CW - 52, s, 13, 400, C_TEXT, 0.85f, LEFT, TRUE);
+    return h;
 }
 
 static void page_review(float appear)
 {
     (void)appear;
     steps_row(2);
-    title(CARD_Y + 72, T[S_REVIEW_H], NULL);
+    title(CARD_Y + 66, T[S_REVIEW_H], NULL);
     struct place *p = &g.places[g.sel];
     wchar_t where[192], size[64], win[160];
     if (p->letter)
@@ -1098,65 +1510,55 @@ static void page_review(float appear)
         _snwprintf(win, 160, T[S_R_WIN_V], p->letter, g.size_gb);
     else
         wcscpy(win, T[S_R_WIN_FREE]);
-    float y = CARD_Y + 132;
-    y += row(y, T[S_R_WHERE], where) + 12;
-    y += row(y, T[S_R_SIZE], size) + 12;
-    y += row(y, T[S_R_START], T[S_R_START_V]) + 12;
-    y += row(y, T[S_R_WIN], win) + 20;
-    if (g.secure) {
-        note(y, T[g.shim ? S_SECURE : S_NOSHIM], g.shim ? 0x8fb8ff : 0xffb36b);
-        y += text_height(T[g.shim ? S_SECURE : S_NOSHIM], 13, 400, CARD_W - 140) + 32;
-    }
+    float y = CARD_Y + 118;
+    group(CX, y, CW, review_h(where) + review_h(size) + review_h(T[S_R_START_V]) + review_h(win));
+    y += review_row(y, T[S_R_WHERE], where, FALSE);
+    y += review_row(y, T[S_R_SIZE], size, FALSE);
+    y += review_row(y, T[S_R_START], T[S_R_START_V], FALSE);
+    y += review_row(y, T[S_R_WIN], win, TRUE) + 12;
+    if (g.secure)
+        y += note(y, T[g.shim ? S_SECURE : S_NOSHIM], g.shim ? C_ACCENT : C_ORANGE) + 10;
     if (g.bitlocker)
-        note(y, T[S_BITLOCKER], 0x7cd4a0);
+        note(y, T[S_BITLOCKER], C_GREEN);
     buttons(T[S_INSTALL], B_PRIMARY, TRUE, FALSE, T[S_BACK]);
 }
 
 static void step_list(float y, const int *names, int count)
 {
-    float x = CARD_X + 48;
+    float rh = 44;
+    group(CX, y, CW, rh * count);
     for (int i = 0; i < count; i++) {
-        float cy = y + i * 40 + 12;
+        float cy = y + i * rh + rh / 2, x = CX + 16;
         BOOL done = i < g.steps_done, active = i == g.step && !done && g.busy;
         if (done) {
-            circle(x + 12, cy, 12, 0x7cd4a0, 1);
-            check(x + 12, cy, 12, 1, 0x0f2a1c, 1);
+            circle(x + 11, cy, 11, C_GREEN, 1);
+            check(x + 11, cy, 11, 1, 0xffffff, 1);
         } else if (active) {
-            circle(x + 12, cy, 12, 0xffffff, 0.08f);
-            spinner(x + 12, cy, 8, 0xffffff, 0.95f);
+            spinner(x + 11, cy, 8, C_TEXT, 0.8f);
         } else {
-            circle(x + 12, cy, 12, 0xffffff, 0.08f);
-            circle(x + 12, cy, 3, 0xffffff, 0.3f);
+            rstroke(x, cy - 11, 22, 22, 11, C_SECOND, 0.5f, 1.5f);
         }
-        text(x + 38, cy - 10, 500, T[names[i]], 15, active || done ? 600 : 400, 0xffffff,
-             done     ? 0.75f
-             : active ? 1
-                      : 0.4f,
+        text(x + 36, cy - 10, 500, T[names[i]], 14, active ? 600 : 400, done || active ? C_TEXT : C_SECOND, 1,
              LEFT, FALSE);
+        if (i < count - 1)
+            separator(x + 36, y + (i + 1) * rh, CW - 52);
     }
 }
 
+/* the system's progress bar: a groove of glass filling with the accent */
 static void progress_bar(float y, float frac)
 {
-    float x = CARD_X + 48, w = CARD_W - 96, h = 8;
-    rrect(x, y, w, h, 4, 0xffffff, 0.12f);
-    if (frac > 0) {
-        rgrad(x, y, w * frac, h, 4, 0x7f6df2, 0xd86cc9, 1);
-        /* a soft light running along the filled part */
-        float t = fmodf((float)g.now * 0.7f, 1.4f) - 0.2f;
-        float sx = x + w * frac * t;
-        clip_x0 = (int)LX(x), clip_x1 = (int)LX(x + w * frac);
-        rshadow(sx - 30, y, 60, h, 4, 0xffffff, 0.35f, 10);
-        clip_x0 = (int)LX(CARD_X), clip_x1 = (int)LX(CARD_X + CARD_W);
-        g.animating = TRUE;
-    }
+    float h = 10;
+    glass(CX, y, CW, h, h / 2, look_control(0, -6));
+    if (frac > 0.005f)
+        rrect(CX + 1, y + 1, fmaxf((CW - 2) * frac, h - 2), h - 2, (h - 2) / 2, C_ACCENT, 1);
 }
 
 static void page_install(float appear)
 {
     (void)appear;
     steps_row(3);
-    title(CARD_Y + 72, T[S_ING_H], T[S_ING_SUB]);
+    title(CARD_Y + 66, T[S_ING_H], T[S_ING_SUB]);
     static const int names[4] = {S_ST_SPACE, S_ST_COPY, S_ST_EFI, S_ST_BOOT};
     static const float weight[4] = {0.1f, 0.75f, 0.08f, 0.07f};
     float total = 0;
@@ -1169,74 +1571,78 @@ static void page_install(float appear)
     g.pct_shown = shown;
     wchar_t buf[16];
     _snwprintf(buf, 16, L"%d%%", (int)(shown * 100 + 0.5f));
-    text(CARD_X + 48, CARD_Y + 150, 300, buf, 34, 600, 0xffffff, 1, LEFT, FALSE);
-    progress_bar(CARD_Y + 206, shown);
-    step_list(CARD_Y + 240, names, 4);
+    text(CX, CARD_Y + 140, 300, buf, 30, 700, C_TEXT, 1, LEFT, FALSE);
+    progress_bar(CARD_Y + 192, shown);
+    step_list(CARD_Y + 226, names, 4);
 }
 
+/* a round mark that springs in: a green tick or a red exclamation */
 static void big_mark(float appear, BOOL ok)
 {
-    float cx = CARD_X + 48 + 36, cy = CARD_Y + 120, t = ease_spring(appear * 1.3f);
-    /* a ring that bursts out once */
-    float burst = ease_out(appear * 1.2f);
-    circle(cx, cy, 36 + 30 * burst, ok ? 0x7cd4a0 : 0xff6b6b, 0.18f * (1 - burst));
-    circle(cx, cy, 36 * t, ok ? 0x7cd4a0 : 0xff6b6b, 1);
+    float cx = CX + 32, cy = CARD_Y + 96, t = ease_spring(clampf(appear * 2.2f, 0, 1));
+    float a = ease_out(clampf(appear * 4, 0, 1));
+    circle(cx, cy, 32 * (0.6f + 0.4f * t), ok ? C_GREEN : C_RED, a);
     if (ok) {
-        check(cx, cy, 36, clampf(appear * 1.6f - 0.3f, 0, 1), 0x0f2a1c, 1);
+        check(cx, cy, 32, clampf(appear * 1.8f - 0.25f, 0, 1), 0xffffff, 1);
     } else {
-        line(cx, cy - 15, cx, cy + 4, 6, 0x3a0d0d, clampf(appear * 3 - 0.5f, 0, 1));
-        circle(cx, cy + 15, 3.5f, 0x3a0d0d, clampf(appear * 3 - 0.8f, 0, 1));
+        line(cx, cy - 13, cx, cy + 4, 5, 0xffffff, a);
+        circle(cx, cy + 13, 3, 0xffffff, a);
     }
+}
+
+static void result_text(float appear, const wchar_t *h, const wchar_t *sub)
+{
+    float rise, a = enter(appear, 0.1f, &rise);
+    text(CX, CARD_Y + 152 + rise, CW, h, 26, 700, C_TEXT, a, LEFT, FALSE);
+    a = enter(appear, 0.18f, &rise);
+    text(CX, CARD_Y + 198 + rise, 600, sub, 14.5f, 400, C_SECOND, a, LEFT, TRUE);
 }
 
 static void page_done(float appear)
 {
     big_mark(appear, TRUE);
-    float rise = (1 - ease_out(appear - 0.15f)) * 12;
-    text(CARD_X + 48, CARD_Y + 186 + rise, 600, T[S_DONE_H], 30, 600, 0xffffff, ease_out(appear - 0.1f), LEFT,
-         FALSE);
-    text(CARD_X + 48, CARD_Y + 236 + rise, 560, T[S_DONE_SUB], 15, 400, 0xffffff,
-         0.68f * ease_out(appear - 0.2f), LEFT, TRUE);
-    if (g.secure && g.shim)
-        note(CARD_Y + 300 + rise, T[S_SECURE], 0x8fb8ff);
+    result_text(appear, T[S_DONE_H], T[S_DONE_SUB]);
+    if (g.secure && g.shim) {
+        float rise, a = enter(appear, 0.26f, &rise), saved = g_alpha;
+        g_alpha *= a;
+        note(CARD_Y + 270 + rise, T[S_SECURE], C_ACCENT);
+        g_alpha = saved;
+    }
     buttons(T[S_RESTART], B_PRIMARY, TRUE, FALSE, T[S_LATER]);
 }
 
 static void page_error(float appear)
 {
     big_mark(appear, FALSE);
-    text(CARD_X + 48, CARD_Y + 186, 600, T[S_ERR_H], 30, 600, 0xffffff, ease_out(appear - 0.1f), LEFT, FALSE);
-    text(CARD_X + 48, CARD_Y + 236, CARD_W - 96, g.error[0] ? g.error : T[S_ERR_GENERIC], 14.5f, 400,
-         0xffffff, 0.75f * ease_out(appear - 0.2f), LEFT, TRUE);
+    float rise, a = enter(appear, 0.1f, &rise);
+    text(CX, CARD_Y + 152 + rise, CW, T[S_ERR_H], 26, 700, C_TEXT, a, LEFT, FALSE);
+    text(CX, CARD_Y + 198 + rise, CW, g.error[0] ? g.error : T[S_ERR_GENERIC], 14, 400, C_TEXT, 0.85f * a,
+         LEFT, TRUE);
     buttons(T[S_CLOSE], B_SECONDARY, TRUE, FALSE, NULL);
 }
 
 static void page_remove(float appear)
 {
     (void)appear;
-    float cx = CARD_X + 48 + 36, cy = CARD_Y + 120;
-    circle(cx, cy, 36, 0xff6b6b, 0.18f);
-    logo(cx, cy, 24, 0.9f);
-    title(CARD_Y + 186, T[S_RM_H], T[S_RM_SUB]);
+    float cx = CX + 32, cy = CARD_Y + 96;
+    circle(cx, cy, 32, C_RED, 1);
+    line(cx - 12, cy, cx + 12, cy, 5, 0xffffff, 1);
+    title(CARD_Y + 152, T[S_RM_H], T[S_RM_SUB]);
     buttons(T[S_RM_GO], B_DANGER, TRUE, FALSE, T[S_CANCEL]);
 }
 
 static void page_removing(float appear)
 {
     (void)appear;
-    title(CARD_Y + 72, T[S_RMING_H], T[S_ING_SUB]);
+    title(CARD_Y + 66, T[S_RMING_H], T[S_ING_SUB]);
     static const int names[3] = {S_RM_BOOT, S_RM_EFI, S_RM_SPACE};
-    step_list(CARD_Y + 160, names, 3);
+    step_list(CARD_Y + 150, names, 3);
 }
 
 static void page_removed(float appear)
 {
     big_mark(appear, TRUE);
-    float rise = (1 - ease_out(appear - 0.15f)) * 12;
-    text(CARD_X + 48, CARD_Y + 186 + rise, 600, T[S_RMD_H], 30, 600, 0xffffff, ease_out(appear - 0.1f), LEFT,
-         FALSE);
-    text(CARD_X + 48, CARD_Y + 236 + rise, 560, T[S_RMD_SUB], 15, 400, 0xffffff,
-         0.68f * ease_out(appear - 0.2f), LEFT, TRUE);
+    result_text(appear, T[S_RMD_H], T[S_RMD_SUB]);
     buttons(T[S_CLOSE], B_PRIMARY, TRUE, FALSE, NULL);
 }
 
@@ -1275,32 +1681,101 @@ static void draw_page(int page, float appear)
 
 /* ---------- a frame ---------- */
 
+/* the window buttons of the system: red, yellow and green lights; their marks show while the pointer is on
+   them. The window does not zoom, so the green one is greyed out, as on a Mac. */
 static void window_controls(void)
 {
-    float hc = g.hover[ID_CLOSE], hm = g.hover[ID_MIN];
-    float y = 22;
-    circle(24, y, 7, mix(0xffffff, 0xff5f57, hc), 0.28f + 0.72f * hc);
-    circle(46, y, 7, mix(0xffffff, 0xffbd2e, hm), 0.28f + 0.72f * hm);
-    if (hc > 0.05f)
-        line(21, y - 3, 27, y + 3, 1.4f, 0x5a0d0a, hc), line(27, y - 3, 21, y + 3, 1.4f, 0x5a0d0a, hc);
-    if (hm > 0.05f)
-        line(42.5f, y, 49.5f, y, 1.4f, 0x5a3a00, hm);
-    hit(ID_CLOSE, 14, 12, 20, 20);
-    hit(ID_MIN, 36, 12, 20, 20);
-    text(0, 13, BASE_W, T[S_TITLE], 12.5f, 600, 0xffffff, 0.6f, CENTER, FALSE);
+    float hv = fmaxf(g.hover[ID_CLOSE], g.hover[ID_MIN]), y = 22;
+    static const uint32_t lights[3] = {0xff5f57, 0xfebc2e, 0x28c840};
+    for (int i = 0; i < 3; i++) {
+        float cx = 22 + i * 20;
+        uint32_t c = i == 2 ? 0xd2d2d6 : lights[i];
+        circle(cx, y, 6.5f, cmix(c, 0, 22), 1);
+        circle(cx, y, 5.6f, c, 1);
+    }
+    if (hv > 0.02f) {
+        line(19.5f, y - 2.5f, 24.5f, y + 2.5f, 1.3f, 0x7a0c06, hv);
+        line(24.5f, y - 2.5f, 19.5f, y + 2.5f, 1.3f, 0x7a0c06, hv);
+        line(39, y, 45, y, 1.3f, 0x8a5a00, hv);
+    }
+    hit(ID_CLOSE, 14, 12, 18, 20);
+    hit(ID_MIN, 34, 12, 18, 20);
+    text(0, 13, BASE_W, T[S_TITLE], 13, 600, C_TEXT, 0.85f, CENTER, FALSE);
 }
+
+/* The window opens and closes as the system's do (wm.c): opening, it grows from 92% on the spring, rising 18
+   px and fading in over its first half, in 170 ms; closing, it shrinks to 96% and fades out in 140 ms. */
+#define OPEN_S 0.17
+#define CLOSE_S 0.14
 
 static void present(void)
 {
     BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    float open = ease_out((float)((g.now - g.open_t0) / 0.35));
-    float fade = open;
-    if (g.closing)
-        fade *= 1 - ease_out((float)((g.now - g.close_t0) / 0.18));
+    float t = clampf((float)((g.now - g.open_t0) / OPEN_S), 0, 1), scale = 1, dy = 0, fade = 1;
+    if (g.closing) {
+        float e = ease_in_out(clampf((float)((g.now - g.close_t0) / CLOSE_S), 0, 1));
+        scale = 1 - 0.04f * e, dy = 10 * e, fade = 1 - e;
+    } else if (t < 1) {
+        float e = ease_spring(t);
+        scale = 0.92f + 0.08f * e, dy = 18 * (1 - e), fade = ease_out(fminf(1, t * 2));
+    }
+    HDC src = g.mdc;
+    if (scale != 1 || dy != 0) {
+        /* the frame scaled about its centre (premultiplied, so a plain bilinear mix) */
+        float cx = g.fw / 2.0f, cy = g.fh / 2.0f, inv = 1 / scale, ddy = dy * g.s;
+        for (int y = 0; y < g.fh; y++) {
+            float fy = cy + (y + 0.5f - cy - ddy) * inv - 0.5f;
+            int iy = (int)floorf(fy);
+            int ty = (int)((fy - iy) * 256);
+            uint32_t *out = g.apx + (size_t)y * g.fw;
+            for (int x = 0; x < g.fw; x++) {
+                float fx = cx + (x + 0.5f - cx) * inv - 0.5f;
+                int ix = (int)floorf(fx), tx = (int)((fx - ix) * 256);
+                uint32_t q[4] = {0, 0, 0, 0};
+                for (int k = 0; k < 4; k++) {
+                    int sx = ix + (k & 1), sy = iy + (k >> 1);
+                    if (sx >= 0 && sy >= 0 && sx < g.fw && sy < g.fh)
+                        q[k] = g.px[(size_t)sy * g.fw + sx];
+                }
+                uint32_t w0 = (uint32_t)((256 - tx) * (256 - ty)) >> 8, w1 = (uint32_t)(tx * (256 - ty)) >> 8,
+                         w2 = (uint32_t)((256 - tx) * ty) >> 8, w3 = (uint32_t)(tx * ty) >> 8;
+                uint32_t rb = ((q[0] & 0xff00ffu) * w0 + (q[1] & 0xff00ffu) * w1 + (q[2] & 0xff00ffu) * w2 +
+                               (q[3] & 0xff00ffu) * w3) >>
+                              8;
+                uint32_t ag = ((q[0] >> 8 & 0xff00ffu) * w0 + (q[1] >> 8 & 0xff00ffu) * w1 +
+                               (q[2] >> 8 & 0xff00ffu) * w2 + (q[3] >> 8 & 0xff00ffu) * w3) >>
+                              8;
+                out[x] = (rb & 0xff00ffu) | (ag & 0xff00ffu) << 8;
+            }
+        }
+        GdiFlush();
+        src = g.adc;
+    }
     bf.SourceConstantAlpha = (BYTE)(255 * clampf(fade, 0, 1));
     SIZE size = {g.fw, g.fh};
     POINT zero = {0, 0};
-    UpdateLayeredWindow(g.hwnd, NULL, NULL, &size, g.mdc, &zero, 0, &bf, ULW_ALPHA);
+    UpdateLayeredWindow(g.hwnd, NULL, NULL, &size, src, &zero, 0, &bf, ULW_ALPHA);
+}
+
+/* the page slide of the system's first setup (setup.c): a critically damped spring, stiffness 300, moving the
+   new page in from a quarter of the card's width */
+static void slide_step(void)
+{
+    double dt = (g.now - g.last) * 1000;
+    if (dt > 64)
+        dt = 64;
+    const double k = 300, c = 34;
+    while (dt > 0) {
+        double step = dt < 2 ? dt : 2;
+        double accel = k * (0 - g.slide) - c * g.slide_v;
+        g.slide_v += accel * step / 1000;
+        g.slide += g.slide_v * step / 1000;
+        dt -= step;
+    }
+    if (fabs(g.slide) < 0.25 && fabs(g.slide_v) < 4)
+        g.slide = g.slide_v = 0;
+    if (g.slide != 0)
+        g.animating = TRUE;
 }
 
 static void render(void)
@@ -1314,11 +1789,11 @@ static void render(void)
     g_dx = 0, g_alpha = 1;
 
     for (int i = 1; i < ID_MAX; i++)
-        approach(&g.hover[i], (float)(g.hot == i && (g.pressed == ID_NONE || g.pressed == i)), 14);
+        approach(&g.hover[i], (float)(g.hot == i && (g.pressed == ID_NONE || g.pressed == i)), 18);
 
     window_controls();
 
-    /* the card's content: pages slide and fade into each other */
+    /* the card's content */
     clip_x0 = (int)LX(CARD_X), clip_x1 = (int)LX(CARD_X + CARD_W);
     clip_y0 = (int)LY(CARD_Y), clip_y1 = (int)LY(CARD_Y + CARD_H);
     float shake = 0;
@@ -1327,16 +1802,10 @@ static void render(void)
         shake = sinf(t * 28) * 9 * (1 - t);
         g.animating = TRUE;
     }
+    slide_step();
+    g_dx = (float)(g.slide * CARD_W / 1024 / 4) + shake;
+    g_alpha = 1 - (float)fabs(g.slide) / 1024;
     float open = (float)((g.now - g.open_t0) / 0.6);
-    float t = (float)((g.now - g.page_t0) / 0.42), e = ease_out(t);
-    if (t < 1 && g.prev_page != g.page) {
-        g.animating = TRUE;
-        g_dx = -g.dir_sign * 40 * e + shake, g_alpha = 1 - e;
-        draw_page(g.prev_page, 1);
-        g_dx = g.dir_sign * 40 * (1 - e) + shake, g_alpha = e;
-    } else {
-        g_dx = shake, g_alpha = 1;
-    }
     float appear = (float)((g.now - g.page_t0) / 0.9);
     if (g.page == P_WELCOME)
         appear = fminf(appear, open);
@@ -1346,11 +1815,11 @@ static void render(void)
     g_dx = 0, g_alpha = 1;
     clip_all();
 
-    if (open < 1)
+    if (g.now - g.open_t0 < OPEN_S)
         g.animating = TRUE;
     if (g.closing) {
         g.animating = TRUE;
-        if (g.now - g.close_t0 > 0.2) {
+        if (g.now - g.close_t0 > CLOSE_S + 0.02) {
             DestroyWindow(g.hwnd);
             return;
         }
@@ -1380,6 +1849,7 @@ static void go(int page, int dir)
     g.page = page;
     g.dir_sign = dir;
     g.page_t0 = now_s();
+    g.slide = dir * 1024.0, g.slide_v = 0;
     g.hot = g.pressed = ID_NONE;
     SetEvent(g.wake);
 }
@@ -1439,9 +1909,7 @@ static void each_entry(HANDLE f, BOOL (*fn)(HANDLE, const char *, uint64_t, uint
 
 static BOOL take_wallpaper(HANDLE f, const char *name, uint64_t at, uint64_t size)
 {
-    uint8_t **slot = !strcmp(name, "bg/sharp.rgb")  ? &g.wall
-                     : !strcmp(name, "bg/blur.rgb") ? &g.wall_blur
-                                                    : NULL;
+    uint8_t **slot = !strcmp(name, "bg/sharp.rgb") ? &g.wall : NULL;
     if (slot && size == (uint64_t)BG_W * BG_H * 3) {
         *slot = malloc((size_t)size);
         if (*slot && !read_at(f, at, *slot, (DWORD)size))
@@ -1824,7 +2292,7 @@ static void slider_to(int x)
     if (!g.nplaces)
         return;
     struct place *p = &g.places[g.sel];
-    float bx = LX(CARD_X + 48), bw = (CARD_W - 96) * g.s;
+    float bx = LX(CX), bw = CW * g.s;
     double total = p->letter ? p->total_gb : p->free_gb;
     /* the knob marks where SynthOS starts, so the size grows toward the left */
     double gb = (1 - (x - bx) / bw) * total;

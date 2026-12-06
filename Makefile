@@ -617,7 +617,7 @@ windows: $(IMAGE) $(OUT)/esp.img $(SETUP_EXE)
 # SynthOS Setup.exe: the Windows app that installs (or removes) SynthOS next to Windows. The program is the same for
 # both builds; 'windows' appends the system to it (tools/mkwinsetup.py).
 SETUP_EXE  := $(BUILD)/setup/setup.exe
-SETUP_WALL := rootfs/system/wallpapers/MilkyWay.jpg
+SETUP_WALL := rootfs/system/wallpapers/Glacier.jpg
 W64RES     ?= $(shell command -v x86_64-w64-mingw32-windres 2>/dev/null)
 $(SETUP_EXE): tools/windows/setup/setup.c tools/windows/setup/setup.rc tools/windows/setup/setup.manifest \
               tools/mkwinsetup.py
