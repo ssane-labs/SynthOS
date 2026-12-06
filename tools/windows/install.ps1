@@ -336,6 +336,9 @@ try {
     foreach ($f in 'KERNEL.BIN', 'synthos-key.cer', 'SHIM.TXT') {
         if (Test-Path (Join-Path $here "EFI\$f")) { Copy-Item (Join-Path $here "EFI\$f") "$esp\SYNTHOS\$f" -Force }
     }
+    # the key once more at the top of the partition with a short name: some firmware key menus (MSI) open no folders
+    $cer = Join-Path $here 'EFI\synthos-key.cer'
+    if (Test-Path $cer) { Copy-Item $cer "$esp\SYNTHOS.CER" -Force }
     $hex = ($id | ForEach-Object { $_.ToString('x2') }) -join ''
     $cfg = "# SynthOS installation: the loader reads this file`nsystem=$lba`nsectors=$sectors`nid=$hex`nregister=1`ntimeout=3`n"
     [IO.File]::WriteAllText("$esp\SYNTHOS\SYSTEM.CFG", $cfg, (New-Object Text.ASCIIEncoding))
