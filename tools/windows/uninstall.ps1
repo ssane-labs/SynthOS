@@ -53,6 +53,7 @@ if ($esp) {
     foreach ($dir in "$esp\EFI\SynthOS", "$esp\SYNTHOS") {
         if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
     }
+    if (Test-Path "$esp\SYNTHOS.CER") { Remove-Item -Force "$esp\SYNTHOS.CER" }
     mountvol $esp /D | Out-Null
 }
 
