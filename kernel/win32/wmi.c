@@ -1005,7 +1005,7 @@ static uint32_t m_connect(const uint64_t *a)
         if (*p == '\\' || *p == '/')
             tail = p + 1;
     if (str_casecmp(tail, "cimv2") && str_casecmp(tail, "SecurityCenter2") && str_casecmp(tail, "wmi") &&
-        str_casecmp(tail, "StandardCimv2")) {
+        str_casecmp(tail, "default") && str_casecmp(tail, "StandardCimv2")) {
         put_ptr(a[8], 0);
         klog("wmi: no namespace %s", ns);
         return WBEM_E_INVALID_NAMESPACE;

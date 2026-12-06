@@ -7,6 +7,7 @@
 #include <synth/log.h>
 #include <synth/shell.h>
 #include <synth/string.h>
+#include <synth/vfs.h>
 
 #include "w32gui.h"
 
@@ -3307,10 +3308,34 @@ static HANDLE named_bitmap(HANDLE inst, const void *name, bool wide, bool sectio
     return h;
 }
 
+/* LR_LOADFROMFILE: a .bmp, or an .ico or .cur file */
+static HANDLE image_file(const void *name, UINT type, int cx, int cy, UINT flags, bool wide)
+{
+    char *n = wide ? w32_narrow(name) : NULL, path[256];
+    const char *win = wide ? n : name;
+    char *data = NULL;
+    size_t size = 0;
+    HANDLE h = NULL;
+    if (win && w32_path(win, path, sizeof(path)) == 0 && vfs_read_all(path, &data, &size) == 0) {
+        if (type == 0 && size > 14 + 40 && data[0] == 'B' && data[1] == 'M')
+            h = (flags & 0x2000 ? w32_dib_section_from_dib : w32_bitmap_from_dib)(data + 14,
+                                                                                  (uint32_t)size - 14);
+        else if (type != 0)
+            h = w32_icon_from_file((const uint8_t *)data, size, type == 1, cx, cy);
+        kfree(data);
+    }
+    w32_free(n);
+    if (!h)
+        w32_set_error(2);
+    return h;
+}
+
 static HANDLE load_image(HANDLE inst, const void *name, UINT type, int cx, int cy, UINT flags, bool wide)
 {
+    if (flags & 0x10)
+        return (uintptr_t)name >= 0x10000 ? image_file(name, type, cx, cy, flags, wide) : NULL;
     if (type == 0)
-        return (flags & 0x10) ? NULL : named_bitmap(inst, name, wide, flags & 0x2000);
+        return named_bitmap(inst, name, wide, flags & 0x2000);
     if (type == 1 && !(flags & 0x10)) {
         if ((flags & 0x40) && !cx)
             cx = cy = 32;

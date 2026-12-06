@@ -516,7 +516,9 @@ static struct w32_image *load_builtin(const char *name)
 }
 
 static bool image_space_free(uint32_t base, uint32_t size);
+#ifdef __x86_64__
 static void guess_relocations(const struct pe_info *pe, uint8_t *mem, uint64_t delta);
+#endif
 
 static uint32_t pick_base(uint64_t preferred, uint32_t size, bool relocatable)
 {
@@ -1155,9 +1157,11 @@ static struct w32_image *load_file(const char *path, const char *name, int *erro
             memcpy(mem + pe.opt + 24, &base64, 8);
         else
             memcpy(mem + pe.opt + 28, &base, 4);
+#ifdef __x86_64__
         if (guessed)
             guess_relocations(&pe, mem, delta);
         else
+#endif
             apply_relocations(&pe, mem, delta);
     }
     if (base != pe.image_base && (!cache || cache->users == 1))
@@ -1182,6 +1186,7 @@ static struct w32_image *load_file(const char *path, const char *name, int *erro
     return img;
 }
 
+#ifdef __x86_64__
 /* A 64-bit program linked at a fixed base above 4 GB without fixups (AutoHotkey, /FIXED builds) loads low
    anyway: such code cannot hold an address of itself in a 32-bit displacement, so it reaches its own data
    RIP-relative and the only absolute addresses are 64-bit pointers in data, aligned or not, (vtables, pointer
@@ -1225,6 +1230,8 @@ static void guess_relocations(const struct pe_info *pe, uint8_t *mem, uint64_t d
         }
     }
 }
+
+#endif
 
 static bool find_in_assemblies(const char *name, const char *dir, char *out)
 {

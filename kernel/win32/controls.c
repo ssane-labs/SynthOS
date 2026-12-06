@@ -95,6 +95,25 @@ void w32_ctl_print(struct w32_window *w, HANDLE dc)
     print_dc = saved;
 }
 
+static int luma(uint32_t rgb)
+{
+    return (int)(((rgb >> 16 & 255) * 299 + (rgb >> 8 & 255) * 587 + (rgb & 255) * 114) / 1000);
+}
+
+/* a program that paints its own background but leaves the text to the system colours (NSIS: white panels with
+   COLOR_WINDOWTEXT) would get the dark theme's light text on it: switch to black or white when the two are
+   close */
+static void keep_readable(struct paint_ctx *p, uint32_t bg)
+{
+    uint32_t text = p->custom_text ? w32_rgb(p->text) : style.text;
+    int lb = luma(bg), d = luma(text) - lb;
+    if (d > -80 && d < 80) {
+        p->custom_text = true;
+        p->text = lb > 128 ? 0 : 0xffffffu;
+        w32_dc_set_text_color(p->dc, p->text);
+    }
+}
+
 bool w32_ctl_begin(struct w32_window *w, struct paint_ctx *p, UINT color_msg)
 {
     PAINTSTRUCT ps;
@@ -125,6 +144,9 @@ bool w32_ctl_begin(struct w32_window *w, struct paint_ctx *p, UINT color_msg)
         p->custom_text = p->text != 0xff000000u;
         if (!p->custom_text)
             w32_dc_set_text_color(p->dc, p->text = 0);
+        uint32_t bg;
+        if (brush && color_msg == WM_CTLCOLORSTATIC && w32_brush_rgb(p->dc, brush, &bg))
+            keep_readable(p, bg);
     }
     return true;
 }

@@ -494,6 +494,17 @@ void w32_fill_brush(HANDLE h, const RECT *r, HANDLE brush)
     damage(d, &t, area);
 }
 
+/* the colour a solid brush paints with on dc, for controls that keep their text readable on it */
+bool w32_brush_rgb(HANDLE h, HANDLE brush, uint32_t *rgb)
+{
+    struct w32_dc *d = dc_of(h);
+    struct gdi_obj *b = brush_of(brush);
+    bool none = true;
+    if (d && b)
+        *rgb = brush_color(d, b, &none);
+    return d && b && !none;
+}
+
 static int WINAPI FillRect(HANDLE dc, const RECT *r, HANDLE brush)
 {
     w32_fill_brush(dc, r, brush);
