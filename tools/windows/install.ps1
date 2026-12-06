@@ -79,7 +79,8 @@ function Windows-Settings {
         $o = $tz.BaseUtcOffset
         $off = if ($o.Ticks -eq 0) { 'UTC' } else { '{0}{1:00}:{2:00}' -f $(if ($o.Ticks -lt 0) { '-' } else { '+' }), [Math]::Abs($o.Hours), [Math]::Abs($o.Minutes) }
         $lines += "timezone=$off"
-        $lines += "zonename=$(($tz.DisplayName -replace '^\(UTC[^)]*\)\s*', ''))"
+        $zone = $tz.DisplayName -replace '^\(UTC[^)]*\)\s*', ''
+        $lines += 'zonename=' + $zone
     } catch { }
     try { $lines += "clock24=$(if ((Get-Culture).DateTimeFormat.ShortTimePattern -cmatch 'H') { 'on' } else { 'off' })" } catch { }
     $lines += "user=$env:USERNAME"
