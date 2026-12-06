@@ -2269,19 +2269,24 @@ static void pump(int timeout_ms)
         in_jobs = false;
     }
     open_queued();
-    /* While something moves, frames start every 16 ms whatever drawing one took (33 ms in Low Power Mode); otherwise
+    /* While something moves, frames start on a steady 60 Hz clock whatever drawing one took (30 Hz in Low
+       Power Mode): the clock counts thirds of a millisecond so 16.67 ms periods do not drift into a 16/17 ms
+       judder, and a late frame is drawn at once without pulling the ones after it off the beat. Otherwise
        wait up to 8 ms. */
-    static uint64_t frame_start;
+    static uint64_t due3;
     uint64_t done = hal_ticks_ms();
     int nap = timeout_ms > 0 ? MIN(timeout_ms, 8) : 8;
-    int period = power_low() ? 33 : 16;
-    if (wm_animating())
-        nap = (int)CLAMP((int64_t)frame_start + period - (int64_t)done, 0, period / 2);
+    if (wm_animating()) {
+        uint64_t now3 = done * 3;
+        due3 += power_low() ? 100 : 50;
+        if (due3 < now3 || due3 > now3 + 100)
+            due3 = now3;
+        nap = (int)((due3 - now3 + 2) / 3);
+    }
     if (paced) {
         nap = (int)CLAMP((int64_t)last_frame + DRAG_FRAME_MS - (int64_t)done, 0, DRAG_FRAME_MS);
         busy = false;
     }
-    frame_start = done + (uint64_t)nap;
 #if CONFIG_WIN32
     if (timeout_ms != 0)
         w32_background();
