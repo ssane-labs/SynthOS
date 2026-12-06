@@ -28,6 +28,7 @@ const struct update_file *update_file(const struct update_pkg *pkg, const char *
 int update_installed_kernel(uint32_t size, uint8_t out[32]);
 int update_apply(const struct update_pkg *pkg, char *msg, size_t cap);
 int update_install(const uint8_t *data, size_t size, char *msg, size_t cap);
+int update_esp_take(const char *rel, char **data, size_t *size);
 int update_check(struct update_status *st, void (*progress)(void *, const char *, size_t, size_t), void *ctx);
 int update_download(const struct update_status *st, uint8_t **data, size_t *size,
                     void (*progress)(void *, const char *, size_t, size_t), void *ctx, char *msg, size_t cap);

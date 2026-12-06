@@ -9,6 +9,7 @@
 #include <synth/module.h>
 #include <synth/shell.h>
 #include <synth/string.h>
+#include <synth/update.h>
 #include <synth/users.h>
 #include <synth/vfs.h>
 
@@ -21,6 +22,14 @@
 #define SETUP_DONE "/home/.setup-done"
 #define LIVE_DONE "/home/.live-welcome"
 #define SETTINGS_FILE "/home/.synth.conf"
+/* what the Windows installer learned from Windows (tools/windows/install.ps1 leaves it on the EFI partition
+   as \SYNTHOS\WINDOWS.CFG); kept here until the first start is done */
+#define FROM_WINDOWS "/home/.from-windows"
+#ifdef __x86_64__
+#define WINDOWS(s) ((s)->windows)
+#else /* the 32-bit kernel has no room for it; Windows PCs run the 64-bit one */
+#define WINDOWS(s) false
+#endif
 #define CARD_W 680
 #define CARD_H 540
 #define WALLS 11
@@ -77,6 +86,9 @@ struct setup {
     struct canvas thumbs[WALLS];
     const struct gui_look *thumbs_look;
     bool thumbs_dark;
+    bool windows;     /* installed from Windows: languages and region come from there */
+    char tz_text[64]; /* the time zone Windows had, as shown */
+    char win_langs[120];
 };
 
 static const char *const wall_names[WALLS] = {"Look", "Mono", "Halo", "Sunrise", "Earthset", "Aurora",
@@ -148,6 +160,8 @@ static void go(struct setup *s, enum page page)
 {
     int dir = page > s->page ? 1 : -1;
     if ((page == SP_EFFECTS || page == SP_AI) && !(previews() && previews()->setup_page))
+        page = (enum page)(page + dir);
+    while (WINDOWS(s) && (page == SP_LANGUAGE || page == SP_REGION))
         page = (enum page)(page + dir);
     s->page = page;
     s->error[0] = 0;
@@ -267,14 +281,36 @@ static void hello_page(struct ui *ui, struct setup *s)
     ui_label(ui, (struct rect){r.x, r.y + 150, r.w, 40}, "Hello", &font_large, style.text, ALIGN_CENTER);
     ui_label(ui, (struct rect){r.x, r.y + 196, r.w, 20}, "Привет  ·  Hallo  ·  Bonjour  ·  Hola", &font_title,
              style.accent, ALIGN_CENTER);
-    ui_wrap_text(ui->c, (struct rect){r.x + 40, r.y + 246, r.w - 80, 80}, &font_sans,
-                 "SynthOS is installed. Let's make it yours: languages and region, your account, the look, the "
-                 "desktop and the Dock, and how the system behaves. Everything can be changed later in System "
-                 "Settings.",
-                 style.secondary);
+    if (WINDOWS(s)) {
+        ui_wrap_text(
+            ui->c, (struct rect){r.x + 40, r.y + 236, r.w - 80, 60}, &font_sans,
+            "SynthOS is installed next to Windows. When the computer starts, a menu lets you pick SynthOS "
+            "or Windows; Windows and its files stay as they were.",
+            style.secondary);
+        if (ui->c) {
+            struct rect box = {r.x + 40, r.y + 296, r.w - 80, 84};
+            gfx_round(ui->c, box, 12, style.group);
+            gfx_text_box(ui->c, (struct rect){box.x + 16, box.y + 10, box.w - 32, 20}, &font_bold,
+                         "Taken from Windows", style.text, ALIGN_LEFT);
+            char line[200];
+            ksnprintf(line, sizeof(line), "Keyboard: %s", s->win_langs);
+            gfx_text_box(ui->c, (struct rect){box.x + 16, box.y + 34, box.w - 32, 20}, &font_sans, line,
+                         style.secondary, ALIGN_LEFT);
+            ksnprintf(line, sizeof(line), "Time zone: %s", s->tz_text);
+            gfx_text_box(ui->c, (struct rect){box.x + 16, box.y + 56, box.w - 32, 20}, &font_sans, line,
+                         style.secondary, ALIGN_LEFT);
+        }
+    } else {
+        ui_wrap_text(
+            ui->c, (struct rect){r.x + 40, r.y + 246, r.w - 80, 80}, &font_sans,
+            "SynthOS is installed. Let's make it yours: languages and region, your account, the look, the "
+            "desktop and the Dock, and how the system behaves. Everything can be changed later in System "
+            "Settings.",
+            style.secondary);
+    }
     bool back;
     if (nav(ui, s, "Continue", &back))
-        go(s, SP_LANGUAGE);
+        go(s, WINDOWS(s) ? SP_ACCOUNT : SP_LANGUAGE);
 }
 
 static void order_remove(struct setup *s, int k)
@@ -480,7 +516,7 @@ static void account_page(struct ui *ui, struct setup *s)
     if ((nav(ui, s, "Continue", &back) || submit) && account_ok(s))
         go(s, SP_LOOK);
     if (back)
-        go(s, SP_REGION);
+        go(s, WINDOWS(s) ? SP_HELLO : SP_REGION);
 }
 
 static void look_page(struct ui *ui, struct setup *s)
@@ -723,6 +759,7 @@ static bool finish(struct setup *s)
     apply("autologin", s->autologin ? s->name.buf : "off");
     settings_save(SETTINGS_FILE);
     vfs_write_all(SETUP_DONE, "1\n", 2);
+    vfs_unlink(FROM_WINDOWS);
     char name[USER_NAME_MAX];
     str_copy(name, s->name.buf, sizeof(name));
     wm_destroy(setup_win);
@@ -761,7 +798,8 @@ static void done_page(struct ui *ui, struct setup *s)
         str_append(langs, name, sizeof(langs));
     }
     summary_row(ui, list, 0, "Languages", langs);
-    ksnprintf(line, sizeof(line), "%s, %s clock", zones[s->zone].city, is_on("clock24") ? "24-hour" : "12-hour");
+    ksnprintf(line, sizeof(line), "%s, %s clock", WINDOWS(s) ? s->tz_text : zones[s->zone].city,
+              is_on("clock24") ? "24-hour" : "12-hour");
     summary_row(ui, list, 1, "Region", line);
     ksnprintf(line, sizeof(line), "%s (%s)%s", s->name.buf, s->pass.len ? "password" : "no password",
               s->autologin ? ", logs in automatically" : "");
@@ -884,6 +922,113 @@ static int current_zone(void)
     return 11;
 }
 
+#ifdef __x86_64__
+static bool cfg_value(const char *text, const char *key, char *out, size_t cap)
+{
+    size_t n = strlen(key);
+    for (const char *line = text; line && *line;) {
+        if (!strncmp(line, key, n) && line[n] == '=') {
+            const char *v = line + n + 1;
+            size_t len = 0;
+            while (v[len] && v[len] != '\n' && v[len] != '\r' && len + 1 < cap)
+                len++;
+            memcpy(out, v, len);
+            out[len] = 0;
+            return true;
+        }
+        line = strchr(line, '\n');
+        if (line)
+            line++;
+    }
+    return false;
+}
+
+/* The keyboard languages, the time zone, the clock and the user's name Windows had. */
+static void from_windows(struct setup *s)
+{
+    char *text = NULL, v[160];
+    size_t size = 0;
+    if (update_esp_take("SYNTHOS/WINDOWS.CFG", &text, &size) == 0) {
+        vfs_write_all(FROM_WINDOWS, text, size);
+        kfree(text);
+    }
+    if (vfs_read_all(FROM_WINDOWS, &text, &size) != 0)
+        return;
+    s->windows = true;
+    if (cfg_value(text, "keyboard", v, sizeof(v))) {
+        memset(s->layouts, 0, sizeof(s->layouts));
+        s->norder = 0;
+        for (char *p = v; *p && s->norder < 32;) {
+            char *comma = strchr(p, ',');
+            if (comma)
+                *comma = 0;
+            for (int i = 0; i < MIN(keymap_count(), 32); i++)
+                if (!strcmp(keymap_layout_name(i, NULL), p) && !s->layouts[i]) {
+                    s->layouts[i] = true;
+                    s->order[s->norder++] = i;
+                }
+            if (!comma)
+                break;
+            p = comma + 1;
+        }
+        if (!s->layouts[0] && s->norder < 32) { /* English stays for shortcuts and passwords */
+            s->layouts[0] = true;
+            s->order[s->norder++] = 0;
+        }
+        for (int i = 0; i < s->norder; i++) {
+            const char *name;
+            keymap_layout_name(s->order[i], &name);
+            if (i)
+                str_append(s->win_langs, ", ", sizeof(s->win_langs));
+            str_append(s->win_langs, name, sizeof(s->win_langs));
+        }
+    }
+    str_copy(s->tz_text, zones[s->zone].city, sizeof(s->tz_text));
+    if (cfg_value(text, "timezone", v, sizeof(v)) && setting_apply(shell_current(), "timezone", v) == 0) {
+        s->zone = -1;
+        for (int i = 0; i < (int)ARRAY_SIZE(zones); i++)
+            if (!strcmp(v, zones[i].offset))
+                s->zone = i;
+        char name[64] = "";
+        cfg_value(text, "zonename", name, sizeof(name));
+        if (s->zone >= 0 && !name[0])
+            str_copy(name, zones[s->zone].city, sizeof(name));
+        ksnprintf(s->tz_text, sizeof(s->tz_text), "%s%s%s%s", name, name[0] ? " (" : "",
+                  strcmp(v, "UTC") ? "UTC" : "", v);
+        if (name[0])
+            str_append(s->tz_text, ")", sizeof(s->tz_text));
+        if (s->zone < 0)
+            s->zone = current_zone();
+    }
+    if (cfg_value(text, "clock24", v, sizeof(v)))
+        apply("clock24", v);
+    if (cfg_value(text, "fullname", v, sizeof(v)) && v[0])
+        ui_text_set(&s->full, v);
+    if (cfg_value(text, "user", v, sizeof(v)) && v[0]) {
+        char name[USER_NAME_MAX];
+        int n = 0;
+        for (const char *p = v; *p && n < (int)sizeof(name) - 1; p++) {
+            char c = (char)to_lower(*p);
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9' && n))
+                name[n++] = c;
+        }
+        name[n] = 0;
+        if (n) {
+            ui_text_set(&s->name, name);
+            s->name_edited = true;
+        }
+        if (!s->full.len)
+            ui_text_set(&s->full, v);
+    }
+    kfree(text);
+}
+#else
+static void from_windows(struct setup *s)
+{
+    UNUSED(s);
+}
+#endif
+
 static void open_setup(enum page first)
 {
     if (setup_win)
@@ -902,6 +1047,8 @@ static void open_setup(enum page first)
         s->order[s->norder++] = 0;
     }
     s->zone = current_zone();
+    if (first == SP_HELLO && hal_installed())
+        from_windows(s);
     s->tick = hal_ticks_ms();
     s->pass.password = s->pass2.password = true;
     for (int i = 0; i < look_count(); i++)

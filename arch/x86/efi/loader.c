@@ -124,7 +124,7 @@ struct file {
     void *remove;
     status(EFIAPI *read)(struct file *self, uintn *size, void *buf);
     status(EFIAPI *write)(struct file *self, uintn *size, const void *buf);
-    void *get_position;
+    status(EFIAPI *get_position)(struct file *self, u64 *position);
     status(EFIAPI *set_position)(struct file *self, u64 position);
     void *get_info, *set_info;
     status(EFIAPI *flush)(struct file *self);
@@ -169,6 +169,7 @@ struct bootinfo {
         u8 shift[4];
     } more[3];
     u32 acpi_rsdp, acpi_rsdp_high;
+    u32 pack_addr;
 };
 
 struct e820 {
@@ -179,7 +180,12 @@ struct e820 {
 #define BOOT_MAGIC 0x5359424fu
 #define KERNEL_MAGIC 0x4b4e5953u
 #define KERNEL_ADDR 0x100000ull
-#define KERNEL_LIMIT 0x800000ull
+/* The kernel file may be up to 64 MiB. Its code goes to 1 MiB and needs room for its bss behind it; the
+   ramdisk pack at the end of the file goes wherever the firmware has memory (firmware keeps pieces of the
+   first megabytes for itself, OVMF at 8 MiB), and the kernel finds it through pack_addr. */
+#define KERNEL_MAX 0x4000000ull
+#define KERNEL_ROOM 0x200000ull
+#define PACK_MAGIC 0x4b505953u
 #define KERNEL_LBA 17
 #define MMAP_MAX 500
 #define BOOT_UEFI 1
@@ -188,6 +194,7 @@ struct e820 {
 #define BOOT_SAFE 8
 #define BOOT_MORE_FB 16
 #define BOOT_ACPI 32
+#define BOOT_PACK 64
 #define BY_PROTOCOL 2
 #define NOT_FOUND 0x800000000000000eull
 #define VAR_ATTRS 7
@@ -521,26 +528,49 @@ static struct file *open_root(void *device)
     return root;
 }
 
-static u8 *load_kernel(struct file *root, uintn *size)
+static struct file *open_kernel(struct file *root, uintn *size)
 {
     struct file *file;
     static const char16 path[] = u"\\SYNTHOS\\KERNEL.BIN";
+    u64 end = 0;
     if (!root || ERROR(root->open(root, &file, path, FILE_READ, 0)))
         return 0;
-    uintn cap = KERNEL_LIMIT - KERNEL_ADDR;
-    u8 *buf;
-    if (ERROR(bs->allocate_pool(LOADER_DATA, cap, (void **)&buf)))
+    if (ERROR(file->set_position(file, ~0ull)) || ERROR(file->get_position(file, &end)) || !end ||
+        end > KERNEL_MAX - KERNEL_ADDR || ERROR(file->set_position(file, 0))) {
+        file->close(file);
         return 0;
+    }
+    *size = (uintn)end;
+    return file;
+}
+
+/* where the ramdisk pack starts in the kernel file: its magic and size, ending where the file ends */
+static uintn find_pack(const u8 *k, uintn size)
+{
+    for (uintn at = 512; at + 8 <= size; at += 16) {
+        const u32 *p = (const u32 *)(k + at);
+        if (p[0] == PACK_MAGIC && p[1] <= size - at - 8 && size - at - 8 - p[1] < 4096)
+            return at;
+    }
+    return 0;
+}
+
+static u8 *load_kernel(struct file *file, uintn size)
+{
+    u8 *buf;
+    if (ERROR(bs->allocate_pool(LOADER_DATA, size, (void **)&buf))) {
+        file->close(file);
+        return 0;
+    }
     uintn total = 0;
     for (;;) {
-        uintn chunk = cap - total;
+        uintn chunk = size - total;
         if (!chunk || ERROR(file->read(file, &chunk, buf + total)) || !chunk)
             break;
         total += chunk;
     }
     file->close(file);
-    *size = total;
-    return buf;
+    return total == size ? buf : 0;
 }
 
 /* \SYNTHOS\SYSTEM.CFG exists on the EFI partition of an installed system: where the system area starts, its id,
@@ -1157,12 +1187,12 @@ static u32 convert_map(struct memory_descriptor *map, uintn size, uintn desc_siz
     return m;
 }
 
-static int kernel_region_free(struct memory_descriptor *map, uintn size, uintn desc_size)
+static int kernel_region_free(struct memory_descriptor *map, uintn size, uintn desc_size, u64 limit)
 {
     for (uintn off = 0; off < size; off += desc_size) {
         struct memory_descriptor *d = (struct memory_descriptor *)((u8 *)map + off);
         u64 start = d->physical_start, end = start + d->pages * 4096;
-        if (end > KERNEL_ADDR && start < KERNEL_LIMIT && e820_type(d->type) != 1)
+        if (end > KERNEL_ADDR && start < limit && e820_type(d->type) != 1)
             return 0;
     }
     return 1;
@@ -1204,10 +1234,36 @@ status EFIAPI efi_main(void *image, struct system_table *table)
     u32 nonce = make_nonce();
     write_tries(root, tries + 1, nonce);
 
-    u64 kernel_addr = KERNEL_ADDR;
-    bs->allocate_pages(ALLOCATE_ADDRESS, LOADER_DATA, (KERNEL_LIMIT - KERNEL_ADDR) / 4096, &kernel_addr);
     uintn kernel_size = 0;
-    u8 *kernel = load_kernel(root, &kernel_size);
+    struct file *kernel_file = open_kernel(root, &kernel_size);
+    if (!kernel_file)
+        return fail("\\SYNTHOS\\KERNEL.BIN is missing or damaged");
+    /* the place the kernel is copied to is taken first, so the buffer it is read into and the memory map are
+       not put there */
+    u64 kernel_limit = KERNEL_ADDR + ((kernel_size + KERNEL_ROOM + 0xfff) & ~0xfffull);
+    u64 kernel_addr = KERNEL_ADDR;
+    uintn reserved = 0;
+    /* as much of it as the firmware has free: OVMF keeps a page at 8 MiB */
+    for (u64 top = kernel_limit; top > KERNEL_ADDR && !reserved; top -= 0x100000) {
+        kernel_addr = KERNEL_ADDR;
+        if (!ERROR(bs->allocate_pages(ALLOCATE_ADDRESS, LOADER_DATA, (uintn)((top - KERNEL_ADDR) / 4096),
+                                      &kernel_addr)))
+            reserved = 1;
+    }
+    u8 *kernel = load_kernel(kernel_file, kernel_size);
+    uintn code_size = kernel_size;
+    u64 pack_addr = 0;
+    if (kernel && kernel_size >= 512) {
+        uintn at = find_pack(kernel, kernel_size);
+        pack_addr = 0xefffffffull;
+        if (at && !ERROR(bs->allocate_pages(ALLOCATE_MAX_ADDRESS, LOADER_DATA,
+                                            (kernel_size - at + 0xfff) / 4096, &pack_addr))) {
+            copy((void *)(uintn)pack_addr, kernel + at, kernel_size - at);
+            code_size = at;
+        } else {
+            pack_addr = 0;
+        }
+    }
     if (!kernel || kernel_size < 512 || *(u32 *)(kernel + 8) != KERNEL_MAGIC)
         return fail("\\SYNTHOS\\KERNEL.BIN is missing or damaged");
     if (secure_boot_on() && !kernel_sealed(kernel, kernel_size))
@@ -1225,6 +1281,13 @@ status EFIAPI efi_main(void *image, struct system_table *table)
                 break;
             }
     bi->magic = BOOT_MAGIC;
+    if (pack_addr) {
+        bi->flags |= BOOT_PACK;
+        bi->pack_addr = (u32)pack_addr;
+    }
+    kernel_limit = KERNEL_ADDR + ((code_size + KERNEL_ROOM + 0xfff) & ~0xfffull);
+    if (pack_addr && pack_addr < kernel_limit && pack_addr + (kernel_size - code_size) > KERNEL_ADDR)
+        return fail("no memory for the ramdisk away from the kernel");
     bi->kernel_sectors = *(u32 *)(kernel + 12);
     bi->kernel_lba = KERNEL_LBA;
     bi->flags |= BOOT_UEFI | BOOT_SYSTEM | (safe ? BOOT_SAFE : 0);
@@ -1248,7 +1311,7 @@ status EFIAPI efi_main(void *image, struct system_table *table)
             return fail("cannot allocate the memory map");
         if (ERROR(bs->get_memory_map(&map_size, map, &key, &desc_size, &desc_version)))
             continue;
-        if (!kernel_region_free(map, map_size, desc_size))
+        if (!kernel_region_free(map, map_size, desc_size, kernel_limit))
             return fail("memory at 1 MiB is reserved by the firmware");
         bi->mmap_count = convert_map(map, map_size, desc_size, e820);
         if (!ERROR(bs->exit_boot_services(image, key)))
@@ -1257,7 +1320,7 @@ status EFIAPI efi_main(void *image, struct system_table *table)
     return fail("cannot exit boot services");
 
 exited:
-    copy((void *)(uintn)KERNEL_ADDR, kernel, kernel_size);
+    copy((void *)(uintn)KERNEL_ADDR, kernel, code_size);
     __asm__ volatile("cli\n\t"
                      "jmp *%0"
                      :

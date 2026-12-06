@@ -136,8 +136,10 @@ struct regs {
 extern uint32_t boot_pack;
 #define PACK_LOCATION boot_pack
 #else
+/* the ramdisk pack: at 4 MiB, where entry.asm moves it, or where the UEFI loader put it */
 #define KERNEL_OFFSET 0u
-#define PACK_LOCATION 0x400000u
+extern uint32_t boot_pack;
+#define PACK_LOCATION boot_pack
 #endif
 
 struct x86_bootinfo {
@@ -165,6 +167,7 @@ struct x86_bootinfo {
         uint8_t shift[4];
     } more[3];
     uint32_t acpi_rsdp, acpi_rsdp_high;
+    uint32_t pack_addr; /* with BOOT_PACK: where the UEFI loader put the ramdisk pack */
 };
 
 #define BOOT_UEFI 0x1u
@@ -173,6 +176,7 @@ struct x86_bootinfo {
 #define BOOT_SAFE 0x8u
 #define BOOT_MORE_FB 0x10u
 #define BOOT_ACPI 0x20u
+#define BOOT_PACK 0x40u
 
 static inline uint64_t x86_fb_phys(const struct x86_bootinfo *bi)
 {

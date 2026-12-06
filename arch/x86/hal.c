@@ -16,6 +16,9 @@
 #define BOOT_AREA 8192u
 
 #define PACK_MAGIC 0x4b505953u
+/* entry.asm reads these two at fixed offsets */
+_Static_assert(__builtin_offsetof(struct x86_bootinfo, flags) == 24, "bootinfo flags");
+_Static_assert(__builtin_offsetof(struct x86_bootinfo, pack_addr) == 172, "bootinfo pack_addr");
 extern char kernel_end[];
 
 static const struct x86_bootinfo *bootinfo;
@@ -457,7 +460,9 @@ static void setup_heap(struct boot_info *bi)
     const uint32_t *pack = (const uint32_t *)(uintptr_t)PACK_LOCATION;
     uint32_t pack_bytes = pack[0] == PACK_MAGIC ? ALIGN_UP(pack[1] + 8u, 4096u) : 0;
     if (pack_bytes) {
-        uint64_t at = ALIGN_UP(MAX(best_base, (uint64_t)PACK_LOCATION), 2u << 20);
+        /* to the start of the largest free memory (where entry.asm already put it, or down from where the
+           UEFI loader did) */
+        uint64_t at = ALIGN_UP(best_base, 2u << 20);
         if (at + pack_bytes + (4u << 20) <= best_end) {
             if (at != PACK_LOCATION)
                 memmove((void *)(uintptr_t)at, pack, pack_bytes);

@@ -19,6 +19,15 @@ _start:
     dd kernel_sectors
 
 begin:
+    ; the UEFI loader puts the pack where the firmware had memory and says where (BOOT_PACK, pack_addr)
+    cmp eax, 0x5359424f
+    jne .own_pack
+    test dword [ebx + 24], 0x40
+    jz .own_pack
+    mov ecx, [ebx + 172]
+    mov [boot_pack], ecx
+    jmp .moved
+.own_pack:
     cmp dword [pack_start], 0x4b505953
     jne .no_pack
     mov ecx, [pack_start + 4]
@@ -46,6 +55,11 @@ begin:
     cli
     hlt
     jmp .hang
+
+global boot_pack
+align 4
+boot_pack:
+    dd PACK_ADDR
 
 section .bss
 align 16

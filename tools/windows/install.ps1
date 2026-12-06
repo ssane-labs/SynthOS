@@ -57,6 +57,36 @@ public static class SynthDisk {
 }
 '@
 
+# Настройки Windows для первого запуска SynthOS (kernel/gui/setup.c читает \SYNTHOS\WINDOWS.CFG)
+function Windows-Settings {
+    $map = @{ 'en-GB' = 'gb'; 'en' = 'us'; 'ru' = 'ru'; 'uk' = 'ua'; 'de' = 'de'; 'fr' = 'fr'; 'es' = 'es'; 'it' = 'it'
+        'pt' = 'pt'; 'pl' = 'pl'; 'be' = 'by'; 'bg' = 'bg'; 'sr' = 'rs'; 'cs' = 'cz'; 'sk' = 'sk'; 'hu' = 'hu'; 'ro' = 'ro'
+        'tr' = 'tr'; 'sv' = 'se'; 'fi' = 'fi'; 'nb' = 'no'; 'nn' = 'no'; 'no' = 'no'; 'da' = 'dk'; 'et' = 'ee'
+        'lt' = 'lt'; 'el' = 'gr'; 'ko' = 'ko'; 'ja' = 'ja'; 'zh' = 'zh' }
+    $keys = @()
+    try {
+        foreach ($tag in (Get-WinUserLanguageList).LanguageTag) {
+            $k = if ($map.ContainsKey($tag)) { $map[$tag] } else { $map[($tag -split '-')[0]] }
+            if ($k -and $keys -notcontains $k) { $keys += $k }
+        }
+    } catch { }
+    $lines = @("# from Windows: the first start of SynthOS takes these")
+    if ($keys.Count) { $lines += "keyboard=$($keys -join ',')" }
+    try {
+        $tz = Get-TimeZone
+        $o = $tz.BaseUtcOffset
+        $off = if ($o.Ticks -eq 0) { 'UTC' } else { '{0}{1:00}:{2:00}' -f $(if ($o.Ticks -lt 0) { '-' } else { '+' }), [Math]::Abs($o.Hours), [Math]::Abs($o.Minutes) }
+        $lines += "timezone=$off"
+        $lines += "zonename=$(($tz.DisplayName -replace '^\(UTC[^)]*\)\s*', ''))"
+    } catch { }
+    try { $lines += "clock24=$(if ((Get-Culture).DateTimeFormat.ShortTimePattern -cmatch 'H') { 'on' } else { 'off' })" } catch { }
+    $lines += "user=$env:USERNAME"
+    $full = ''
+    try { $full = (Get-LocalUser -Name $env:USERNAME -ErrorAction Stop).FullName } catch { }
+    if ($full) { $lines += "fullname=$full" }
+    ($lines -join "`n") + "`n"
+}
+
 function Read-Exact($stream, [byte[]]$buffer, [int]$count) {
     $got = 0
     while ($got -lt $count) {
@@ -304,6 +334,8 @@ try {
     $hex = ($id | ForEach-Object { $_.ToString('x2') }) -join ''
     $cfg = "# SynthOS installation: the loader reads this file`nsystem=$lba`nsectors=$sectors`nid=$hex`nregister=1`ntimeout=3`n"
     [IO.File]::WriteAllText("$esp\SYNTHOS\SYSTEM.CFG", $cfg, (New-Object Text.ASCIIEncoding))
+    # что SynthOS возьмёт из Windows при первом запуске: раскладки, часовой пояс, формат времени, имя
+    [IO.File]::WriteAllText("$esp\SYNTHOS\WINDOWS.CFG", (Windows-Settings), (New-Object Text.UTF8Encoding($false)))
 } catch {
     mountvol $esp /D | Out-Null
     Fail "раздел EFI: $($_.Exception.Message)"

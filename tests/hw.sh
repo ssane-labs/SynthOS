@@ -170,6 +170,7 @@ if [ -n "$ovmf_vars" ]; then
     at=$(python3 -I tests/winsim.py "$image" "$work/disk.img")
     out=$(EXTRA="-nic none" boot uefi ide any "dmesg | grep disk:")
     check "install from Windows starts" "$out" "${at#system } (installed)"
+    check "install from Windows: the ramdisk (loaded apart from the kernel)" "$out" "[ OK ] Ramdisk"
     mdel -i "$work/disk.img@@$((2048 * 512))" ::/startup.nsh
     out=$(EXTRA="-nic none" boot uefi ide any "cat /home/readme.txt | head -n 1")
     check "install from Windows is in the boot menu" "$out" "\\EFI\\SynthOS\\"
@@ -191,6 +192,7 @@ if [ -n "$ovmf_vars" ]; then
     check "update keeps the Windows loader" "$(mtype -i "$esp" ::/EFI/BOOT/BOOTX64.EFI)" "windows boot manager"
     out=$(EXTRA="-nic none" boot uefi ide any "cat /home/readme.txt | head -n 1")
     check "install from Windows boots after the update" "$out" "Shell ready"
+    check "install from Windows: the ramdisk after the update" "$out" "[ OK ] Ramdisk"
 else
     echo "  skip  install (no OVMF variable store)"
 fi
