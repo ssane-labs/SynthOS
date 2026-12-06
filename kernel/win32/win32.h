@@ -565,6 +565,7 @@ bool w32_handle_close(HANDLE h);
 
 int w32_path(const char *win, char *out, size_t cap);
 DWORD w32_drive_mask(void);
+bool w32_wmi_create(const void *clsid, uint64_t out, uint32_t *hr);
 void w32_path_to_win(const char *vfs_path, char *out, size_t cap);
 
 int w32_acp(void);

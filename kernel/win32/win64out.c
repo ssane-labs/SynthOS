@@ -210,8 +210,11 @@ static uint64_t h_no_filter(uint64_t *a, const uint64_t *f, void *t)
 static uint64_t h_co_create(uint64_t *a, const uint64_t *f, void *t)
 {
     uint64_t hr;
+    uint32_t wmi;
     if (a[0] && w64_audio_create(w64_ptr(a[0]), a[3] ? w64_ptr(a[3]) : NULL, a[4], &hr))
         return hr;
+    if (a[0] && w32_wmi_create(w64_ptr(a[0]), a[4], &wmi))
+        return wmi;
     return no_object(a, 4, CLASS_NOT_REGISTERED);
 }
 
