@@ -595,7 +595,7 @@ update: $(IMAGE) $(OUT)/esp.img
 # Install from Windows without a USB stick (tools/windows): the system area and the bundle, the EFI files and the
 # scripts that put them next to Windows.
 WIN_DIR := $(BUILD)/synthos-windows$(SUFFIX)
-windows: $(IMAGE) $(OUT)/esp.img
+windows: $(IMAGE) $(OUT)/esp.img $(SETUP_EXE)
 	@echo "  WINDOWS $(WIN_DIR).zip"
 	@rm -rf $(WIN_DIR) $(WIN_DIR).zip && mkdir -p $(WIN_DIR)/EFI
 	@dd if=$(IMAGE) of=$(WIN_DIR)/system.img bs=512 count=$$(( $(SYSTEM_SECTORS) + $(BUNDLE_SECTORS) )) 2>/dev/null
@@ -605,8 +605,28 @@ windows: $(IMAGE) $(OUT)/esp.img
 	@if [ -f $(OUT)/SYNTHOS.CER ]; then cp $(OUT)/SYNTHOS.CER $(WIN_DIR)/EFI/synthos-key.cer; fi
 	@if [ -s $(SHIM_DIR)/shimx64.efi ] && [ -n "$(SHIM_FILES)" ]; then \
 	    cp $(SHIM_DIR)/shimx64.efi $(SHIM_DIR)/mmx64.efi $(SHIM_DIR)/SHIM.TXT $(WIN_DIR)/EFI/; fi
+	@python3 -I tools/mkwinsetup.py pack $(SETUP_EXE) "$(WIN_DIR)/SynthOS Setup.exe" $(SETUP_WALL)
 	@cd $(BUILD) && python3 -I -m zipfile -c $(notdir $(WIN_DIR)).zip $(notdir $(WIN_DIR))
 	@echo "  ready   $(WIN_DIR).zip ($$(( $$(stat -c %s $(WIN_DIR).zip) >> 20 )) MB)"
+	@echo "  SETUP   $(BUILD)/SynthOS-Setup$(SUFFIX).exe"
+	@cd $(WIN_DIR) && python3 -I $(CURDIR)/tools/mkwinsetup.py pack $(CURDIR)/$(SETUP_EXE) \
+	    $(CURDIR)/$(BUILD)/SynthOS-Setup$(SUFFIX).exe $(CURDIR)/$(SETUP_WALL) install.ps1=install.ps1 \
+	    uninstall.ps1=uninstall.ps1 system.img=system.img $$(cd EFI && for f in *; do printf 'EFI/%s=EFI/%s ' "$$f" "$$f"; done)
+	@echo "  ready   $(BUILD)/SynthOS-Setup$(SUFFIX).exe ($$(( $$(stat -c %s $(BUILD)/SynthOS-Setup$(SUFFIX).exe) >> 20 )) MB)"
+
+# SynthOS Setup.exe: the Windows app that installs (or removes) SynthOS next to Windows. The program is the same for
+# both builds; 'windows' appends the system to it (tools/mkwinsetup.py).
+SETUP_EXE  := $(BUILD)/setup/setup.exe
+SETUP_WALL := rootfs/system/wallpapers/MilkyWay.jpg
+W64RES     ?= $(shell command -v x86_64-w64-mingw32-windres 2>/dev/null)
+$(SETUP_EXE): tools/windows/setup/setup.c tools/windows/setup/setup.rc tools/windows/setup/setup.manifest \
+              tools/mkwinsetup.py
+	@echo "  SETUP   $@"
+	@mkdir -p $(@D)
+	@python3 -I tools/mkwinsetup.py icon $(@D)/setup.ico
+	@$(W64RES) -I $(@D) -I tools/windows/setup tools/windows/setup/setup.rc -O coff -o $(@D)/setup.res.o
+	@$(W64CC) -std=gnu11 -O2 -Wall -Wextra -municode -mwindows -static -o $@ tools/windows/setup/setup.c \
+	    $(@D)/setup.res.o -ldwmapi -lgdi32 -luser32 -lm
 
 clean:
 	rm -rf $(BUILD)

@@ -4,7 +4,14 @@
 #   - добавляет «SynthOS» в меню загрузки компьютера и один раз запускает его при следующей перезагрузке.
 # Параметры: -SizeGB N (сколько гигабайт отдать SynthOS), -Target D (какой том уменьшить: буква, или free1 —
 # свободное место на диске 1), -Yes (не задавать вопросов), -NoRestart.
-param([int]$SizeGB = 0, [string]$Target = '', [switch]$Yes, [switch]$NoRestart)
+# Для «SynthOS Setup.exe»: -Probe печатает одну строку «@@PROBE {json}» (куда можно поставить) и выходит;
+# -Gui печатает ход установки строками «@@STEP имя», «@@PCT n», «@@FAIL текст», «@@DONE» и ничего не спрашивает.
+param([int]$SizeGB = 0, [string]$Target = '', [switch]$Yes, [switch]$NoRestart, [switch]$Probe, [switch]$Gui)
+if ($Probe -or $Gui) {
+    $Yes = $true
+    $NoRestart = $true
+    try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch { }
+}
 
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -13,9 +20,14 @@ $EspType = '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
 $BootArea = 8192
 $MinData = 8192
 
-function Say([string]$text) { Write-Host $text }
-function Step([string]$text) { Write-Host ''; Write-Host "== $text" -ForegroundColor Cyan }
+function Emit([string]$line) { [Console]::Out.WriteLine($line); [Console]::Out.Flush() }
+function Say([string]$text) { if (-not ($Probe -or $Gui)) { Write-Host $text } }
+function Step([string]$text, [string]$name) {
+    if ($Gui) { Emit "@@STEP $name"; return }
+    Write-Host ''; Write-Host "== $text" -ForegroundColor Cyan
+}
 function Fail([string]$text) {
+    if ($Probe -or $Gui) { Emit "@@FAIL $text"; exit 1 }
     Write-Host ''
     Write-Host "Установка не выполнена: $text" -ForegroundColor Red
     if (-not $Yes) { Read-Host 'Нажмите Enter, чтобы закрыть' | Out-Null }
@@ -64,12 +76,18 @@ function Copy-Region($src, $dst, [long]$from, [long]$to, [long]$bytes, [string]$
         Read-Exact $src $buffer $n
         $dst.Write($buffer, 0, $n)
         $bytes -= $n
-        Write-Progress -Activity 'Копирование SynthOS' -Status $what -PercentComplete ([int](100 * ($total - $bytes) / $total))
+        if ($Gui) {
+            $script:copied += $n
+            $pct = [int](100 * $script:copied / $script:copyTotal)
+            if ($pct -ne $script:lastPct) { $script:lastPct = $pct; Emit "@@PCT $pct" }
+        } else {
+            Write-Progress -Activity 'Копирование SynthOS' -Status $what -PercentComplete ([int](100 * ($total - $bytes) / $total))
+        }
     }
-    Write-Progress -Activity 'Копирование SynthOS' -Completed
+    if (-not $Gui) { Write-Progress -Activity 'Копирование SynthOS' -Completed }
 }
 
-Write-Host 'SynthOS: установка рядом с Windows' -ForegroundColor White
+if (-not ($Probe -or $Gui)) { Write-Host 'SynthOS: установка рядом с Windows' -ForegroundColor White }
 
 # 1. Проверки
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -122,17 +140,33 @@ foreach ($d in (Get-Disk | Where-Object { $_.PartitionStyle -eq 'GPT' -and $_.Lo
         $max = [int][Math]::Floor([Math]::Min($p.Size - $range.SizeMin, $v.SizeRemaining - $keep) / 1GB)
         if ($max -ge $minGB) {
             $label = if ($v.FileSystemLabel) { " «$($v.FileSystemLabel)»" } else { '' }
-            $places += [pscustomobject]@{ Key = $l.ToUpper(); Text = "том $($l):$label на диске $($d.Number) ($($d.FriendlyName)), можно отдать до $max ГБ"; Disk = $d; Letter = $l; Max = $max }
+            $places += [pscustomobject]@{ Key = $l.ToUpper(); Text = "том $($l):$label на диске $($d.Number) ($($d.FriendlyName)), можно отдать до $max ГБ"; Disk = $d; Letter = $l; Max = $max
+                Label = [string]$v.FileSystemLabel; TotalGB = [Math]::Round($p.Size / 1GB, 1); FreeGB = [Math]::Round($v.SizeRemaining / 1GB, 1) }
         }
     }
     $free = [int][Math]::Floor($d.LargestFreeExtent / 1GB)
     if ($free -ge $minGB) {
-        $places += [pscustomobject]@{ Key = "FREE$($d.Number)"; Text = "свободное место на диске $($d.Number) ($($d.FriendlyName)): $free ГБ, ничего не уменьшается"; Disk = $d; Letter = $null; Max = $free }
+        $places += [pscustomobject]@{ Key = "FREE$($d.Number)"; Text = "свободное место на диске $($d.Number) ($($d.FriendlyName)): $free ГБ, ничего не уменьшается"; Disk = $d; Letter = $null; Max = $free
+            Label = ''; TotalGB = $free; FreeGB = $free }
     }
 }
-if (-not $places) {
+if (-not $places -and -not $Probe) {
     Fail ("нигде нет $minGB ГБ: ни один том NTFS на дисках GPT нельзя уменьшить настолько, и свободного места нет. " +
           'Освободите место на любом диске и запустите установку снова.')
+}
+if ($Probe) {
+    $bitlocker = $false
+    try { $bitlocker = (Get-BitLockerVolume -MountPoint "$($sysLetter):" -ErrorAction Stop).ProtectionStatus -eq 'On' } catch { }
+    $installed = @(Get-Disk | ForEach-Object { Get-Partition -DiskNumber $_.Number -ErrorAction SilentlyContinue } |
+        Where-Object { $_.GptType -eq $SynthType }).Count -gt 0
+    $list = @($places | ForEach-Object {
+        [ordered]@{ key = $_.Key; letter = [string]$_.Letter; label = $_.Label; disk = [int]$_.Disk.Number
+                    diskName = [string]$_.Disk.FriendlyName; diskGB = [Math]::Round($_.Disk.Size / 1GB, 1)
+                    max = [int]$_.Max; totalGB = $_.TotalGB; freeGB = $_.FreeGB; system = ($_.Letter -eq $sysLetter) } })
+    $info = [ordered]@{ minGB = $minGB; secure = $secure; shim = $shim; bitlocker = $bitlocker; installed = $installed
+                        places = $list }
+    Emit ('@@PROBE ' + (ConvertTo-Json $info -Compress -Depth 4))
+    exit 0
 }
 $place = $null
 if ($Target) { $place = $places | Where-Object { $_.Key -eq $Target.TrimEnd(':').ToUpper() } | Select-Object -First 1 }
@@ -181,7 +215,7 @@ if (-not (Ask 'Продолжить?')) { Fail 'отменено.' }
 try {
     $bl = Get-BitLockerVolume -MountPoint "$($sysLetter):" -ErrorAction Stop
     if ($bl.ProtectionStatus -eq 'On') {
-        Step 'BitLocker: защита приостанавливается на 2 перезагрузки'
+        Step 'BitLocker: защита приостанавливается на 2 перезагрузки' 'bitlocker'
         Suspend-BitLocker -MountPoint "$($sysLetter):" -RebootCount 2 | Out-Null
     }
 } catch { }
@@ -189,7 +223,7 @@ try {
 # 5. Место для SynthOS
 $part = $null
 if ($letter) {
-    Step "Уменьшение $($letter): на $SizeGB ГБ"
+    Step "Уменьшение $($letter): на $SizeGB ГБ" 'space'
     $cpart = Get-Partition -DriveLetter $letter
     $oldEnd = $cpart.Offset + $cpart.Size
     try { Resize-Partition -DriveLetter $letter -Size ($cpart.Size - $bytes) } catch { Fail "Windows не смогла сжать $($letter): $($_.Exception.Message)" }
@@ -204,7 +238,7 @@ if ($letter) {
         Fail "не удалось создать раздел: $($_.Exception.Message)"
     }
 } else {
-    Step "Новый раздел $SizeGB ГБ на диске $($disk.Number)"
+    Step "Новый раздел $SizeGB ГБ на диске $($disk.Number)" 'space'
     try { $part = New-Partition -DiskNumber $disk.Number -Size $bytes -GptType $SynthType }
     catch { Fail "не удалось создать раздел: $($_.Exception.Message)" }
 }
@@ -213,7 +247,10 @@ $lba = [long]($part.Offset / 512)
 $sectors = [long]($part.Size / 512)
 
 # 6. Система на новый раздел: загрузочная область, пакет программ, запись установки
-Step 'Копирование системы'
+Step 'Копирование системы' 'copy'
+$script:copied = 0
+$script:lastPct = -1
+$script:copyTotal = [long]($BootArea + $bundle) * 512
 $id = New-Object byte[] 8
 $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
 do { $rng.GetBytes($id) } while (($id | Where-Object { $_ -ne 0 }).Count -eq 0)
@@ -243,7 +280,7 @@ $dev.Dispose()
 $img.Dispose()
 
 # 7. Загрузчик и ядро в раздел EFI Windows
-Step 'Загрузчик в раздел EFI'
+Step 'Загрузчик в раздел EFI' 'efi'
 $esp = $null
 foreach ($l in [char[]]'ZYXWVUTSRQPONMLKJIHG') { if (-not (Test-Path "$($l):\")) { $esp = "$($l):"; break } }
 if (-not $esp) { Fail 'нет свободной буквы диска для раздела EFI.' }
@@ -274,7 +311,7 @@ try {
 mountvol $esp /D | Out-Null
 
 # 8. Пункт меню загрузки и запуск SynthOS при следующей перезагрузке
-Step 'Меню загрузки'
+Step 'Меню загрузки' 'boot'
 $out = (& bcdedit.exe /copy '{bootmgr}' /d 'SynthOS') -join ' '
 $entry = [regex]::Match($out, '\{[0-9a-fA-F-]{36}\}').Value
 if (-not $entry) { Fail "bcdedit: $out" }
@@ -289,6 +326,7 @@ try {
 } catch { }
 & bcdedit.exe /set '{fwbootmgr}' bootsequence $entry | Out-Null
 
+if ($Gui) { Emit '@@DONE'; exit 0 }
 Write-Host ''
 Write-Host 'Готово. При следующей перезагрузке запустится SynthOS; дальше при каждом включении будет меню' -ForegroundColor Green
 Write-Host 'SynthOS / Windows (3 секунды). Удалить SynthOS: «Uninstall SynthOS.cmd».' -ForegroundColor Green

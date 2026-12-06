@@ -37,7 +37,7 @@ jobs:
           cp ../rootfs/system/store/catalog.txt store-catalog.txt
           python3 -m zipfile -c synthos-usb.zip synthos-usb.img synthos-usb.img.sha256
           python3 -m zipfile -c synthos-usb32.zip synthos-usb32.img synthos-usb32.img.sha256
-          sha256sum synthos-windows.zip synthos-usb.zip synthos-usb32.zip synthos-update.sup synthos-update32.sup > SHA256SUMS
+          sha256sum SynthOS-Setup.exe synthos-windows.zip synthos-usb.zip synthos-usb32.zip synthos-update.sup synthos-update32.sup > SHA256SUMS
       - uses: actions/upload-artifact@v4
         continue-on-error: true # the release below carries the files even when the artifact storage is full
         with:
@@ -71,5 +71,5 @@ jobs:
         run: |
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest --target "$GITHUB_SHA" --latest --title "SynthOS (latest build)" --notes \
-            "Newest build of ${GITHUB_SHA::7}. synthos-windows.zip: install from Windows without a USB stick (Install SynthOS.cmd). synthos-usb.zip: image for a USB stick (Rufus in DD mode or balenaEtcher). synthos-usb32.zip: 32-bit system for old PCs. synthos-update*.sup: system update, installed copies fetch it themselves (Settings > General > Software Update). store-catalog.txt: the App Store catalog. Guide: docs/INSTALL.md." \
-            build/synthos-windows.zip build/synthos-usb.zip build/synthos-usb32.zip build/synthos-update.sup build/synthos-update.txt build/synthos-update32.sup build/synthos-update32.txt build/store-catalog.txt build/SHA256SUMS
+            "Newest build of ${GITHUB_SHA::7}. SynthOS-Setup.exe: install from Windows without a USB stick, one file (run it and follow the window). synthos-windows.zip: the same as separate files and scripts. synthos-usb.zip: image for a USB stick (Rufus in DD mode or balenaEtcher). synthos-usb32.zip: 32-bit system for old PCs. synthos-update*.sup: system update, installed copies fetch it themselves (Settings > General > Software Update). store-catalog.txt: the App Store catalog. Guide: docs/INSTALL.md." \
+            build/SynthOS-Setup.exe build/synthos-windows.zip build/synthos-usb.zip build/synthos-usb32.zip build/synthos-update.sup build/synthos-update.txt build/synthos-update32.sup build/synthos-update32.txt build/store-catalog.txt build/SHA256SUMS
