@@ -142,6 +142,14 @@ static void headers_write(uint8_t *m, uint32_t base, uint32_t size, uint32_t exp
     put32(sec + 36, 0xe0000020u);
 }
 
+bool w64_has_module(const char *name)
+{
+    SYNTH_TABLE_FOREACH(synth_win64, struct w64_module, m)
+        if (!strcmp(m->name, name))
+            return true;
+    return false;
+}
+
 uint32_t w64_builtin_image(const char *module, uint32_t *size_out)
 {
     if (!services_ready())

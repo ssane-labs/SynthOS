@@ -9,9 +9,11 @@
 #include <synth/module.h>
 #include <synth/shell.h>
 #include <synth/string.h>
+#include <synth/update.h>
 #include <synth/users.h>
 #include <synth/vfs.h>
 
+#include "image.h"
 #include "internal.h"
 
 /* The first start of an installed system walks through the languages, region, the user's account, the look, the
@@ -21,8 +23,17 @@
 #define SETUP_DONE "/home/.setup-done"
 #define LIVE_DONE "/home/.live-welcome"
 #define SETTINGS_FILE "/home/.synth.conf"
+/* what the Windows installer learned from Windows (tools/windows/install.ps1 leaves it on the EFI partition
+   as \SYNTHOS\WINDOWS.CFG); kept here until the first start is done */
+#define FROM_WINDOWS "/home/.from-windows"
+#ifdef __x86_64__
+#define WINDOWS(s) ((s)->windows)
+#else /* the 32-bit kernel has no room for it; Windows PCs run the 64-bit one */
+#define WINDOWS(s) false
+#endif
 #define CARD_W 680
 #define CARD_H 540
+#define NAV_MARGIN 28
 #define WALLS 11
 #define THUMB_W 84
 #define THUMB_H 52
@@ -77,6 +88,10 @@ struct setup {
     struct canvas thumbs[WALLS];
     const struct gui_look *thumbs_look;
     bool thumbs_dark;
+    bool windows;     /* installed from Windows: languages and region come from there */
+    char tz_text[64]; /* the time zone Windows had, as shown */
+    char win_langs[120];
+    uint64_t opened; /* when the assistant opened: the greeting starts from Hello */
 };
 
 static const char *const wall_names[WALLS] = {"Look", "Mono", "Halo", "Sunrise", "Earthset", "Aurora",
@@ -149,6 +164,8 @@ static void go(struct setup *s, enum page page)
     int dir = page > s->page ? 1 : -1;
     if ((page == SP_EFFECTS || page == SP_AI) && !(previews() && previews()->setup_page))
         page = (enum page)(page + dir);
+    while (WINDOWS(s) && (page == SP_LANGUAGE || page == SP_REGION))
+        page = (enum page)(page + dir);
     s->page = page;
     s->error[0] = 0;
     s->st.focus = 0;
@@ -164,11 +181,17 @@ static struct rect card_rect(struct ui *ui)
     return (struct rect){(W - CARD_W) / 2, (H - CARD_H - hero_h) / 2, CARD_W, CARD_H + hero_h};
 }
 
+/* the first page has no moving picture: the SYNTH wordmark and the greeting take its place */
+static bool first_page(enum page p)
+{
+    return p == SP_LIVE || p == SP_HELLO;
+}
+
 static struct rect body(struct ui *ui, struct setup *s)
 {
     struct rect c = card_rect(ui);
-    int dx = s->slide.pos * c.w / 1024 / 4;
-    return (struct rect){c.x + 44 + dx, c.y + 40 + hero_h, c.w - 88, c.h - 120 - hero_h};
+    int dx = s->slide.pos * c.w / 1024 / 4, top = first_page(s->page) ? 0 : hero_h;
+    return (struct rect){c.x + 44 + dx, c.y + 40 + top, c.w - 88, c.h - 120 - top};
 }
 
 static bool enter_key(struct ui *ui)
@@ -184,15 +207,18 @@ static bool enter_key(struct ui *ui)
 static bool nav(struct ui *ui, struct setup *s, const char *next, bool *back)
 {
     struct rect c = card_rect(ui);
+    /* the buttons keep NAV_MARGIN from the card's edges, below and at the sides alike */
+    int y = c.y + c.h - NAV_MARGIN - 32;
     *back = s->page > SP_HELLO && s->page < SP_DONE &&
-            ui_button(ui, (struct rect){c.x + 32, c.y + c.h - 60, 110, 32}, "Back");
+            ui_button(ui, (struct rect){c.x + NAV_MARGIN, y, 110, 32}, "Back");
     if (ui->c) {
         int dots = SP_DONE - SP_HELLO + 1, x0 = c.x + c.w / 2 - dots * 8;
         for (int i = 0; i < dots && s->page >= SP_HELLO; i++)
-            gfx_circle(ui->c, x0 + i * 16 + 4, c.y + c.h - 44, 3,
+            gfx_circle(ui->c, x0 + i * 16 + 4, y + 16, 3,
                        i == (int)s->page - SP_HELLO ? style.accent : ALPHA(style.text, 50));
     }
-    return ui_button_primary(ui, (struct rect){c.x + c.w - 32 - 150, c.y + c.h - 60, 150, 32}, next) || enter_key(ui);
+    return ui_button_primary(ui, (struct rect){c.x + c.w - NAV_MARGIN - 150, y, 150, 32}, next) ||
+           enter_key(ui);
 }
 
 static void title(struct ui *ui, struct rect r, const char *text, const char *sub)
@@ -236,18 +262,75 @@ static bool choice_card(struct ui *ui, struct rect r, enum icon_id icon, const c
     return app_card(ui, r, NULL, icon, head, text, on);
 }
 
+/* the SYNTH wordmark (tools/mklogo.py), centred at cx; its height */
+static int wordmark(struct canvas *c, int cx, int y)
+{
+    static struct image img[2];
+    static bool tried[2];
+    int d = style.dark ? 1 : 0;
+    if (!tried[d]) {
+        tried[d] = true;
+        image_load(d ? "/system/brand/synth-dark.png" : "/system/brand/synth-light.png", &img[d]);
+    }
+    if (!img[d].px) {
+        if (c)
+            gfx_text_box(c, (struct rect){cx - 150, y, 300, 40}, &font_title, "SYNTH", style.text,
+                         ALIGN_CENTER);
+        return 40;
+    }
+    if (c) {
+        struct canvas src = canvas_make(img[d].px, img[d].w, img[d].h);
+        gfx_scale(c, (struct rect){cx - img[d].w / 2, y, img[d].w, img[d].h}, &src, 255);
+    }
+    return img[d].h;
+}
+
+#ifdef __x86_64__ /* the 32-bit kernel has no room: it says Hello */
+/* "Hello" in one language after another: each rises in on the system's spring and fades up and away */
+static const char *const greetings[] = {"Hello", "Привет", "Bonjour", "Hola",    "Hallo",  "Ciao",
+                                        "Olá",   "Hej",    "Cześć",   "Merhaba", "Привіт", "Γειά σου",
+                                        "Ahoj",  "Hallå",  "Salut",   "Szia",    "Sveiki", "Tere"};
+#define GREET_MS 2400
+#define GREET_FADE 450
+
+static void greeting(struct ui *ui, struct setup *s, struct rect r)
+{
+    if (!ui->c)
+        return;
+    const struct ui_font *f = &font_hero;
+    uint32_t t = (uint32_t)(hal_ticks_ms() - s->opened) + GREET_FADE; /* Hello is there from the start */
+    int n = (int)ARRAY_SIZE(greetings), i = (int)(t / GREET_MS % (uint32_t)n), in = (int)(t % GREET_MS);
+    int out = GREET_MS - in, alpha = 255, dy = 0;
+    if (in < GREET_FADE) {
+        dy = 14 * (1024 - ease_spring(in * 1024 / GREET_FADE)) / 1024;
+        alpha = ease_out(MIN(1024, in * 2048 / GREET_FADE)) * 255 / 1024;
+    } else if (out < GREET_FADE) {
+        int e = ease_in_out((GREET_FADE - out) * 1024 / GREET_FADE);
+        dy = -10 * e / 1024;
+        alpha = 255 - e * 255 / 1024;
+    }
+    gfx_text_box(ui->c, (struct rect){r.x, r.y + dy, r.w, r.h}, f, greetings[i], ALPHA(style.text, alpha),
+                 ALIGN_CENTER);
+}
+#else
+static void greeting(struct ui *ui, struct setup *s, struct rect r)
+{
+    UNUSED(s);
+    ui_label(ui, r, "Hello", &font_large, style.text, ALIGN_CENTER);
+}
+#endif
+
 static void live_page(struct ui *ui, struct setup *s)
 {
     struct rect r = body(ui, s);
-    if (ui->c)
-        gfx_icon(ui->c, r.x + (r.w - 72) / 2, r.y, ICON_LOGO, 72);
-    title(ui, (struct rect){r.x, r.y + 86, r.w, 60}, "Welcome to SynthOS " SYNTH_VERSION,
+    wordmark(ui->c, r.x + r.w / 2, r.y + 20);
+    title(ui, (struct rect){r.x, r.y + 100, r.w, 60}, "Welcome to SynthOS " SYNTH_VERSION,
           "It runs from the USB stick. What would you like to do?");
     int cw = (r.w - 20) / 2;
-    if (choice_card(ui, (struct rect){r.x, r.y + 160, cw, 210}, ICON_USB, "Try SynthOS",
+    if (choice_card(ui, (struct rect){r.x, r.y + 180, cw, 210}, ICON_USB, "Try SynthOS",
                     "Use it straight from the stick. Nothing on this computer changes.", false))
         finish_live(s, false);
-    if (choice_card(ui, (struct rect){r.x + cw + 20, r.y + 160, cw, 210}, ICON_INSTALLER, "Install SynthOS",
+    if (choice_card(ui, (struct rect){r.x + cw + 20, r.y + 180, cw, 210}, ICON_INSTALLER, "Install SynthOS",
                     "Put it on a disk of this computer, next to Windows or on its own disk.", true))
         finish_live(s, true);
     int key = ui_key(ui);
@@ -261,20 +344,35 @@ static void live_page(struct ui *ui, struct setup *s)
 
 static void hello_page(struct ui *ui, struct setup *s)
 {
+    static const char *const windows_text =
+        "SynthOS is installed next to Windows. When the computer starts, a menu "
+        "lets you pick SynthOS or Windows; Windows and its files stay as they were.";
+    static const char *const text =
+        "SynthOS is installed. Let's make it yours: languages and region, your account, "
+        "the look, the desktop and the Dock, and how the system behaves. Everything can "
+        "be changed later in System Settings.";
     struct rect r = body(ui, s);
-    if (ui->c)
-        gfx_icon(ui->c, r.x + (r.w - 96) / 2, r.y + 30, ICON_LOGO, 96);
-    ui_label(ui, (struct rect){r.x, r.y + 150, r.w, 40}, "Hello", &font_large, style.text, ALIGN_CENTER);
-    ui_label(ui, (struct rect){r.x, r.y + 196, r.w, 20}, "Привет  ·  Hallo  ·  Bonjour  ·  Hola", &font_title,
-             style.accent, ALIGN_CENTER);
-    ui_wrap_text(ui->c, (struct rect){r.x + 40, r.y + 246, r.w - 80, 80}, &font_sans,
-                 "SynthOS is installed. Let's make it yours: languages and region, your account, the look, the "
-                 "desktop and the Dock, and how the system behaves. Everything can be changed later in System "
-                 "Settings.",
-                 style.secondary);
+    const char *say = WINDOWS(s) ? windows_text : text;
+    int say_h = ui_wrap_text(NULL, (struct rect){0, 0, r.w - 40, 0}, &font_sans, say, 0);
+    /* the whole of it in the middle of the card */
+    int h = wordmark(NULL, 0, 0) + 28 + 76 + say_h + (WINDOWS(s) ? 18 + 22 + 72 : 0);
+    int y = r.y + MAX(0, (r.h - h) / 2);
+    y += wordmark(ui->c, r.x + r.w / 2, y) + 28;
+    greeting(ui, s, (struct rect){r.x, y, r.w, 56});
+    y += 76;
+    y += ui_wrap_text_align(ui->c, (struct rect){r.x + 20, y, r.w - 40, say_h}, &font_sans, say,
+                            style.secondary, ALIGN_CENTER);
+    if (WINDOWS(s)) {
+        y += 18;
+        ui_label(ui, (struct rect){r.x + 20, y, r.w - 40, 18}, "Taken from Windows", &font_small,
+                 style.secondary, ALIGN_LEFT);
+        struct rect g = ui_group(ui, r.x + 20, y + 22, r.w - 40, 2, 36);
+        ui_group_label(ui, (struct rect){g.x, g.y, g.w, 36}, "Keyboard", s->win_langs, false);
+        ui_group_label(ui, (struct rect){g.x, g.y + 36, g.w, 36}, "Time zone", s->tz_text, true);
+    }
     bool back;
     if (nav(ui, s, "Continue", &back))
-        go(s, SP_LANGUAGE);
+        go(s, WINDOWS(s) ? SP_ACCOUNT : SP_LANGUAGE);
 }
 
 static void order_remove(struct setup *s, int k)
@@ -480,7 +578,7 @@ static void account_page(struct ui *ui, struct setup *s)
     if ((nav(ui, s, "Continue", &back) || submit) && account_ok(s))
         go(s, SP_LOOK);
     if (back)
-        go(s, SP_REGION);
+        go(s, WINDOWS(s) ? SP_HELLO : SP_REGION);
 }
 
 static void look_page(struct ui *ui, struct setup *s)
@@ -723,6 +821,7 @@ static bool finish(struct setup *s)
     apply("autologin", s->autologin ? s->name.buf : "off");
     settings_save(SETTINGS_FILE);
     vfs_write_all(SETUP_DONE, "1\n", 2);
+    vfs_unlink(FROM_WINDOWS);
     char name[USER_NAME_MAX];
     str_copy(name, s->name.buf, sizeof(name));
     wm_destroy(setup_win);
@@ -761,7 +860,8 @@ static void done_page(struct ui *ui, struct setup *s)
         str_append(langs, name, sizeof(langs));
     }
     summary_row(ui, list, 0, "Languages", langs);
-    ksnprintf(line, sizeof(line), "%s, %s clock", zones[s->zone].city, is_on("clock24") ? "24-hour" : "12-hour");
+    ksnprintf(line, sizeof(line), "%s, %s clock", WINDOWS(s) ? s->tz_text : zones[s->zone].city,
+              is_on("clock24") ? "24-hour" : "12-hour");
     summary_row(ui, list, 1, "Region", line);
     ksnprintf(line, sizeof(line), "%s (%s)%s", s->name.buf, s->pass.len ? "password" : "no password",
               s->autologin ? ", logs in automatically" : "");
@@ -811,7 +911,7 @@ static void frame(struct ui *ui, void *data)
         gfx_fill(ui->c, (struct rect){0, 0, W, H}, ALPHA(0, 40));
         gfx_drop_shadow(ui->c, card, 22, 30, 90, 10);
         gfx_round(ui->c, card, 22, style.content);
-        if (hero_h) { /* it slides with the page */
+        if (hero_h && !first_page(s->page)) { /* it slides with the page */
             int dx = s->slide.pos * card.w / 1024 / 4;
             struct canvas cl = *ui->c;
             cl.clip = rect_intersect(cl.clip, card);
@@ -848,8 +948,8 @@ static void event(struct window *w, struct gui_event *e)
         uint64_t now = hal_ticks_ms();
         int dt = (int)MIN(now - s->tick, 64u);
         s->tick = now;
-        if (!spring_step(&s->slide, 300, 30, dt))
-            wm_set_timer(w, hero_h ? 40 : 0); /* the picture keeps moving */
+        if (!spring_step(&s->slide, 300, 30, dt)) /* the picture or the greeting keeps moving */
+            wm_set_timer(w, s->page == SP_HELLO ? 16 : hero_h && !first_page(s->page) ? 40 : 0);
         wm_invalidate(w);
         return;
     }
@@ -884,6 +984,113 @@ static int current_zone(void)
     return 11;
 }
 
+#ifdef __x86_64__
+static bool cfg_value(const char *text, const char *key, char *out, size_t cap)
+{
+    size_t n = strlen(key);
+    for (const char *line = text; line && *line;) {
+        if (!strncmp(line, key, n) && line[n] == '=') {
+            const char *v = line + n + 1;
+            size_t len = 0;
+            while (v[len] && v[len] != '\n' && v[len] != '\r' && len + 1 < cap)
+                len++;
+            memcpy(out, v, len);
+            out[len] = 0;
+            return true;
+        }
+        line = strchr(line, '\n');
+        if (line)
+            line++;
+    }
+    return false;
+}
+
+/* The keyboard languages, the time zone, the clock and the user's name Windows had. */
+static void from_windows(struct setup *s)
+{
+    char *text = NULL, v[160];
+    size_t size = 0;
+    if (update_esp_take("SYNTHOS/WINDOWS.CFG", &text, &size) == 0) {
+        vfs_write_all(FROM_WINDOWS, text, size);
+        kfree(text);
+    }
+    if (vfs_read_all(FROM_WINDOWS, &text, &size) != 0)
+        return;
+    s->windows = true;
+    if (cfg_value(text, "keyboard", v, sizeof(v))) {
+        memset(s->layouts, 0, sizeof(s->layouts));
+        s->norder = 0;
+        for (char *p = v; *p && s->norder < 32;) {
+            char *comma = strchr(p, ',');
+            if (comma)
+                *comma = 0;
+            for (int i = 0; i < MIN(keymap_count(), 32); i++)
+                if (!strcmp(keymap_layout_name(i, NULL), p) && !s->layouts[i]) {
+                    s->layouts[i] = true;
+                    s->order[s->norder++] = i;
+                }
+            if (!comma)
+                break;
+            p = comma + 1;
+        }
+        if (!s->layouts[0] && s->norder < 32) { /* English stays for shortcuts and passwords */
+            s->layouts[0] = true;
+            s->order[s->norder++] = 0;
+        }
+        for (int i = 0; i < s->norder; i++) {
+            const char *name;
+            keymap_layout_name(s->order[i], &name);
+            if (i)
+                str_append(s->win_langs, ", ", sizeof(s->win_langs));
+            str_append(s->win_langs, name, sizeof(s->win_langs));
+        }
+    }
+    str_copy(s->tz_text, zones[s->zone].city, sizeof(s->tz_text));
+    if (cfg_value(text, "timezone", v, sizeof(v)) && setting_apply(shell_current(), "timezone", v) == 0) {
+        s->zone = -1;
+        for (int i = 0; i < (int)ARRAY_SIZE(zones); i++)
+            if (!strcmp(v, zones[i].offset))
+                s->zone = i;
+        char name[64] = "";
+        cfg_value(text, "zonename", name, sizeof(name));
+        if (s->zone >= 0 && !name[0])
+            str_copy(name, zones[s->zone].city, sizeof(name));
+        ksnprintf(s->tz_text, sizeof(s->tz_text), "%s%s%s%s", name, name[0] ? " (" : "",
+                  strcmp(v, "UTC") ? "UTC" : "", v);
+        if (name[0])
+            str_append(s->tz_text, ")", sizeof(s->tz_text));
+        if (s->zone < 0)
+            s->zone = current_zone();
+    }
+    if (cfg_value(text, "clock24", v, sizeof(v)))
+        apply("clock24", v);
+    if (cfg_value(text, "fullname", v, sizeof(v)) && v[0])
+        ui_text_set(&s->full, v);
+    if (cfg_value(text, "user", v, sizeof(v)) && v[0]) {
+        char name[USER_NAME_MAX];
+        int n = 0;
+        for (const char *p = v; *p && n < (int)sizeof(name) - 1; p++) {
+            char c = (char)to_lower(*p);
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9' && n))
+                name[n++] = c;
+        }
+        name[n] = 0;
+        if (n) {
+            ui_text_set(&s->name, name);
+            s->name_edited = true;
+        }
+        if (!s->full.len)
+            ui_text_set(&s->full, v);
+    }
+    kfree(text);
+}
+#else
+static void from_windows(struct setup *s)
+{
+    UNUSED(s);
+}
+#endif
+
 static void open_setup(enum page first)
 {
     if (setup_win)
@@ -902,7 +1109,9 @@ static void open_setup(enum page first)
         s->order[s->norder++] = 0;
     }
     s->zone = current_zone();
-    s->tick = hal_ticks_ms();
+    if (first == SP_HELLO && hal_installed())
+        from_windows(s);
+    s->tick = s->opened = hal_ticks_ms();
     s->pass.password = s->pass2.password = true;
     for (int i = 0; i < look_count(); i++)
         if (look_get(i) == look_current())

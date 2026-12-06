@@ -236,14 +236,9 @@ static bool key_equal(const WCHAR *k, const WCHAR *part, size_t n)
     return k[n] == 0;
 }
 
-static BOOL WINAPI VerQueryValueW(const void *block, LPCWSTR sub, void **out, UINT *len)
+/* the node a path of keys ("\\StringFileInfo\\040904B0\\FileVersion") leads to, or NULL */
+static const uint8_t *ver_node(const void *block, LPCWSTR sub)
 {
-    if (out)
-        *out = NULL;
-    if (len)
-        *len = 0;
-    if (!block || !sub)
-        return FALSE;
     const uint8_t *node = block;
     while (*sub) {
         while (*sub == '\\')
@@ -269,15 +264,77 @@ static BOOL WINAPI VerQueryValueW(const void *block, LPCWSTR sub, void **out, UI
             child = (const uint8_t *)ALIGN_UP((uintptr_t)(child + *(const uint16_t *)child), 4u);
         }
         if (!found)
-            return FALSE;
+            return NULL;
         node = found;
         sub += n;
     }
+    return *(const uint16_t *)(node + 2) ? node : NULL;
+}
+
+static BOOL WINAPI VerQueryValueW(const void *block, LPCWSTR sub, void **out, UINT *len)
+{
+    if (out)
+        *out = NULL;
+    if (len)
+        *len = 0;
+    const uint8_t *node = block && sub ? ver_node(block, sub) : NULL;
+    if (!node)
+        return FALSE;
+    const WCHAR *key;
+    if (out)
+        *out = (void *)node_value(node, &key);
+    if (len)
+        *len = *(const uint16_t *)(node + 2);
+    return TRUE;
+}
+
+/* The ANSI calls take an ANSI path and give room after the block for the ANSI copies of its strings, which
+   VerQueryValueA writes there (at half the offset of the UTF-16 value, so no two overlap) when the marker
+   says the room is there. */
+#define ANSI_ROOM 0x494e5341u /* "ANSI" */
+
+static DWORD WINAPI GetFileVersionInfoSizeA(const char *path, DWORD *handle)
+{
+    WCHAR *w = path ? w32_widen(path) : NULL;
+    DWORD n = w ? GetFileVersionInfoSizeW(w, handle) : 0;
+    w32_free(w);
+    return n ? n * 2 + 4 : 0;
+}
+
+static BOOL WINAPI GetFileVersionInfoA(const char *path, DWORD handle, DWORD len, void *data)
+{
+    WCHAR *w = path ? w32_widen(path) : NULL;
+    BOOL ok = w && GetFileVersionInfoW(w, handle, len, data);
+    w32_free(w);
+    if (ok) {
+        uint32_t n = *(const uint16_t *)data, mark = ANSI_ROOM;
+        if (len >= n * 2 + 4)
+            memcpy((uint8_t *)data + n, &mark, 4);
+    }
+    return ok;
+}
+
+static BOOL WINAPI VerQueryValueA(const void *block, const char *sub, void **out, UINT *len)
+{
+    if (out)
+        *out = NULL;
+    if (len)
+        *len = 0;
+    WCHAR *w = block && sub ? w32_widen(sub) : NULL;
+    const uint8_t *node = w ? ver_node(block, w) : NULL, *b = block;
+    w32_free(w);
+    if (!node)
+        return FALSE;
     const WCHAR *key;
     const uint8_t *value = node_value(node, &key);
-    uint16_t vlen = *(const uint16_t *)(node + 2);
-    if (!vlen)
-        return FALSE;
+    uint32_t n = *(const uint16_t *)b, mark, vlen = *(const uint16_t *)(node + 2);
+    memcpy(&mark, b + n, 4);
+    if (*(const uint16_t *)(node + 4) == 1 && mark == ANSI_ROOM) { /* text: its ANSI copy */
+        char *a = (char *)b + n + 4 + (value - b) / 2;
+        size_t k = w32_wide_to_cp((const WCHAR *)value, (int)vlen, a, vlen, w32_acp());
+        a[MIN(k, (size_t)vlen - 1)] = 0;
+        value = (const uint8_t *)a;
+    }
     if (out)
         *out = (void *)value;
     if (len)
@@ -286,10 +343,14 @@ static BOOL WINAPI VerQueryValueW(const void *block, LPCWSTR sub, void **out, UI
 }
 
 static const struct w32_export version_exports[] = {
-    W32_FN(GetFileVersionInfoSizeW), W32_AS("GetFileVersionInfoSizeA", GetFileVersionInfoSizeW),
-    W32_FN(GetFileVersionInfoW),     W32_AS("GetFileVersionInfoA", GetFileVersionInfoW),
-    W32_FN(GetFileVersionInfoSizeExW), W32_FN(GetFileVersionInfoExW),
-    W32_FN(VerQueryValueW),          W32_AS("VerQueryValueA", VerQueryValueW),
+    W32_FN(GetFileVersionInfoSizeW),
+    W32_FN(GetFileVersionInfoSizeA),
+    W32_FN(GetFileVersionInfoW),
+    W32_FN(GetFileVersionInfoA),
+    W32_FN(GetFileVersionInfoSizeExW),
+    W32_FN(GetFileVersionInfoExW),
+    W32_FN(VerQueryValueW),
+    W32_FN(VerQueryValueA),
 };
 
 struct cert_context {
@@ -843,6 +904,7 @@ static uint32_t WINAPI not_supported3(uint32_t a, uint32_t b, uint32_t c)
     return ERROR_NOT_SUPPORTED;
 }
 
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG)
 static uint32_t WINAPI not_supported5(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e)
 {
     UNUSED(a);
@@ -852,6 +914,7 @@ static uint32_t WINAPI not_supported5(uint32_t a, uint32_t b, uint32_t c, uint32
     UNUSED(e);
     return ERROR_NOT_SUPPORTED;
 }
+#endif
 
 static DWORD WINAPI NotifyAddrChange(HANDLE *handle, void *overlapped)
 {
@@ -880,9 +943,11 @@ static const struct w32_export iphlpapi_exports[] = {
     W32_AS("GetIfTable2Ex", not_supported2),
     W32_AS("GetIfTable2", not_supported1),
     W32_AS("ConvertInterfaceLuidToNameW", not_supported3),
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* adapters.c answers these in the 64-bit kernel */
     W32_AS("GetAdaptersAddresses", not_supported5),
     W32_AS("GetAdaptersInfo", not_supported2),
     W32_AS("GetNetworkParams", not_supported2),
+#endif
     W32_AS("GetBestInterface", not_supported2),
 };
 
@@ -977,11 +1042,11 @@ static uint32_t WINAPI com_ok9(uint32_t a, uint32_t b, uint32_t c, uint32_t d, u
     return 0;
 }
 
-static uint32_t WINAPI com_notimpl8(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f, uint32_t g,
-                                    uint32_t h)
+/* CoSetProxyBlanket: every interface is in the process, so any security setting holds */
+static uint32_t WINAPI com_ok8(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f,
+                               uint32_t g, uint32_t h)
 {
-    UNUSED(h);
-    return com_ok9(a, b, c, d, e, f, g, 0, 0) | E_NOTIMPL;
+    return com_ok9(a, b, c, d, e, f, g, h, 0);
 }
 
 static uint32_t WINAPI not_implemented2(uint32_t a, uint32_t b)
@@ -1008,7 +1073,7 @@ static void *WINAPI CoTaskMemRealloc(void *p, SIZE_T n)
 
 static const struct w32_export ole32_exports[] = {
     W32_AS("CoInitializeSecurity", com_ok9),
-    W32_AS("CoSetProxyBlanket", com_notimpl8),
+    W32_AS("CoSetProxyBlanket", com_ok8),
     W32_AS("ProgIDFromCLSID", not_implemented2),
     W32_AS("CLSIDFromProgID", not_implemented2),
     W32_FN(CoTaskMemAlloc),
@@ -1185,15 +1250,20 @@ static uint32_t WINAPI VarBstrCmp(const WCHAR *a, const WCHAR *b, DWORD lcid, DW
 }
 
 /* SAFEARRAY: the bounds are stored last dimension first, as Windows keeps them */
+/* SAFEARRAY: the data pointer and the bounds follow these fields at offsets 12 and 16 in a 32-bit program, 16
+   and 24 in a 64-bit one (whose pointer-sized elements take 8 bytes and VARIANTs 24) */
 struct safearray {
     uint16_t dims, features;
     uint32_t element_size, locks;
-    uint8_t *data;
-    struct {
-        uint32_t count;
-        int32_t lower;
-    } bound[];
 };
+
+struct sa_bound {
+    uint32_t count;
+    int32_t lower;
+};
+
+#define SA_DATA(sa) (*(uint8_t **)((uint8_t *)(sa) + (w32->win64 ? 16 : 12)))
+#define SA_BOUND(sa) ((struct sa_bound *)((uint8_t *)(sa) + (w32->win64 ? 24 : 16)))
 
 static uint32_t vt_size(uint16_t vt)
 {
@@ -1208,7 +1278,16 @@ static uint32_t vt_size(uint16_t vt)
     case 7:
     case 20:
     case 21: return 8;
-    case 12: return 16;
+    case 12:
+        return w32->win64 ? 24 : 16;
+    case 8:
+    case 9:
+    case 13:
+    case 26:
+    case 27:
+    case 37:
+    case 38:
+        return w32->win64 ? 8 : 4; /* pointers */
     default: return 4;
     }
 }
@@ -1217,7 +1296,7 @@ static uint32_t sa_total(const struct safearray *sa)
 {
     uint32_t n = 1;
     for (int i = 0; i < sa->dims; i++)
-        n *= sa->bound[i].count;
+        n *= SA_BOUND(sa)[i].count;
     return n;
 }
 
@@ -1225,7 +1304,7 @@ static struct safearray *sa_create(uint16_t vt, UINT dims, const int32_t *bounds
 {
     if (!dims || dims > 64)
         return NULL;
-    uint32_t *block = w32_zalloc(4 + sizeof(struct safearray) + dims * sizeof(((struct safearray *)0)->bound[0]));
+    uint32_t *block = w32_zalloc(4 + 24 + dims * sizeof(struct sa_bound));
     if (!block)
         return NULL;
     struct safearray *sa = (struct safearray *)(block + 1);
@@ -1234,25 +1313,27 @@ static struct safearray *sa_create(uint16_t vt, UINT dims, const int32_t *bounds
     sa->features = 0x80 | (vt == 8 ? 0x100 : vt == 13 ? 0x200 : vt == 9 ? 0x400 : vt == 12 ? 0x800 : 0);
     sa->element_size = vt_size(vt);
     for (UINT i = 0; i < dims; i++) {
-        sa->bound[dims - 1 - i].count = (uint32_t)bounds[i * 2];
-        sa->bound[dims - 1 - i].lower = bounds[i * 2 + 1];
+        SA_BOUND(sa)[dims - 1 - i].count = (uint32_t)bounds[i * 2];
+        SA_BOUND(sa)[dims - 1 - i].lower = bounds[i * 2 + 1];
     }
-    sa->data = w32_zalloc((size_t)sa_total(sa) * sa->element_size + 1);
-    if (!sa->data) {
+    SA_DATA(sa) = w32_zalloc((size_t)sa_total(sa) * sa->element_size + 1);
+    if (!SA_DATA(sa)) {
         w32_free(block);
         return NULL;
     }
     return sa;
 }
 
-static struct safearray *WINAPI SafeArrayCreateVector(uint16_t vt, int32_t lower, uint32_t count)
+static struct safearray *WINAPI SafeArrayCreateVector(DWORD vt_arg, int32_t lower, uint32_t count)
 {
+    uint16_t vt = (uint16_t)vt_arg;
     int32_t b[2] = {(int32_t)count, lower};
     return sa_create(vt, 1, b);
 }
 
-static struct safearray *WINAPI SafeArrayCreate(uint16_t vt, UINT dims, const int32_t *bounds)
+static struct safearray *WINAPI SafeArrayCreate(DWORD vt_arg, UINT dims, const int32_t *bounds)
 {
+    uint16_t vt = (uint16_t)vt_arg;
     return bounds ? sa_create(vt, dims, bounds) : NULL;
 }
 
@@ -1264,15 +1345,15 @@ static uint32_t WINAPI SafeArrayRedim(struct safearray *sa, const int32_t *bound
     if (sa->locks)
         return 0x8002000du;
     uint32_t old = sa_total(sa) * sa->element_size;
-    sa->bound[0].count = (uint32_t)bound[0];
-    sa->bound[0].lower = bound[1];
+    SA_BOUND(sa)[0].count = (uint32_t)bound[0];
+    SA_BOUND(sa)[0].lower = bound[1];
     uint32_t size = sa_total(sa) * sa->element_size;
     uint8_t *data = w32_zalloc((size_t)size + 1);
     if (!data)
         return 0x8007000eu;
-    memcpy(data, sa->data, MIN(old, size));
-    w32_free(sa->data);
-    sa->data = data;
+    memcpy(data, SA_DATA(sa), MIN(old, size));
+    w32_free(SA_DATA(sa));
+    SA_DATA(sa) = data;
     return 0;
 }
 
@@ -1305,7 +1386,7 @@ static uint32_t WINAPI SafeArrayDestroy(struct safearray *sa)
     if (sa->locks)
         return 0x8002000du;
     for (uint32_t i = 0, n = sa_total(sa); i < n; i++) {
-        void *p = sa->data + (size_t)i * sa->element_size;
+        void *p = SA_DATA(sa) + (size_t)i * sa->element_size;
         if (sa->features & 0x100)
             SysFreeString(*(WCHAR **)p);
         else if (sa->features & 0x600)
@@ -1313,7 +1394,7 @@ static uint32_t WINAPI SafeArrayDestroy(struct safearray *sa)
         else if (sa->features & 0x800)
             VariantClear(p);
     }
-    w32_free(sa->data);
+    w32_free(SA_DATA(sa));
     w32_free((uint32_t *)sa - 1);
     return 0;
 }
@@ -1327,7 +1408,7 @@ static uint32_t WINAPI SafeArrayGetLBound(const struct safearray *sa, UINT dim, 
 {
     if (!sa || dim < 1 || dim > sa->dims)
         return 0x8002000bu;
-    *out = sa->bound[sa->dims - dim].lower;
+    *out = SA_BOUND(sa)[sa->dims - dim].lower;
     return 0;
 }
 
@@ -1335,7 +1416,7 @@ static uint32_t WINAPI SafeArrayGetUBound(const struct safearray *sa, UINT dim, 
 {
     if (!sa || dim < 1 || dim > sa->dims)
         return 0x8002000bu;
-    *out = sa->bound[sa->dims - dim].lower + (int32_t)sa->bound[sa->dims - dim].count - 1;
+    *out = SA_BOUND(sa)[sa->dims - dim].lower + (int32_t)SA_BOUND(sa)[sa->dims - dim].count - 1;
     return 0;
 }
 
@@ -1350,7 +1431,7 @@ static uint32_t WINAPI SafeArrayAccessData(struct safearray *sa, void **out)
     if (!sa)
         return 0x80070057u;
     sa->locks++;
-    *out = sa->data;
+    *out = SA_DATA(sa);
     return 0;
 }
 
@@ -1367,13 +1448,13 @@ static void *element(struct safearray *sa, const int32_t *index)
 {
     size_t cell = 0, size = 1;
     for (int d = 0; d < sa->dims; d++) {
-        int32_t i = index[d] - sa->bound[sa->dims - 1 - d].lower;
-        if (i < 0 || (uint32_t)i >= sa->bound[sa->dims - 1 - d].count)
+        int32_t i = index[d] - SA_BOUND(sa)[sa->dims - 1 - d].lower;
+        if (i < 0 || (uint32_t)i >= SA_BOUND(sa)[sa->dims - 1 - d].count)
             return NULL;
         cell += (size_t)i * size;
-        size *= sa->bound[sa->dims - 1 - d].count;
+        size *= SA_BOUND(sa)[sa->dims - 1 - d].count;
     }
-    return sa->data + cell * sa->element_size;
+    return SA_DATA(sa) + cell * sa->element_size;
 }
 
 static uint32_t WINAPI SafeArrayPtrOfIndex(struct safearray *sa, const int32_t *index, void **out)
@@ -1441,8 +1522,11 @@ static uint32_t WINAPI SafeArrayPutElement(struct safearray *sa, const int32_t *
     return 0;
 }
 
-static uint32_t WINAPI LoadRegTypeLib(const void *guid, uint16_t major, uint16_t minor, DWORD lcid, void **out)
+static uint32_t WINAPI LoadRegTypeLib(const void *guid, DWORD major_arg, DWORD minor_arg, DWORD lcid,
+                                      void **out)
 {
+    uint16_t major = (uint16_t)major_arg;
+    uint16_t minor = (uint16_t)minor_arg;
     UNUSED(guid);
     UNUSED(major);
     UNUSED(minor);

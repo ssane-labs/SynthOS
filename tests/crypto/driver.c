@@ -3,6 +3,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <synth/crypto.h>
+
+/* the heap of the kernel, for the elliptic curves of pk.c */
+void *kzalloc(size_t size)
+{
+    return calloc(1, size);
+}
+
+void kfree(void *p)
+{
+    free(p);
+}
 uint32_t hal_entropy(void)
 {
     return 0;
@@ -146,6 +157,45 @@ int main(int argc, char **argv)
         if (!rsa_sign_pkcs1(a, b, 256, &hash_sha256, c, d))
             return 1;
         hex(d, 256);
+    } else if (!strcmp(cmd, "xts")) {
+        size_t kl = unhex(argv[2], a), n = unhex(argv[4], b);
+        struct xts x;
+        xts_init(&x, a, kl);
+        uint64_t sector = strtoull(argv[3], NULL, 10);
+        xts_encrypt(&x, sector, (uint32_t)(n / 512), b, o);
+        hex(o, n);
+        xts_decrypt(&x, sector, (uint32_t)(n / 512), o, c);
+        printf("%s\n", !memcmp(c, b, n) ? "back-ok" : "back-bad");
+    } else if (!strcmp(cmd, "pbkdf2")) {
+        size_t pl = unhex(argv[2], a), sl = unhex(argv[3], b);
+        int len = atoi(argv[5]);
+        pbkdf2(argc > 6 ? alg(argv[6]) : &hash_sha1, a, pl, b, sl, (uint32_t)atoi(argv[4]), o, (size_t)len);
+        hex(o, (size_t)len);
+    } else if (!strcmp(cmd, "prf")) {
+        size_t kl = unhex(argv[2], a), dl = unhex(argv[4], b);
+        int len = atoi(argv[5]);
+        wpa_prf(a, kl, argv[3], b, dl, o, (size_t)len);
+        hex(o, (size_t)len);
+    } else if (!strcmp(cmd, "wrap")) {
+        size_t kl = unhex(argv[2], a), n = unhex(argv[3], b) / 8;
+        aes_wrap(a, kl, b, n, o);
+        hex(o, (n + 1) * 8);
+        printf("%s\n", aes_unwrap(a, kl, o, n, c) && !memcmp(c, b, n * 8) ? "unwrap-ok" : "unwrap-bad");
+        o[3] ^= 1;
+        printf("%s\n", aes_unwrap(a, kl, o, n, c) ? "tamper-accepted" : "tamper-refused");
+    } else if (!strcmp(cmd, "ccm")) {
+        size_t kl = unhex(argv[2], a);
+        unhex(argv[3], b);
+        size_t al = unhex(argv[4], c), pl = unhex(argv[5], d);
+        struct aes k;
+        aes_init(&k, a, kl);
+        uint8_t tag[8], back[4096];
+        ccm_seal(&k, b, c, al, d, pl, o, tag);
+        memcpy(o + pl, tag, 8);
+        hex(o, pl + 8);
+        printf("%s\n", ccm_open(&k, b, c, al, o, pl, back, tag) && !memcmp(back, d, pl) ? "open-ok" : "open-bad");
+        tag[0] ^= 1;
+        printf("%s\n", ccm_open(&k, b, c, al, o, pl, back, tag) ? "tamper-accepted" : "tamper-refused");
     }
     return 0;
 }

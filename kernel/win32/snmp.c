@@ -106,7 +106,8 @@ static const struct w32_export tdh_exports[] = {
 
 W32_EXPORTS(tdh_module, "tdh.dll", tdh_exports);
 
-/* Win64: the identifier is {UINT idLength; UINT *ids} with a 64-bit pointer at offset 8 */
+/* Win64: the identifier is {UINT idLength; UINT *ids} packed to 4 bytes, so the 64-bit pointer is at offset 4
+ */
 static uint64_t h_oid_cpy(uint64_t *a, const uint64_t *f, void *t)
 {
     UNUSED(f);
@@ -118,7 +119,7 @@ static uint64_t h_oid_cpy(uint64_t *a, const uint64_t *f, void *t)
     UINT n;
     uint64_t from;
     memcpy(&n, src, 4);
-    memcpy(&from, src + 8, 8);
+    memcpy(&from, src + 4, 8);
     UINT *ids = n ? w32_alloc(n * 4) : NULL;
     if (n && !ids)
         return 0;
@@ -126,7 +127,7 @@ static uint64_t h_oid_cpy(uint64_t *a, const uint64_t *f, void *t)
         memcpy(ids, w64_ptr(from), n * 4);
     uint64_t to = (uint64_t)(uintptr_t)ids;
     memcpy(dst, &n, 4);
-    memcpy(dst + 8, &to, 8);
+    memcpy(dst + 4, &to, 8);
     return 1;
 }
 
@@ -137,9 +138,9 @@ static uint64_t h_oid_free(uint64_t *a, const uint64_t *f, void *t)
     uint8_t *oid = w64_ptr(a[0]);
     if (oid) {
         uint64_t p;
-        memcpy(&p, oid + 8, 8);
+        memcpy(&p, oid + 4, 8);
         w32_free(w64_ptr(p));
-        memset(oid, 0, 16);
+        memset(oid, 0, 12);
     }
     return 0;
 }
@@ -155,8 +156,8 @@ static uint64_t h_oid_ncmp(uint64_t *a, const uint64_t *f, void *t)
     uint64_t px, py;
     memcpy(&nx, x, 4);
     memcpy(&ny, y, 4);
-    memcpy(&px, x + 8, 8);
-    memcpy(&py, y + 8, 8);
+    memcpy(&px, x + 4, 8);
+    memcpy(&py, y + 4, 8);
     return w64_sx((uint32_t)oid_cmp(w64_ptr(px), nx, w64_ptr(py), ny, a[2] ? (UINT)a[2] : 0));
 }
 

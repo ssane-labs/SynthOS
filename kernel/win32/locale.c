@@ -123,14 +123,16 @@ static BOOL WINAPI GetCPInfoExW(UINT cp, DWORD flags, uint8_t *info)
     return TRUE;
 }
 
-static BOOL WINAPI IsDBCSLeadByte(BYTE c)
+static BOOL WINAPI IsDBCSLeadByte(DWORD c_arg)
 {
+    BYTE c = (BYTE)c_arg;
     UNUSED(c);
     return FALSE;
 }
 
-static BOOL WINAPI IsDBCSLeadByteEx(UINT cp, BYTE c)
+static BOOL WINAPI IsDBCSLeadByteEx(UINT cp, DWORD c_arg)
 {
+    BYTE c = (BYTE)c_arg;
     UNUSED(cp);
     UNUSED(c);
     return FALSE;
@@ -743,8 +745,9 @@ static BOOL WINAPI preferred_languages(DWORD flags, ULONG *count, LPWSTR buf, UL
     return TRUE;
 }
 
-static WORD WINAPI SetThreadUILanguage(WORD lang)
+static WORD WINAPI SetThreadUILanguage(DWORD lang_arg)
 {
+    WORD lang = (WORD)lang_arg;
     return lang ? lang : 0x409;
 }
 

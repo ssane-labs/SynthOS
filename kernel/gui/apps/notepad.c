@@ -4,6 +4,7 @@
 #include <synth/heap.h>
 #include <synth/keys.h>
 #include <synth/path.h>
+#include <synth/spell.h>
 #include <synth/string.h>
 #include <synth/users.h>
 #include <synth/vfs.h>
@@ -64,6 +65,10 @@ struct notepad {
     size_t *lines;
     int line_count, line_cap;
     bool numbers;
+    /* the misspelled word right-clicked and what it could be */
+    size_t sp_start, sp_len;
+    char sp_words[4][48];
+    int sp_count;
 };
 
 static void index_lines(struct notepad *n)
@@ -422,13 +427,78 @@ static void key(struct window *w, struct notepad *n, int k)
     title(w, n);
 }
 
+static bool prose(const struct notepad *n)
+{
+    return !n->path[0] || str_iends(n->path, ".txt") || str_iends(n->path, ".md"); /* not code */
+}
+
+/* what each item of the right-click menu does */
+enum { ACT_NONE, ACT_SUGGEST, ACT_LEARN = ACT_SUGGEST + 4, ACT_TRANSLATE, ACT_KEY = ACT_TRANSLATE + 3 };
+static int menu_act[16];
+static char tr_lang[3][32];
+
+static void translate(struct window *w, struct notepad *n, const char *lang)
+{
+    const struct assistant_service *a = assistant();
+    size_t sa, sb;
+    selection(n, &sa, &sb);
+    char *text = a && sb > sa ? kmalloc(sb - sa + 1) : NULL;
+    if (!text) {
+        assistant_toggle(); /* says how to get the assistant */
+        return;
+    }
+    memcpy(text, n->text + sa, sb - sa);
+    text[sb - sa] = 0;
+    char q[96];
+    ksnprintf(q, sizeof(q), "Translate this into %s. Reply with the translation only.", lang);
+    a->ask(w->title, text, q);
+    kfree(text);
+}
+
 static void pick(struct window *w, int index)
 {
     static const int keys[] = {KEY_CTRL('x'), KEY_CTRL('c'), KEY_CTRL('v'), 0, KEY_CTRL('a')};
-    if (index >= 0 && index < 5 && keys[index]) {
-        key(w, w->data, keys[index]);
-        wm_invalidate(w);
+    struct notepad *n = w->data;
+    int act = index >= 0 && index < (int)ARRAY_SIZE(menu_act) ? menu_act[index] : ACT_NONE;
+    if (act >= ACT_SUGGEST && act < ACT_LEARN && n->sp_len) {
+        const char *word = n->sp_words[act - ACT_SUGGEST];
+        erase(n, n->sp_start, n->sp_start + n->sp_len);
+        insert(n, word, strlen(word));
+        index_lines(n);
+        title(w, n);
+    } else if (act == ACT_LEARN && n->sp_len) {
+        spell_learn(n->text + n->sp_start, n->sp_len);
+    } else if (act >= ACT_TRANSLATE && act < ACT_KEY) {
+        translate(w, n, tr_lang[act - ACT_TRANSLATE]);
+    } else if (act >= ACT_KEY && act < ACT_KEY + 5 && keys[act - ACT_KEY]) {
+        key(w, n, keys[act - ACT_KEY]);
     }
+    n->sp_len = 0;
+    wm_invalidate(w);
+}
+
+/* the languages to offer: those of the keyboard layouts in use, and English for text in another alphabet */
+static int translate_targets(struct notepad *n)
+{
+    size_t sa, sb, other = 0;
+    selection(n, &sa, &sb);
+    for (size_t i = sa; i < sb; i++)
+        other += ((uint8_t)n->text[i] & 0xc0) == 0xc0;
+    int count = 0;
+    if (other * 4 > (sb - sa) / 4)
+        str_copy(tr_lang[count++], "English", sizeof(tr_lang[0]));
+    for (int i = 0; i < keymap_count() && count < 3; i++) {
+        const char *title;
+        const char *name = keymap_layout_name(i, &title);
+        if (!keymap_enabled(i) || !strcmp(name, "dvorak") || !strcmp(name, "colemak") || str_starts(title, "English"))
+            continue;
+        str_copy(tr_lang[count], title, sizeof(tr_lang[0]));
+        char *paren = strchr(tr_lang[count], '(');
+        if (paren)
+            *--paren = 0; /* "Korean (2-Set)" */
+        count++;
+    }
+    return count;
 }
 
 static void frame(struct ui *ui, void *data)
@@ -464,8 +534,48 @@ static void frame(struct ui *ui, void *data)
         ui->changed = true;
     }
     if (e && e->type == EV_MOUSE_DOWN && e->button == BUTTON_RIGHT && rect_contains(area, e->x, e->y)) {
-        static const char *const menu[] = {"Cut", "Copy", "Paste", "", "Select all"};
-        ui_menu(w, e->x, e->y, menu, 5, pick);
+        static const char *menu[16];
+        int count = 0;
+        n->sp_len = 0;
+        int line = CLAMP((e->y - text.y + n->scroll_y) / LINE_H, 0, n->line_count - 1);
+        size_t p = pos_at(n, line, e->x - text.x + n->scroll_x), at = n->lines[line], s, len;
+        size_t end = line_end(n, line);
+        while (prose(n) && spell_enabled() && spell_next_word(n->text, end, &at, &s, &len))
+            if (p >= s && p <= s + len) {
+                if (!spell_ok(n->text + s, len)) {
+                    n->sp_start = s;
+                    n->sp_len = len;
+                    n->sp_count = spell_suggest(n->text + s, len, n->sp_words, 4);
+                }
+                break;
+            }
+        memset(menu_act, 0, sizeof(menu_act));
+        if (n->sp_len) {
+            for (int i = 0; i < n->sp_count; i++) {
+                menu_act[count] = ACT_SUGGEST + i;
+                menu[count++] = n->sp_words[i];
+            }
+            if (!n->sp_count)
+                menu[count++] = "No Guesses Found";
+            menu_act[count] = ACT_LEARN;
+            menu[count++] = "Learn Spelling";
+            menu[count++] = "";
+        }
+        static char tr_label[3][48];
+        int langs = has_selection(n) && assistant() ? translate_targets(n) : 0;
+        for (int i = 0; i < langs; i++) {
+            ksnprintf(tr_label[i], sizeof(tr_label[i]), "Translate into %s", tr_lang[i]);
+            menu_act[count] = ACT_TRANSLATE + i;
+            menu[count++] = tr_label[i];
+        }
+        if (langs)
+            menu[count++] = "";
+        static const char *const edit[] = {"Cut", "Copy", "Paste", "", "Select all"};
+        for (int i = 0; i < 5; i++) {
+            menu_act[count] = ACT_KEY + i;
+            menu[count++] = edit[i];
+        }
+        ui_menu(w, e->x, e->y, menu, count, pick);
     }
     int k = ui_key(ui);
     if (k != KEY_NONE && (ui->st->focus == -1 || ui->st->focus == 0)) {
@@ -513,6 +623,8 @@ static void frame(struct ui *ui, void *data)
     size_t sa, sb;
     selection(n, &sa, &sb);
     int cursor_line = line_of(n, n->cursor);
+    /* words are checked in text, not in code */
+    bool prose_text = prose(n);
     for (int line = first; line < n->line_count; line++) {
         int y = text.y + line * LINE_H - n->scroll_y;
         if (y > area.y + area.h)
@@ -534,6 +646,9 @@ static void frame(struct ui *ui, void *data)
                      w == wm_focused() ? ALPHA(style.accent, 70) : style.selection_inactive);
         }
         gfx_text_n(&tc, text.x - n->scroll_x, y + 1, &font_mono, n->text + start, end - start, style.text);
+        if (prose_text)
+            gui_spell_marks(&tc, text.x - n->scroll_x, y + 1, &font_mono, n->text + start, end - start,
+                            line == cursor_line && w == wm_focused() ? n->cursor - start : (size_t)-1);
         if (line == cursor_line && w == wm_focused()) {
             int cx = text.x + x_of(n, n->cursor) - n->scroll_x;
             gfx_fill(&tc, (struct rect){cx, y + 1, 2, LINE_H - 2}, style.text);

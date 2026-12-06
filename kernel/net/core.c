@@ -125,7 +125,10 @@ void net_register(struct netdev *dev)
     struct net_iface *ifc = &ifaces[iface_count];
     memset(ifc, 0, sizeof(*ifc));
     ifc->dev = dev;
-    ksnprintf(dev->name, sizeof(dev->name), "eth%d", iface_count);
+    int same = 0;
+    for (int i = 0; i < iface_count; i++)
+        same += ifaces[i].dev->wireless == dev->wireless;
+    ksnprintf(dev->name, sizeof(dev->name), dev->wireless ? "wlan%d" : "eth%d", same);
     iface_count++;
     klog("net: %s %s %02x:%02x:%02x:%02x:%02x:%02x", dev->name, dev->driver, dev->mac[0], dev->mac[1], dev->mac[2],
          dev->mac[3], dev->mac[4], dev->mac[5]);
@@ -299,6 +302,17 @@ static void loop_push(const void *packet, size_t length)
     loop_queue[(loop_head + loop_count++) % LOOP_QUEUE] = p;
 }
 
+static struct net_iface *forced_iface;
+
+/* out of one interface whatever the routes say: DHCP asks on each card for its own address */
+int ip_send_via(struct net_iface *ifc, uint32_t src, uint32_t dst, uint8_t proto, const void *payload, size_t length)
+{
+    forced_iface = ifc;
+    int err = ip_send(src, dst, proto, payload, length);
+    forced_iface = NULL;
+    return err;
+}
+
 int ip_send(uint32_t src, uint32_t dst, uint8_t proto, const void *payload, size_t length)
 {
     static uint16_t ident;
@@ -321,7 +335,7 @@ int ip_send(uint32_t src, uint32_t dst, uint8_t proto, const void *payload, size
     wr16(h + 10, net_checksum(h, IP_HEADER, 0));
     memcpy(packet + IP_HEADER, payload, length);
     size_t total = length + IP_HEADER;
-    if (net_is_local(dst)) {
+    if (net_is_local(dst) && !forced_iface) {
         loop_push(packet, total);
         return 0;
     }
@@ -329,7 +343,7 @@ int ip_send(uint32_t src, uint32_t dst, uint8_t proto, const void *payload, size
         return ip6_send(src, dst, proto, payload, length);
     if (wg_routes(dst))
         return wg_output(packet, total);
-    struct net_iface *ifc = route(dst);
+    struct net_iface *ifc = forced_iface ? forced_iface : route(dst);
     if (!ifc)
         return E_UNREACH;
     bool broadcast = dst == 0xffffffffu || (ifc->configured && (dst | ifc->mask) == 0xffffffffu);
@@ -392,6 +406,11 @@ static struct net_iface *iface_for(struct netdev *dev)
         if (ifaces[i].dev == dev)
             return &ifaces[i];
     return NULL;
+}
+
+struct net_iface *net_iface_of(struct netdev *dev)
+{
+    return iface_for(dev);
 }
 
 static void ip_input(struct net_iface *ifc, const uint8_t *p, size_t length)
@@ -571,6 +590,8 @@ void net_await_address(void)
 
 void net_init(void)
 {
+    if (!(net_socks = kzalloc(sizeof(*net_socks) * NET_MAX_SOCKETS)))
+        return;
     hal_net_init();
     if (!iface_count)
         return;

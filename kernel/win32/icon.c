@@ -422,6 +422,40 @@ static HANDLE WINAPI CreateIconFromResourceEx(const uint8_t *bits, DWORD size, B
     return icon_sized(icon_decode(bits, size, icon), cx, cy);
 }
 
+/* an .ico or .cur file (LoadImage with LR_LOADFROMFILE): the entry closest to cx, a cursor's hot spot moved
+   in front of its image as in a resource */
+HANDLE w32_icon_from_file(const uint8_t *d, size_t n, bool icon, int cx, int cy)
+{
+    if (n < 6 + 16 || d[0] || d[1] || (d[2] != 1 && d[2] != 2))
+        return NULL;
+    int count = d[4] | d[5] << 8, best = -1, best_score = 1 << 30, want = cx ? cx : 32;
+    for (int i = 0; i < count && 6 + (size_t)(i + 1) * 16 <= n; i++) {
+        const uint8_t *e = d + 6 + i * 16;
+        int w = e[0] ? e[0] : 256, score = w >= want ? w - want : (want - w) * 4;
+        score = score * 64 - (e[6] | e[7] << 8);
+        if (score < best_score)
+            best_score = score, best = i;
+    }
+    if (best < 0)
+        return NULL;
+    const uint8_t *e = d + 6 + best * 16;
+    uint32_t size, at;
+    memcpy(&size, e + 8, 4);
+    memcpy(&at, e + 12, 4);
+    if (at > n || size > n - at || size < 8)
+        return NULL;
+    bool cursor = d[2] == 2;
+    uint8_t *bits = w32_alloc(size + 4);
+    if (!bits)
+        return NULL;
+    if (cursor)
+        memcpy(bits, e + 4, 4);
+    memcpy(bits + (cursor ? 4 : 0), d + at, size);
+    HANDLE h = icon_sized(icon_decode(bits, size + (cursor ? 4 : 0), icon && !cursor), cx, cy);
+    w32_free(bits);
+    return h;
+}
+
 static HANDLE WINAPI CreateIconFromResource(const uint8_t *bits, DWORD size, BOOL icon, DWORD version)
 {
     return CreateIconFromResourceEx(bits, size, icon, version, 0, 0, 0);
@@ -441,9 +475,11 @@ static int WINAPI LookupIconIdFromDirectory(const uint8_t *dir, BOOL icon)
 }
 
 /* CreateIcon: an AND mask and XOR bits, top-down, rows padded to 16 bits */
-static HANDLE WINAPI CreateIcon(HANDLE inst, int w, int h, BYTE planes, BYTE bpp, const uint8_t *and_bits,
-                                const uint8_t *xor_bits)
+static HANDLE WINAPI CreateIcon(HANDLE inst, int w, int h, DWORD planes_arg, DWORD bpp_arg,
+                                const uint8_t *and_bits, const uint8_t *xor_bits)
 {
+    BYTE planes = (BYTE)planes_arg;
+    BYTE bpp = (BYTE)bpp_arg;
     UNUSED(inst);
     UNUSED(planes);
     struct icon *i = icon_new(w, h);

@@ -422,13 +422,16 @@ static void set_text(struct w32_window *w, char *text, bool selection)
 }
 
 /* the program's callback; a Win64 EDITSTREAM is {cookie, error, pad, callback} with 8-byte cookie and pointer */
+/* richedit.h packs EDITSTREAM to 4 bytes: in 64-bit programs the callback follows the 8-byte cookie and the error */
+#define ES64_CALLBACK 12
+
 static DWORD stream_call(EDITSTREAM *es, char *buf, LONG n, LONG *got)
 {
 #ifdef __x86_64__
     if (w32->win64) {
         uint64_t fn, args[4] = {0, (uintptr_t)buf, (uint64_t)n, (uintptr_t)got};
         memcpy(&args[0], es, 8);
-        memcpy(&fn, (uint8_t *)es + 16, 8);
+        memcpy(&fn, (uint8_t *)es + ES64_CALLBACK, 8);
         return (DWORD)w64_call(fn, 4, args);
     }
 #endif
@@ -450,7 +453,7 @@ static LRESULT stream_in(struct w32_window *w, WPARAM flags, EDITSTREAM *es)
 {
     uint64_t fn = 0;
     if (es)
-        memcpy(&fn, (uint8_t *)es + (w32->win64 ? 16 : 8), w32->win64 ? 8 : 4);
+        memcpy(&fn, (uint8_t *)es + (w32->win64 ? ES64_CALLBACK : 8), w32->win64 ? 8 : 4);
     if (!es || !fn)
         return 0;
     struct sbuf raw = {0};
@@ -495,7 +498,7 @@ static LRESULT stream_out(struct w32_window *w, WPARAM flags, EDITSTREAM *es)
 {
     uint64_t fn = 0;
     if (es)
-        memcpy(&fn, (uint8_t *)es + (w32->win64 ? 16 : 8), w32->win64 ? 8 : 4);
+        memcpy(&fn, (uint8_t *)es + (w32->win64 ? ES64_CALLBACK : 8), w32->win64 ? 8 : 4);
     if (!es || !fn)
         return 0;
     struct sbuf out = {0};

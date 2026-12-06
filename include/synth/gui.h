@@ -35,6 +35,9 @@ struct ui_font {
 };
 
 extern const struct ui_font font_sans, font_bold, font_small, font_title, font_large, font_mono, font_clock, font_display;
+#ifdef __x86_64__
+extern const struct ui_font font_hero; /* 40 px headings: the greeting of the first setup */
+#endif
 extern const struct ui_font font_clock_light, font_clock_heavy, font_clock_mono, font_clock_serif;
 
 enum icon_id {
@@ -90,6 +93,10 @@ enum icon_id {
     ICON_TIMELINE,
     ICON_READER,
     ICON_ASSISTANT,
+    ICON_MAIL,
+    ICON_CALENDAR,
+    ICON_BACKUP,
+    ICON_NETDRIVE,
     ICON_COUNT,
 };
 
@@ -449,6 +456,19 @@ void wm_show_passive(struct window *w);
 void wm_hide(struct window *w);
 void wm_focus(struct window *w);
 struct window *wm_focused(void);
+/* the mouse's raw motion, numbered from 0: wm_raw_count is the number recorded so far, wm_raw_get one of the last
+   256 (false when it is older or not there yet) */
+struct wm_raw {
+    int dx, dy, wheel;
+    unsigned buttons, changed;
+};
+uint32_t wm_raw_count(void);
+void wm_raw_inject(int dx, int dy, int wheel, unsigned press, unsigned release);
+void wm_pointer_warp(int x, int y);
+void wm_pointer_clip(const struct rect *r); /* NULL: free */
+bool wm_pointer_clipped(struct rect *r);
+void wm_pointer_hide(bool hide); /* a program in front hides the pointer (ShowCursor) */
+bool wm_raw_get(uint32_t seq, struct wm_raw *out);
 void wm_invalidate(struct window *w);
 int wm_controls_width(void);
 void wm_controls_paint(struct canvas *c, const struct window *w, int x, int cy, int hot);
@@ -485,7 +505,11 @@ void wm_move(struct window *w, int x, int y);
 void wm_resize_client(struct window *w, int cw, int ch);
 void wm_toggle_maximize(struct window *w);
 void wm_begin_move(struct window *w);
+void wm_begin_resize(struct window *w, int edges);
+void wm_set_fullsize(struct window *w, bool on);
 void wm_toggle_fullscreen(struct window *w);
+/* A window without a frame over a whole screen (a game's borderless one): in front of the menu bar and the Dock */
+void wm_cover_screen(struct window *w, bool on);
 bool wm_fullscreen_front(void);
 bool wm_fullscreen_menu(void);
 void wm_minimize(struct window *w);
@@ -507,6 +531,7 @@ struct ui_state {
     int active;
     int focus;
     int drag_value;
+    bool keyboard; /* the focus came with Tab: its ring shows */
 };
 
 struct ui {
@@ -518,6 +543,10 @@ struct ui {
     int hot;
     bool changed;
     bool consumed;
+    /* Tab (1) or Shift+Tab (-1) moving the keyboard focus during this pass */
+    int tab;
+    bool tab_seen, tab_done;
+    int first_stop, last_stop;
 };
 
 struct ui_text {
@@ -544,6 +573,9 @@ extern void (*gui_complete_ask)(const void *owner, struct window *win, int kind,
 void gui_hint_take(struct ui_text *t);
 bool site_complete(const char *typed, char *out, size_t cap); /* Obscura: a real site that starts so */
 void gui_hint_draw(struct canvas *c, int x, int y, const struct ui_font *f);
+/* red waves under the misspelled words of a line of text drawn at x, y; the word with the caret at byte caret is
+   left alone while it is typed ((size_t)-1: none) */
+void gui_spell_marks(struct canvas *c, int x, int y, const struct ui_font *f, const char *s, size_t n, size_t caret);
 
 struct ui_list {
     int count;
@@ -611,6 +643,8 @@ bool ui_alert(struct window *owner, const char *title, const char *text, enum ic
 void ui_prompt(struct window *owner, const char *title, const char *label, const char *initial, ui_prompt_fn done);
 void ui_prompt_secret(struct window *owner, const char *title, const char *label, ui_prompt_fn done);
 int ui_wrap_text(struct canvas *c, struct rect r, const struct ui_font *f, const char *s, uint32_t color);
+int ui_wrap_text_align(struct canvas *c, struct rect r, const struct ui_font *f, const char *s,
+                       uint32_t color, enum text_align align);
 
 struct gui_app {
     K64(const char *name);

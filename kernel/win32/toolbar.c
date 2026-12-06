@@ -504,7 +504,7 @@ static void paint_toolbar(struct w32_window *w, struct tb *s)
             gfx_text_box(p.c, tr, f, shown, color, list ? ALIGN_LEFT : ALIGN_CENTER);
         }
         if (has_arrow(s, b))
-            gfx_text_box(p.c, (struct rect){r.x + r.w - 13, r.y, 12, r.h}, f, "v", color, ALIGN_CENTER);
+            w32_draw_arrow(p.c, (struct rect){r.x + r.w - 13, r.y, 12, r.h}, 1, color);
     }
     w32_ctl_end(w, &p);
 }

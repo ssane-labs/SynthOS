@@ -102,7 +102,53 @@ static bool use_hda(int rate)
     return found;
 }
 
+#ifdef __x86_64__
+#define USB_AUDIO 1
+#else
+#define USB_AUDIO 0
+#define usbaudio_present() false
+#define usbaudio_name() NULL
+#define usbaudio_open(rate) E_NODEV
+#define usbaudio_space() 0
+#define usbaudio_write(frames, count) 0
+#define usbaudio_close() ((void)0)
+#define usbaudio_record_present(recording) false
+#define usbaudio_record_open() E_NODEV
+#define usbaudio_record_read(frames, max) 0
+#define usbaudio_record_close() ((void)0)
+#endif
+
+/* sound goes to a USB audio device while one is plugged in, else to the built-in one */
+static bool usb_out, usb_in;
+static int open_rate = 44100, input_choice = HAL_INPUT_AUTO;
+
+static int builtin_open(int rate);
+
 int hal_audio_open(int rate)
+{
+    open_rate = rate;
+    usb_out = false;
+    if (usbaudio_present()) {
+        int got = usbaudio_open(rate);
+        if (got > 0) {
+            usb_out = true;
+            return got;
+        }
+    }
+    return builtin_open(rate);
+}
+
+/* the USB device went away while playing: carry on with the built-in one */
+static bool on_usb(void)
+{
+    if (usb_out && !usbaudio_present()) {
+        usb_out = false;
+        builtin_open(open_rate);
+    }
+    return usb_out;
+}
+
+static int builtin_open(int rate)
 {
     if (use_hda(rate))
         return hda_open(rate);
@@ -132,6 +178,8 @@ static int queued(void)
 
 int hal_audio_space(void)
 {
+    if (on_usb())
+        return usbaudio_space();
     if (use_hda(44100))
         return hda_space();
     if (!ac.ready)
@@ -162,6 +210,8 @@ static int next_buffer(void)
 
 int hal_audio_write(const int16_t *frames, int count)
 {
+    if (on_usb())
+        return usbaudio_write(frames, count);
     if (use_hda(44100))
         return hda_write(frames, count);
     if (!ac.ready)
@@ -187,6 +237,11 @@ int hal_audio_write(const int16_t *frames, int count)
 
 void hal_audio_close(void)
 {
+    if (usb_out) {
+        usb_out = false;
+        usbaudio_close();
+        return;
+    }
     if (use_hda(44100)) {
         hda_close();
         return;
@@ -198,25 +253,72 @@ void hal_audio_close(void)
     ac.fill_frames = 0;
 }
 
-/* the microphone: 16-bit stereo frames; returns the rate, or an error when there is nothing to record from */
+/* the microphone: the input chosen, or (automatic) a USB one while plugged in, else the built-in one */
+bool hal_audio_input_present(int input, const char **name)
+{
+    bool ok = input == HAL_INPUT_USB ? usbaudio_record_present(NULL) : use_hda(44100) && hda_record_present(NULL);
+    if (name)
+        *name = !ok ? NULL : input == HAL_INPUT_USB ? usbaudio_name() : hda_name();
+    return ok;
+}
+
+void hal_audio_input_select(int input)
+{
+    input_choice = input;
+}
+
+int hal_audio_input_selected(void)
+{
+    return input_choice;
+}
+
+static bool record_usb(void)
+{
+    if (input_choice == HAL_INPUT_USB)
+        return true;
+    return input_choice == HAL_INPUT_AUTO && usbaudio_record_present(NULL);
+}
+
+bool hal_audio_record_present(bool *recording)
+{
+    if (recording)
+        *recording = false;
+    if (record_usb())
+        return usbaudio_record_present(recording);
+    return use_hda(44100) && hda_record_present(recording);
+}
+
+/* 16-bit stereo frames; returns the rate, or an error when there is nothing to record from */
 int hal_audio_record_open(void)
 {
+    usb_in = record_usb();
+    if (usb_in)
+        return usbaudio_record_open();
     return use_hda(44100) ? hda_record_open() : E_NODEV;
 }
 
 int hal_audio_record_read(int16_t *frames, int max)
 {
+    if (usb_in)
+        return usbaudio_record_read(frames, max);
     return use_hda(44100) ? hda_record_read(frames, max) : 0;
 }
 
 void hal_audio_record_close(void)
 {
+    if (usb_in) {
+        usb_in = false;
+        usbaudio_record_close();
+        return;
+    }
     if (use_hda(44100))
         hda_record_close();
 }
 
 const char *hal_audio_name(void)
 {
+    if (usbaudio_present())
+        return usbaudio_name();
     if (use_hda(44100))
         return hda_name();
     if (!ac.probed)

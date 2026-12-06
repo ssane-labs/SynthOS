@@ -700,7 +700,7 @@ static void paint(struct w32_window *w, struct tv *s)
             gfx_round(p.c, box, 3, style.control);
             gfx_round_frame(p.c, box, 3, style.control_border);
             if ((n->state >> 12 & 15) == 2)
-                gfx_text_box(p.c, box, &font_bold, "v", style.text, ALIGN_CENTER);
+                w32_draw_check(p.c, box, style.text);
             x += 18;
         }
         int image = -1;

@@ -7,6 +7,7 @@
 #include <synth/log.h>
 #include <synth/shell.h>
 #include <synth/string.h>
+#include <synth/vfs.h>
 
 #include "w32gui.h"
 
@@ -147,6 +148,17 @@ static const struct window_ops bridge_ops;
 static void bridge_drop(struct window *wm, int x, int y, const char *paths);
 
 /* Programs place their windows by Windows' rules; on SynthOS they stay out of the shell's panels and docks. */
+/* a window without borders asked to be exactly a screen covers it, menu bar and Dock too (a borderless game) */
+static void cover_check(struct window *wm, int x, int y, int w, int h)
+{
+    bool cover = false;
+    for (int i = 0; i < wm_screen_count() && !cover; i++) {
+        struct rect s = wm_screen_rect(i);
+        cover = x == s.x && y == s.y && w == s.w && h == s.h;
+    }
+    wm_cover_screen(wm, cover);
+}
+
 static void move_into_work(struct window *wm, int x, int y)
 {
     struct rect work = wm_work_area(0);
@@ -639,6 +651,8 @@ static uint32_t mods_to_mk(void)
 }
 
 /* the pointer left w: controls always hear it, other windows when they asked with TrackMouseEvent */
+static void frame_calc(struct w32_window *w);
+
 static void mouse_left(struct w32_window *w, bool always)
 {
     if (!w || !w32_win(w))
@@ -675,6 +689,8 @@ static HANDLE class_menu(struct w32_class *c, HANDLE inst)
     return load ? W32_CALL(menu_fn, load, inst ? inst : c->instance,
                            c->menu_name ? c->menu_name : (LPCSTR)c->menu_ord) : NULL;
 }
+
+static void send_size_move(struct w32_window *w);
 
 static HANDLE create_window(DWORD ex, const char *class_name, const char *title, const void *raw_title,
                             const void *raw_class, DWORD style, int x, int y, int width, int height, HANDLE parent_h,
@@ -769,6 +785,8 @@ static HANDLE create_window(DWORD ex, const char *class_name, const char *title,
             move_into_work(w->wm, x, y);
         else if (x != W32_CW_USEDEFAULT)
             wm_move(w->wm, x, y);
+        if (!caption && x != W32_CW_USEDEFAULT)
+            cover_check(w->wm, x, y, cw, ch);
         struct rect cr = wm_client_rect(w->wm);
         w->rect = (struct rect){0, 0, cr.w, cr.h};
         w->menu = menu ? menu : class_menu(cls, instance);
@@ -793,7 +811,8 @@ static HANDLE create_window(DWORD ex, const char *class_name, const char *title,
         HANDLE after;
     } cbt = {&cs, NULL};
     bool created = !w32_call_hooks(WH_CBT, HCBT_CREATEWND, (WPARAM)(uintptr_t)w, (LPARAM)&cbt) &&
-                   w32_send(w, WM_NCCREATE, 0, (LPARAM)&cs) && w32_send(w, WM_CREATE, 0, (LPARAM)&cs) != -1;
+                   w32_send(w, WM_NCCREATE, 0, (LPARAM)&cs) && (frame_calc(w), true) &&
+                   w32_send(w, WM_CREATE, 0, (LPARAM)&cs) != -1;
     w32_free(wide_title);
     w32_free(wide_class);
     if (!created) {
@@ -803,8 +822,11 @@ static HANDLE create_window(DWORD ex, const char *class_name, const char *title,
     }
     if (w->destroyed)
         return NULL;
-    w32_send(w, WM_SIZE, 0, (LPARAM)((uint32_t)w->rect.w | (uint32_t)w->rect.h << 16));
-    w32_send(w, WM_MOVE, 0, (LPARAM)((uint32_t)(uint16_t)w->rect.x | (uint32_t)(uint16_t)w->rect.y << 16));
+    /* Windows tells an overlapped window its size when it is first shown (the program may not have its handle yet
+       while it is being created); child, pop-up and already visible windows hear it now */
+    w->need_size = !(style & (WS_CHILD | WS_POPUP | WS_VISIBLE));
+    if (!w->need_size)
+        send_size_move(w);
     if (w->menu)
         apply_menu(w);
     if (style & WS_VISIBLE) {
@@ -903,6 +925,8 @@ BOOL WINAPI w32_destroy_window(HANDLE h)
         w->bridge->win = NULL;
         wm_destroy(wm);
     }
+    kfree(w->bar);
+    w->bar = NULL;
     if (parent) {
         struct rect pa = w32_area(parent);
         struct rect local = {area.x - pa.x, area.y - pa.y, area.w, area.h};
@@ -914,6 +938,15 @@ BOOL WINAPI w32_destroy_window(HANDLE h)
 static BOOL WINAPI DestroyWindow(HANDLE h)
 {
     return w32_destroy_window(h);
+}
+
+static void send_size_move(struct w32_window *w)
+{
+    w->need_size = false;
+    frame_calc(w);
+    WPARAM how = w->wm && (w->wm->flags & WIN_MAXIMIZED) ? 2 /* SIZE_MAXIMIZED */ : 0;
+    w32_send(w, WM_SIZE, how, (LPARAM)((uint32_t)w->rect.w | (uint32_t)w->rect.h << 16));
+    w32_send(w, WM_MOVE, 0, (LPARAM)((uint32_t)(uint16_t)w->rect.x | (uint32_t)(uint16_t)w->rect.y << 16));
 }
 
 static void show(struct w32_window *w, int cmd)
@@ -938,6 +971,8 @@ static void show(struct w32_window *w, int cmd)
         return;
     w->visible = visible;
     w32_send(w, WM_SHOWWINDOW, visible, 0);
+    if (visible && w->need_size && !w->destroyed)
+        send_size_move(w);
     if (visible) {
         w32_invalidate(w, NULL, true);
     } else if (is_child(w)) {
@@ -1135,6 +1170,44 @@ static BOOL WINAPI AdjustWindowRect(RECT *r, DWORD style, BOOL menu)
     return AdjustWindowRectEx(r, style, menu, 0);
 }
 
+/* WM_NCCALCSIZE: a titled top-level window whose program keeps the title band for itself (its client area
+   starts at the top of the window) gets a full-size window manager window, the window controls over its top
+   left corner */
+static void frame_calc(struct w32_window *w)
+{
+    if (!w->wm || is_child(w) || (w->wm->flags & WIN_BARE) || w->destroyed)
+        return;
+    struct rect f = w->wm->frame;
+    struct {
+        HANDLE hwnd, after;
+        int x, y, cx, cy;
+        UINT flags;
+    } pos = {w, NULL, f.x, f.y, f.w, f.h, 0x20};
+    struct {
+        RECT r[3];
+        void *pos;
+    } p = {{{f.x, f.y, f.x + f.w, f.y + f.h},
+            {f.x, f.y, f.x + f.w, f.y + f.h},
+            {f.x, f.y, f.x + f.w, f.y + f.h}},
+           &pos};
+    w32_send(w, WM_NCCALCSIZE, TRUE, (LPARAM)&p);
+    bool own = p.r[0].top < f.y + TITLE_HEIGHT / 2;
+    if (own == w->own_frame)
+        return;
+    w->own_frame = own;
+    /* a whole title bar of its own has its own buttons: they take the place of the window controls */
+    if (own)
+        w->wm->flags |= WIN_OWNCONTROLS;
+    else
+        w->wm->flags &= ~WIN_OWNCONTROLS;
+    w->caption = (struct rect){0, 0, 0, 0};
+    w->caption_due = own ? 0 : hal_ticks_ms() + 200;
+    w->caption_tries = 0;
+    wm_set_fullsize(w->wm, own);
+    struct rect cr = wm_client_rect(w->wm);
+    w->rect = (struct rect){0, 0, cr.w, cr.h};
+}
+
 static void send_pos_changed(struct w32_window *w, bool move, bool size)
 {
     struct rect r = screen_rect(w);
@@ -1158,7 +1231,13 @@ static void move_window(struct w32_window *w, int x, int y, int width, int heigh
             wm_move(w->wm, x, y);
         else if (move)
             move_into_work(w->wm, x, y);
-        if (size) {
+        if (bare && (move || size)) {
+            struct rect f = w->wm->frame;
+            cover_check(w->wm, move ? x : f.x, move ? y : f.y, size ? width : f.w, size ? height : f.h);
+        }
+        if (size && !bare)
+            frame_calc(w);
+        if (size && !(w->wm->flags & WIN_FULLSCREEN && bare)) {
             int ch = height - (w->wm->flags & WIN_FULLSIZE ? 0 : TITLE_HEIGHT);
             wm_resize_client(w->wm, MAX(width, bare ? 1 : 120), MAX(ch, bare ? 1 : 40));
             struct rect cr = wm_client_rect(w->wm);
@@ -1267,6 +1346,8 @@ static BOOL WINAPI SetWindowPos(HANDLE h, HANDLE after, int x, int y, int cx, in
         }
         move_window(w, x, y, cx, cy, move, size);
     }
+    if (flags & 0x20) /* SWP_FRAMECHANGED */
+        frame_calc(w);
     if (flags & 0x40)
         show(w, flags & 0x10 ? SW_SHOWNA : 5);
     if (flags & 0x80)
@@ -1472,6 +1553,37 @@ static LRESULT text_message(struct w32_window *w, UINT msg, WPARAM wp, LPARAM lp
 }
 
 static void system_menu(struct w32_window *w, int x, int y);
+enum { HT_CAPTION = 2, HT_MIN = 8, HT_MAX = 9, HT_LEFT = 10, HT_BOTTOMRIGHT = 17, HT_CLOSEBOX = 20 };
+
+/* the left button on the parts of a title bar a program draws itself (what WM_NCHITTEST said is there) */
+static LRESULT nc_button(struct w32_window *w, UINT msg, int hit)
+{
+    /* HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT as window manager
+     * edges */
+    static const uint8_t edges[] = {4, 1, 8, 12, 9, 2, 6, 3};
+    w = w32_top(w);
+    if (!w || !w->wm)
+        return 0;
+    bool max = w->wm->flags & WIN_MAXIMIZED;
+    if (msg == WM_NCLBUTTONDBLCLK && hit == HT_CAPTION && (w->style & WS_MAXIMIZEBOX))
+        w32_send(w, WM_SYSCOMMAND, max ? SC_RESTORE : SC_MAXIMIZE, 0);
+    else if (msg == WM_NCLBUTTONDOWN && hit == HT_CAPTION)
+        wm_begin_move(w->wm);
+    else if (msg == WM_NCLBUTTONDOWN && hit >= HT_LEFT && hit <= HT_BOTTOMRIGHT)
+        wm_begin_resize(w->wm, edges[hit - HT_LEFT]);
+    else if (msg == WM_NCLBUTTONDOWN)
+        w->nc_press = (int8_t)(hit == HT_MIN || hit == HT_MAX || hit == HT_CLOSEBOX ? hit : 0);
+    else if (msg == WM_NCLBUTTONUP && hit && hit == w->nc_press) {
+        w->nc_press = 0;
+        w32_send(w, WM_SYSCOMMAND,
+                 hit == HT_MIN        ? SC_MINIMIZE
+                 : hit == HT_CLOSEBOX ? SC_CLOSE
+                 : max                ? SC_RESTORE
+                                      : SC_MAXIMIZE,
+                 0);
+    }
+    return 0;
+}
 
 static LRESULT def_proc(HANDLE h, UINT msg, WPARAM wp, LPARAM lp, bool unicode)
 {
@@ -1512,6 +1624,18 @@ static LRESULT def_proc(HANDLE h, UINT msg, WPARAM wp, LPARAM lp, bool unicode)
         return 0;
     case WM_GETFONT: return (LRESULT)w->font;
     case WM_NCHITTEST: return 1;
+    case WM_NCCALCSIZE: {
+        RECT *r =
+            (RECT *)lp; /* NCCALCSIZE_PARAMS starts with the proposed window rectangle, as does a RECT */
+        struct w32_window *top = w32_top(w);
+        if (r && top == w && w->wm && !(w->wm->flags & WIN_BARE))
+            r->top += TITLE_HEIGHT;
+        return 0;
+    }
+    case WM_NCLBUTTONDOWN:
+    case WM_NCLBUTTONUP:
+    case WM_NCLBUTTONDBLCLK:
+        return nc_button(w, msg, (int)wp);
     case WM_MOUSEACTIVATE: return 1;
     case WM_RBUTTONUP: {
         int sx, sy;
@@ -2317,7 +2441,9 @@ static void probe_captions(uint32_t me)
         if (!w->caption_due || now < w->caption_due || w->thread != me || !w->wm || !w->visible || w->destroyed)
             continue;
         w->caption = (struct rect){0, 0, 0, 0};
-        if (probe_caption(w)) {
+        if (w->own_frame) {
+            w->caption_due = 0;
+        } else if (probe_caption(w)) {
             w->caption_due = 0;
             cover_caption(w);
             w32_damage(w, w->caption);
@@ -2325,6 +2451,263 @@ static void probe_captions(uint32_t me)
             w->caption_due = ++w->caption_tries < 120 ? now + 1000 : 0;
         }
     }
+}
+
+/* ---- raw input: a program that registered the mouse (usage page 1, usage 2) gets WM_INPUT at its target window
+   (or the focused one) while that window is in front, or always with RIDEV_INPUTSINK; a program without windows (no
+   desktop) gets it as thread messages of the thread that registered. The motion is the window manager's numbered
+   record; a message's handle is its number + 1. */
+#define WM_INPUT 0x00ff
+#define RAW_MOUSE ((HANDLE)(uintptr_t)0x10001)
+static W32_STATE struct {
+    HANDLE target;
+    uint32_t flags, seen, thread;
+    bool on;
+} raw_mouse;
+
+static struct w32_window *raw_target(void)
+{
+    struct w32_window *t = raw_mouse.target ? w32_win(raw_mouse.target) : NULL;
+    return t ? t : w32_focus();
+}
+
+/* ClipCursor: this program keeps the pointer in a rectangle; let go when it leaves the front or exits */
+static W32_STATE bool clip_mine;
+static void clip_release(void);
+/* ShowCursor's display count: below zero hides the pointer while this program is in front */
+static W32_STATE int cursor_count;
+static W32_STATE bool cursor_hid;
+
+static bool program_in_front(void)
+{
+    struct w32_window *front = w32_focus() ? w32_top(w32_focus()) : NULL;
+    return front && front->wm && front->wm == wm_focused();
+}
+
+/* the pointer as this program wants it, while it is in front; given back when it is not */
+static void pointer_follow_front(void)
+{
+    if (!gui_active() || (!clip_mine && !cursor_hid && cursor_count >= 0))
+        return;
+    bool front = program_in_front();
+    if (clip_mine && !front)
+        clip_release();
+    bool hide = cursor_count < 0 && front;
+    if (hide != cursor_hid)
+        wm_pointer_hide(hide);
+    cursor_hid = hide;
+}
+
+/* the program's top-level windows */
+static int top_windows(void)
+{
+    int n = 0;
+    for (struct w32_window *w = windows; w; w = w->next_all)
+        n += !is_child(w) && !w->destroyed;
+    return n;
+}
+
+static bool raw_for_us(struct w32_window *t)
+{
+    struct w32_window *top = t ? w32_top(t) : NULL;
+    return top && (raw_mouse.flags & 0x100 /* RIDEV_INPUTSINK */ || (top->wm && top->wm == wm_focused()));
+}
+
+/* the next WM_INPUT for this thread, or false (motion meant for no window of this program is dropped) */
+static bool raw_message(MSG *msg, HANDLE hwnd, UINT lo, UINT hi, bool remove, uint32_t me)
+{
+    uint32_t n = wm_raw_count();
+    if (!raw_mouse.on || raw_mouse.seen == n || (lo | hi && (WM_INPUT < lo || WM_INPUT > hi)))
+        return false;
+    struct w32_window *t = raw_target();
+    if (!raw_for_us(t) && (t || top_windows())) {
+        raw_mouse.seen = n;
+        return false;
+    }
+    if (n - raw_mouse.seen > 256)
+        raw_mouse.seen = n - 256;
+    MSG m = {t, WM_INPUT, 0 /* RIM_INPUT */, (LPARAM)(raw_mouse.seen + 1), message_time(), {mouse_x, mouse_y}};
+    if ((t ? t->thread : raw_mouse.thread) != me || !in_filter(&m, hwnd, lo, hi))
+        return false;
+    if (remove)
+        raw_mouse.seen++;
+    *msg = m;
+    return true;
+}
+
+static bool raw_moved(const void *seen)
+{
+    return wm_raw_count() != (uint32_t)(uintptr_t)seen;
+}
+
+/* RAWINPUTDEVICE: usage page, usage, flags, target window; 12 bytes, 16 for 64-bit programs */
+static BOOL WINAPI RegisterRawInputDevices(const uint8_t *devs, UINT count, UINT size)
+{
+    if (!devs || size < 12)
+        return FALSE;
+    for (UINT i = 0; i < count; i++) {
+        const uint8_t *d = devs + (size_t)i * size;
+        uint16_t page, usage;
+        uint32_t flags, target;
+        memcpy(&page, d, 2), memcpy(&usage, d + 2, 2), memcpy(&flags, d + 4, 4), memcpy(&target, d + 8, 4);
+        if (page != 1 || usage != 2) /* keyboards and others: accepted, their keys keep coming as messages */
+            continue;
+        raw_mouse.on = !(flags & 1 /* RIDEV_REMOVE */);
+        raw_mouse.flags = flags;
+        raw_mouse.target = (HANDLE)(uintptr_t)target;
+        raw_mouse.seen = wm_raw_count();
+        raw_mouse.thread = w32_thread_id();
+    }
+    return TRUE;
+}
+
+static UINT WINAPI GetRegisteredRawInputDevices(uint8_t *devs, UINT *count, UINT size)
+{
+    UINT n = raw_mouse.on ? 1 : 0;
+    if (!count)
+        return (UINT)-1;
+    if (!devs || *count < n) {
+        *count = n;
+        return devs && n ? (UINT)-1 : 0;
+    }
+    if (n) {
+        memset(devs, 0, size);
+        uint16_t page = 1, usage = 2;
+        uint32_t target = (uint32_t)(uintptr_t)raw_mouse.target;
+        memcpy(devs, &page, 2), memcpy(devs + 2, &usage, 2), memcpy(devs + 4, &raw_mouse.flags, 4);
+        memcpy(devs + 8, &target, 4);
+    }
+    return n;
+}
+
+/* RAWINPUTHEADER (type, size, device, wParam: 16 bytes, 24 for 64-bit programs) and RAWMOUSE (24 bytes) */
+static UINT raw_header_size(void)
+{
+    return w32->win64 ? 24 : 16;
+}
+
+static void raw_fill(uint8_t *out, const struct wm_raw *r)
+{
+    UINT hs = raw_header_size();
+    memset(out, 0, hs + 24);
+    uint32_t type = 0 /* RIM_TYPEMOUSE */, size = hs + 24, dev = (uint32_t)(uintptr_t)RAW_MOUSE;
+    memcpy(out, &type, 4), memcpy(out + 4, &size, 4), memcpy(out + 8, &dev, 4);
+    uint8_t *m = out + hs;
+    uint16_t flags = 0, data = 0;
+    static const uint16_t down[3] = {1, 4, 0x10}, up[3] = {2, 8, 0x20}; /* left, right, middle */
+    static const unsigned bit[3] = {BUTTON_LEFT, BUTTON_RIGHT, 4};
+    for (int i = 0; i < 3; i++)
+        if (r->changed & bit[i])
+            flags |= r->buttons & bit[i] ? down[i] : up[i];
+    if (r->wheel) {
+        flags |= 0x400; /* RI_MOUSE_WHEEL: away from the user is positive */
+        data = (uint16_t)(int16_t)(-r->wheel * 120);
+    }
+    int32_t dx = r->dx, dy = r->dy;
+    memcpy(m + 4, &flags, 2), memcpy(m + 6, &data, 2), memcpy(m + 12, &dx, 4), memcpy(m + 16, &dy, 4);
+}
+
+static UINT WINAPI GetRawInputData(HANDLE h, UINT command, void *data, UINT *size, UINT header_size)
+{
+    struct wm_raw r;
+    UINT hs = raw_header_size();
+    if (!size || header_size != hs || !h || !wm_raw_get((uint32_t)(uintptr_t)h - 1, &r))
+        return (UINT)-1;
+    UINT need = command == 0x10000005 /* RID_HEADER */ ? hs : hs + 24;
+    if (!data) {
+        *size = need;
+        return 0;
+    }
+    if (*size < need) {
+        *size = need;
+        return (UINT)-1;
+    }
+    uint8_t full[48];
+    raw_fill(full, &r);
+    memcpy(data, full, need);
+    return need;
+}
+
+/* the motion waiting for this program, as RAWINPUT records one after another (8-byte aligned): it no longer comes as
+   WM_INPUT */
+static UINT WINAPI GetRawInputBuffer(void *data, UINT *size, UINT header_size)
+{
+    UINT hs = raw_header_size(), one = (hs + 24 + 7) & ~7u;
+    if (!size || header_size != hs)
+        return (UINT)-1;
+    uint32_t n = wm_raw_count();
+    struct w32_window *t = raw_target();
+    if (!raw_mouse.on || (!raw_for_us(t) && (t || top_windows())))
+        raw_mouse.seen = n;
+    if (n - raw_mouse.seen > 256)
+        raw_mouse.seen = n - 256;
+    if (!data) {
+        *size = raw_mouse.seen != n ? one : 0;
+        return 0;
+    }
+    UINT got = 0;
+    struct wm_raw r;
+    while (raw_mouse.seen != n && (got + 1) * one <= *size && wm_raw_get(raw_mouse.seen, &r)) {
+        raw_fill((uint8_t *)data + got * one, &r);
+        raw_mouse.seen++, got++;
+    }
+    return got;
+}
+
+/* RAWINPUTDEVICELIST: one mouse */
+static UINT WINAPI GetRawInputDeviceList(uint8_t *list, UINT *count, UINT size)
+{
+    if (!count || size < 8)
+        return (UINT)-1;
+    if (!list || *count < 1) {
+        *count = 1;
+        return list ? (UINT)-1 : 0;
+    }
+    memset(list, 0, size);
+    uint32_t dev = (uint32_t)(uintptr_t)RAW_MOUSE;
+    memcpy(list, &dev, 4); /* type 0 (RIM_TYPEMOUSE) after the handle */
+    return 1;
+}
+
+/* RIDI_DEVICENAME: a name; RIDI_DEVICEINFO: RID_DEVICE_INFO of a mouse with three buttons and a wheel */
+static UINT raw_device_info(HANDLE dev, UINT command, uint8_t *data, UINT *size, bool wide)
+{
+    static const char name[] = "\\\\?\\HID#VID_0000&PID_0000#1#{378de44c-56ef-11d1-bc8c-00a0c91405dd}";
+    if (dev != RAW_MOUSE || !size)
+        return (UINT)-1;
+    if (command == 0x20000007) {
+        UINT chars = (UINT)sizeof(name);
+        if (!data || *size < chars) {
+            *size = chars;
+            return data ? (UINT)-1 : 0;
+        }
+        for (UINT i = 0; i < chars; i++)
+            if (wide)
+                ((uint16_t *)data)[i] = (uint8_t)name[i];
+            else
+                data[i] = (uint8_t)name[i];
+        return chars;
+    }
+    if (command == 0x2000000b) {
+        if (!data || *size < 32) {
+            *size = 32;
+            return data ? (UINT)-1 : 0;
+        }
+        uint32_t info[8] = {32, 0 /* RIM_TYPEMOUSE */, 1, 3, 100, 0, 0, 0};
+        memcpy(data, info, 32);
+        return 32;
+    }
+    return (UINT)-1;
+}
+
+static UINT WINAPI GetRawInputDeviceInfoA(HANDLE dev, UINT command, void *data, UINT *size)
+{
+    return raw_device_info(dev, command, data, size, false);
+}
+
+static UINT WINAPI GetRawInputDeviceInfoW(HANDLE dev, UINT command, void *data, UINT *size)
+{
+    return raw_device_info(dev, command, data, size, true);
 }
 
 static bool next_message(MSG *msg, HANDLE hwnd, UINT lo, UINT hi, bool remove)
@@ -2345,6 +2728,9 @@ static bool next_message(MSG *msg, HANDLE hwnd, UINT lo, UINT hi, bool remove)
         }
         return true;
     }
+    pointer_follow_front();
+    if (raw_message(msg, hwnd, lo, hi, remove, me))
+        return true;
     if (quit_posted && quit_thread == me && (!lo || WM_QUIT >= lo)) {
         *msg = (MSG){NULL, WM_QUIT, (WPARAM)quit_code, 0, message_time(), {mouse_x, mouse_y}};
         if (remove)
@@ -2409,7 +2795,10 @@ static void wait_messages(uint64_t deadline)
     }
     if (track_hover && track_hover->thread == me && (!deadline || hover_due < deadline))
         deadline = MAX(hover_due, (uint64_t)1);
-    w32_wait_process(deadline, false, NULL, NULL);
+    if (raw_mouse.on) /* raw motion wakes it even where the pointer does not move */
+        w32_wait_process(deadline, false, raw_moved, (const void *)(uintptr_t)raw_mouse.seen);
+    else
+        w32_wait_process(deadline, false, NULL, NULL);
 }
 
 static BOOL get_message(MSG *msg, HANDLE hwnd, UINT lo, UINT hi)
@@ -2568,9 +2957,50 @@ static BOOL WINAPI GetCursorPos(POINT *p)
 
 static BOOL WINAPI SetCursorPos(int x, int y)
 {
-    UNUSED(x);
-    UNUSED(y);
+    if (gui_active())
+        wm_pointer_warp(x, y);
     return TRUE;
+}
+
+static BOOL WINAPI ClipCursor(const RECT *r)
+{
+    if (!gui_active())
+        return TRUE;
+    if (r && r->right > r->left && r->bottom > r->top) {
+        struct rect c = {r->left, r->top, r->right - r->left, r->bottom - r->top};
+        wm_pointer_clip(&c);
+        clip_mine = true;
+    } else {
+        wm_pointer_clip(NULL);
+        clip_mine = false;
+    }
+    return TRUE;
+}
+
+static BOOL WINAPI GetClipCursor(RECT *r)
+{
+    struct rect c;
+    if (!r)
+        return FALSE;
+    if (!gui_active() || !wm_pointer_clipped(&c)) {
+        int n = gui_active() ? wm_screen_count() : 0;
+        *r = (RECT){0, 0, 0, 0};
+        for (int i = 0; i < n; i++) {
+            struct rect a = wm_screen_rect(i);
+            r->left = MIN(r->left, a.x), r->top = MIN(r->top, a.y);
+            r->right = MAX(r->right, a.x + a.w), r->bottom = MAX(r->bottom, a.y + a.h);
+        }
+        return TRUE;
+    }
+    *r = (RECT){c.x, c.y, c.x + c.w, c.y + c.h};
+    return TRUE;
+}
+
+static void clip_release(void)
+{
+    if (clip_mine)
+        wm_pointer_clip(NULL);
+    clip_mine = false;
 }
 
 static short WINAPI GetKeyState(int vk)
@@ -2591,6 +3021,51 @@ short w32_get_key_state(int vk)
 {
     return GetKeyState(vk);
 }
+
+#if defined(SYNTH_X32) || defined(SYNTH_W32SIG) /* the signature tool looks at the i386 build of it too */
+bool w32_program_in_front(void)
+{
+    return program_in_front();
+}
+
+/* virtual key -> DirectInput code (the set 1 scancode, + 0x80 for an extended one); the ones of two keys (Shift,
+   Ctrl, Alt) give the left one here and the right one in w32_vk_dik's second answer */
+static const uint8_t vk_dik[256] = {
+    [0x08] = 0x0e, [0x09] = 0x0f, [0x0d] = 0x1c, [0x10] = 0x2a, [0x11] = 0x1d, [0x12] = 0x38, [0x13] = 0xc5,
+    [0x14] = 0x3a, [0x1b] = 0x01, [0x20] = 0x39, [0x21] = 0xc9, [0x22] = 0xd1, [0x23] = 0xcf, [0x24] = 0xc7,
+    [0x25] = 0xcb, [0x26] = 0xc8, [0x27] = 0xcd, [0x28] = 0xd0, [0x2c] = 0xb7, [0x2d] = 0xd2, [0x2e] = 0xd3,
+    ['0'] = 0x0b, ['1'] = 0x02, ['2'] = 0x03, ['3'] = 0x04, ['4'] = 0x05, ['5'] = 0x06, ['6'] = 0x07,
+    ['7'] = 0x08, ['8'] = 0x09, ['9'] = 0x0a, ['A'] = 0x1e, ['B'] = 0x30, ['C'] = 0x2e, ['D'] = 0x20,
+    ['E'] = 0x12, ['F'] = 0x21, ['G'] = 0x22, ['H'] = 0x23, ['I'] = 0x17, ['J'] = 0x24, ['K'] = 0x25,
+    ['L'] = 0x26, ['M'] = 0x32, ['N'] = 0x31, ['O'] = 0x18, ['P'] = 0x19, ['Q'] = 0x10, ['R'] = 0x13,
+    ['S'] = 0x1f, ['T'] = 0x14, ['U'] = 0x16, ['V'] = 0x2f, ['W'] = 0x11, ['X'] = 0x2d, ['Y'] = 0x15,
+    ['Z'] = 0x2c, [0x5b] = 0xdb, [0x5c] = 0xdc, [0x5d] = 0xdd, [0x60] = 0x52, [0x61] = 0x4f, [0x62] = 0x50,
+    [0x63] = 0x51, [0x64] = 0x4b, [0x65] = 0x4c, [0x66] = 0x4d, [0x67] = 0x47, [0x68] = 0x48, [0x69] = 0x49,
+    [0x6a] = 0x37, [0x6b] = 0x4e, [0x6d] = 0x4a, [0x6e] = 0x53, [0x6f] = 0xb5, [0x70] = 0x3b, [0x71] = 0x3c,
+    [0x72] = 0x3d, [0x73] = 0x3e, [0x74] = 0x3f, [0x75] = 0x40, [0x76] = 0x41, [0x77] = 0x42, [0x78] = 0x43,
+    [0x79] = 0x44, [0x7a] = 0x57, [0x7b] = 0x58, [0x90] = 0x45, [0x91] = 0x46, [0xa0] = 0x2a, [0xa1] = 0x36,
+    [0xa2] = 0x1d, [0xa3] = 0x9d, [0xa4] = 0x38, [0xa5] = 0xb8, [0xba] = 0x27, [0xbb] = 0x0d, [0xbc] = 0x33,
+    [0xbd] = 0x0c, [0xbe] = 0x34, [0xbf] = 0x35, [0xc0] = 0x29, [0xdb] = 0x1a, [0xdc] = 0x2b, [0xdd] = 0x1b,
+    [0xde] = 0x28,
+};
+
+/* whether the key of a virtual key is held now (either one of Shift, Ctrl and Alt) */
+bool w32_vk_held(int vk)
+{
+    if (vk < 0 || vk > 255 || !vk_dik[vk])
+        return false;
+    int other = vk == 0x10 ? 0x36 : vk == 0x11 ? 0x9d : vk == 0x12 ? 0xb8 : 0;
+    return hal_key_held(vk_dik[vk]) || (other && hal_key_held(other));
+}
+
+/* GetAsyncKeyState: the keys held on the keyboard now, while this program is in front (the mouse buttons always) */
+static short WINAPI GetAsyncKeyState(int vk)
+{
+    if (vk >= 1 && vk <= 6 && vk != 3)
+        return GetKeyState(vk);
+    return program_in_front() && w32_vk_held(vk) ? (short)0x8000 : 0;
+}
+#endif
 
 static int WINAPI GetSystemMetrics(int index)
 {
@@ -2833,10 +3308,34 @@ static HANDLE named_bitmap(HANDLE inst, const void *name, bool wide, bool sectio
     return h;
 }
 
+/* LR_LOADFROMFILE: a .bmp, or an .ico or .cur file */
+static HANDLE image_file(const void *name, UINT type, int cx, int cy, UINT flags, bool wide)
+{
+    char *n = wide ? w32_narrow(name) : NULL, path[256];
+    const char *win = wide ? n : name;
+    char *data = NULL;
+    size_t size = 0;
+    HANDLE h = NULL;
+    if (win && w32_path(win, path, sizeof(path)) == 0 && vfs_read_all(path, &data, &size) == 0) {
+        if (type == 0 && size > 14 + 40 && data[0] == 'B' && data[1] == 'M')
+            h = (flags & 0x2000 ? w32_dib_section_from_dib : w32_bitmap_from_dib)(data + 14,
+                                                                                  (uint32_t)size - 14);
+        else if (type != 0)
+            h = w32_icon_from_file((const uint8_t *)data, size, type == 1, cx, cy);
+        kfree(data);
+    }
+    w32_free(n);
+    if (!h)
+        w32_set_error(2);
+    return h;
+}
+
 static HANDLE load_image(HANDLE inst, const void *name, UINT type, int cx, int cy, UINT flags, bool wide)
 {
+    if (flags & 0x10)
+        return (uintptr_t)name >= 0x10000 ? image_file(name, type, cx, cy, flags, wide) : NULL;
     if (type == 0)
-        return (flags & 0x10) ? NULL : named_bitmap(inst, name, wide, flags & 0x2000);
+        return named_bitmap(inst, name, wide, flags & 0x2000);
     if (type == 1 && !(flags & 0x10)) {
         if ((flags & 0x40) && !cx)
             cx = cy = 32;
@@ -3411,7 +3910,9 @@ static HANDLE WINAPI LoadKeyboardLayoutW(LPCWSTR id, UINT flags)
 
 static int WINAPI ShowCursor(BOOL show)
 {
-    return show ? 1 : 0;
+    cursor_count += show ? 1 : -1;
+    pointer_follow_front();
+    return cursor_count;
 }
 
 
@@ -3559,7 +4060,8 @@ static void apply_menu(struct w32_window *w)
         wm_set_menus(w->wm, NULL, 0);
         return;
     }
-    if (!w->bar && !(w->bar = w32_zalloc(sizeof(struct menu_bar))))
+    /* in kernel memory: the desktop paints the menu bar while another program's memory is mapped */
+    if (!w->bar && !(w->bar = kzalloc(sizeof(struct menu_bar))))
         return;
     struct menu_bar *bar = w->bar;
     int count = 0;
@@ -4289,6 +4791,40 @@ static struct w32_window *window_at(struct w32_window *w, int x, int y)
     return NULL;
 }
 
+/* a program that draws its own title bar says with WM_NCHITTEST where its caption, edges and buttons are; the
+   mouse there makes non-client messages, which DefWindowProc turns into moving, resizing and the window
+   commands */
+static bool nc_mouse(struct w32_window *top, struct w32_window *w, struct gui_event *e)
+{
+    int sx, sy;
+    client_origin(top, &sx, &sy);
+    LPARAM lp = (LPARAM)((uint32_t)(uint16_t)(e->x + sx) | (uint32_t)(uint16_t)(e->y + sy) << 16);
+    int hit = (int)w32_send(w, WM_NCHITTEST, 0, lp);
+    while (hit == -1 && w != top && is_child(w)) { /* HTTRANSPARENT: the window under it answers */
+        w = w->parent;
+        hit = (int)w32_send(w, WM_NCHITTEST, 0, lp);
+    }
+    if (hit == 1 || hit <= 0)
+        return false;
+    UINT msg = WM_NCMOUSEMOVE;
+    if (e->type == EV_MOUSE_DOWN && e->button == BUTTON_RIGHT)
+        msg = WM_NCRBUTTONDOWN;
+    else if (e->type == EV_MOUSE_DOWN && e->button == BUTTON_LEFT)
+        msg = e->clicks >= 2 ? WM_NCLBUTTONDBLCLK : WM_NCLBUTTONDOWN;
+    else if (e->type == EV_MOUSE_UP && e->button == BUTTON_RIGHT)
+        msg = WM_NCRBUTTONUP;
+    else if (e->type == EV_MOUSE_UP && e->button == BUTTON_LEFT)
+        msg = WM_NCLBUTTONUP;
+    else if (e->type != EV_MOUSE_MOVE)
+        return false;
+    if (msg == WM_NCMOUSEMOVE && hover) {
+        mouse_left(hover, false);
+        hover = NULL;
+    }
+    w32_post(w, msg, (WPARAM)hit, lp);
+    return true;
+}
+
 static void mouse_message(struct w32_window *top, struct gui_event *e)
 {
     struct w32_window *target = capture && w32_top(capture) == top ? capture : NULL;
@@ -4298,6 +4834,8 @@ static void mouse_message(struct w32_window *top, struct gui_event *e)
             target = top;
     }
     if (!target->enabled)
+        return;
+    if (top->own_frame && target != capture && e->type != EV_WHEEL && nc_mouse(top, target, e))
         return;
     struct rect a = w32_area(target);
     int x = e->x - a.x, y = e->y - a.y;
@@ -4721,6 +5259,7 @@ static void bridge_dispatch(struct window *wm, struct gui_event *e)
         w32_post(w, WM_KILLFOCUS, 0, 0);
         break;
     case EV_RESIZE: {
+        frame_calc(w);
         struct rect r = wm_client_rect(wm);
         w->rect.w = r.w;
         w->rect.h = r.h;
@@ -4916,6 +5455,11 @@ void w32_gdi_reset(void);
 
 void w32_gui_cleanup(void)
 {
+    clip_release();
+    if (cursor_hid)
+        wm_pointer_hide(false);
+    cursor_hid = false;
+    cursor_count = 0;
     w32_gdi_reset();
     for (int i = 0; shared_windows && i < SHARED_WINDOWS; i++)
         if (shared_windows[i].owner == w32)
@@ -4928,6 +5472,10 @@ void w32_gui_cleanup(void)
                 w->bridge->win = NULL;
             wm_destroy(wm);
         }
+    for (struct w32_window *w = windows; w; w = w->next_all) {
+        kfree(w->bar);
+        w->bar = NULL;
+    }
     classes = NULL;
     windows = NULL;
     queue_head = queue_tail = 0;
@@ -4985,11 +5533,20 @@ static const struct w32_export window_exports[] = {
     W32_AS("GetWindowDC", GetDC), W32_FN(ReleaseDC), W32_FN(SetTimer), W32_FN(KillTimer), W32_FN(GetMessageA),
     W32_FN(SetCoalescableTimer),
     W32_AS("GetMessageW", GetMessageA), W32_FN(PeekMessageA), W32_AS("PeekMessageW", PeekMessageA),
+    W32_FN(RegisterRawInputDevices), W32_FN(GetRegisteredRawInputDevices), W32_FN(GetRawInputData),
+    W32_FN(GetRawInputBuffer), W32_FN(GetRawInputDeviceList), W32_FN(GetRawInputDeviceInfoA),
+    W32_FN(GetRawInputDeviceInfoW),
     W32_FN(WaitMessage), W32_FN(MsgWaitForMultipleObjects), W32_FN(TranslateMessage), W32_AS("DispatchMessageA", w32_dispatch),
     W32_AS("DispatchMessageW", w32_dispatch),
     W32_FN(SetCapture),
     W32_FN(ReleaseCapture), W32_FN(GetCapture), W32_FN(SetFocus), W32_FN(GetFocus), W32_FN(GetCursorPos),
-    W32_FN(SetCursorPos), W32_FN(GetKeyState), W32_AS("GetAsyncKeyState", GetKeyState), W32_FN(GetSystemMetrics),
+    W32_FN(SetCursorPos), W32_FN(ClipCursor), W32_FN(GetClipCursor), W32_FN(GetKeyState),
+#if defined(SYNTH_X32) || defined(SYNTH_W32SIG)
+    W32_FN(GetAsyncKeyState),
+#else
+    W32_AS("GetAsyncKeyState", GetKeyState),
+#endif
+    W32_FN(GetSystemMetrics),
     W32_FN(SystemParametersInfoA), W32_FN(SystemParametersInfoW), W32_FN(SystemParametersInfoForDpi), W32_FN(LoadCursorA),
     W32_AS("LoadCursorW", LoadCursorA), W32_FN(LoadIconA), W32_FN(LoadIconW), W32_FN(LoadImageA),
     W32_FN(LoadImageW),

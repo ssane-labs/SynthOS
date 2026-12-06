@@ -95,6 +95,25 @@ void w32_ctl_print(struct w32_window *w, HANDLE dc)
     print_dc = saved;
 }
 
+static int luma(uint32_t rgb)
+{
+    return (int)(((rgb >> 16 & 255) * 299 + (rgb >> 8 & 255) * 587 + (rgb & 255) * 114) / 1000);
+}
+
+/* a program that paints its own background but leaves the text to the system colours (NSIS: white panels with
+   COLOR_WINDOWTEXT) would get the dark theme's light text on it: switch to black or white when the two are
+   close */
+static void keep_readable(struct paint_ctx *p, uint32_t bg)
+{
+    uint32_t text = p->custom_text ? w32_rgb(p->text) : style.text;
+    int lb = luma(bg), d = luma(text) - lb;
+    if (d > -80 && d < 80) {
+        p->custom_text = true;
+        p->text = lb > 128 ? 0 : 0xffffffu;
+        w32_dc_set_text_color(p->dc, p->text);
+    }
+}
+
 bool w32_ctl_begin(struct w32_window *w, struct paint_ctx *p, UINT color_msg)
 {
     PAINTSTRUCT ps;
@@ -114,13 +133,20 @@ bool w32_ctl_begin(struct w32_window *w, struct paint_ctx *p, UINT color_msg)
     p->r = (struct rect){ox, oy, w->rect.w, w->rect.h};
     p->custom_text = false;
     if (w->parent && color_msg) {
+        /* an unset colour stays the sentinel: black set by the program is a colour too */
+        w32_dc_set_text_color(p->dc, 0xff000000u);
         HANDLE brush = (HANDLE)w32_send(w->parent, color_msg, (WPARAM)p->dc, (LPARAM)w);
         if (brush && color_msg == WM_CTLCOLORSTATIC) {
             RECT r = {0, 0, w->rect.w, w->rect.h};
             w32_fill_brush(p->dc, &r, brush);
         }
         p->text = w32_dc_text_color(p->dc);
-        p->custom_text = p->text != 0;
+        p->custom_text = p->text != 0xff000000u;
+        if (!p->custom_text)
+            w32_dc_set_text_color(p->dc, p->text = 0);
+        uint32_t bg;
+        if (brush && color_msg == WM_CTLCOLORSTATIC && w32_brush_rgb(p->dc, brush, &bg))
+            keep_readable(p, bg);
     }
     return true;
 }
@@ -269,6 +295,8 @@ static void paint_button(struct w32_window *w)
 
 static bool next_line(const struct ui_font *f, int width, bool wrap, const char *s, size_t *pos, size_t *start,
                       size_t *len);
+static int tab_text_n(struct canvas *c, int x, int y, const struct ui_font *f, const char *s, size_t len,
+                      uint32_t color);
 
 static void paint_static(struct w32_window *w)
 {
@@ -311,6 +339,12 @@ static void paint_static(struct w32_window *w)
     end(w, &p);
 }
 
+/* the width of a piece of a line as edit controls draw it, tabs taken to the next stop */
+static int line_width(const struct ui_font *f, const char *s, size_t n)
+{
+    return memchr(s, '\t', n) ? tab_text_n(NULL, 0, 0, f, s, n, 0) : gfx_text_width_n(f, s, n);
+}
+
 /* one display line from *pos (its bytes, without the line break); false after the last one */
 static bool next_line(const struct ui_font *f, int width, bool wrap, const char *s, size_t *pos, size_t *start,
                       size_t *len)
@@ -322,13 +356,13 @@ static bool next_line(const struct ui_font *f, int width, bool wrap, const char 
     while (s[e] && s[e] != '\n' && s[e] != '\r')
         e++;
     *start = p;
-    if (wrap && width > 0 && gfx_text_width_n(f, s + p, e - p) > width) {
+    if (wrap && width > 0 && line_width(f, s + p, e - p) > width) {
         size_t fit = p, i = p;
         while (i < e) {
             size_t j = i;
             while (j < e && s[j] != ' ')
                 j++;
-            if (gfx_text_width_n(f, s + p, j - p) > width)
+            if (line_width(f, s + p, j - p) > width)
                 break;
             fit = j;
             while (j < e && s[j] == ' ')
@@ -337,7 +371,7 @@ static bool next_line(const struct ui_font *f, int width, bool wrap, const char 
         }
         if (fit == p) {
             fit = p + 1;
-            while (fit < e && gfx_text_width_n(f, s + p, fit + 1 - p) <= width)
+            while (fit < e && line_width(f, s + p, fit + 1 - p) <= width)
                 fit++;
             while (fit < e && ((uint8_t)s[fit] & 0xc0) == 0x80)
                 fit++;

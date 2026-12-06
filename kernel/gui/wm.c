@@ -42,7 +42,7 @@ static unsigned mouse_buttons;
 static int mouse_speed = 5, accel_x, accel_y;
 static bool natural_scroll, left_handed;
 static int double_click_ms = 400, scroll_lines = 1;
-static bool cursor_visible = true;
+static bool cursor_visible = true, cursor_app_hidden; /* the lock screen's; a program's (ShowCursor) */
 
 enum cursor_kind {
     CUR_ARROW,
@@ -109,7 +109,7 @@ void wm_set_filter(int f)
 
 void wm_set_tint(int brightness, int warmth)
 {
-    brightness = CLAMP(brightness, 10, 100);
+    brightness = CLAMP(brightness, 0, 100);
     warmth = CLAMP(warmth, 0, 100);
     last_brightness = brightness;
     last_warmth = warmth;
@@ -280,6 +280,42 @@ static volatile int hw_x, hw_y;
 static volatile bool fb_busy, hw_dirty, hw_live;
 static struct rect hw_drawn;
 
+/* Zoom (Accessibility), as Windows' Magnifier and macOS's Zoom: the main display shows part of the picture made
+   bigger, in percent (100: off). The part follows the pointer so that the spot it points at stays under it: at the
+   edges of the screen it shows the edges. */
+static int zoom = 100;
+
+static bool zoomed(const struct screen *s)
+{
+    return zoom > 100 && s == &screens[0];
+}
+
+/* n pixels of what the display shows at x, y: the composed picture itself, or (zoomed) the part made bigger */
+static const uint32_t *source_row(struct screen *s, int x, int y, int n, uint32_t *buf)
+{
+    if (!zoomed(s))
+        return s->back.px + y * s->back.stride + x;
+    struct rect a = s->area;
+    int mx = CLAMP(mouse_x, a.x, a.x + a.w - 1), my = CLAMP(mouse_y, a.y, a.y + a.h - 1);
+    int vx = mx - (mx - a.x) * 100 / zoom, vy = my - (my - a.y) * 100 / zoom;
+    int sy = CLAMP(vy + (y - a.y) * 100 / zoom, a.y, a.y + a.h - 1);
+    const uint32_t *row = s->back.px + sy * s->back.stride;
+    for (int i = 0; i < n; i++)
+        buf[i] = row[CLAMP(vx + (x + i - a.x) * 100 / zoom, a.x, a.x + a.w - 1)];
+    return buf;
+}
+
+void wm_set_zoom(int percent)
+{
+    zoom = CLAMP(percent, 100, 1600);
+    wm_damage_all();
+}
+
+int wm_zoom(void)
+{
+    return zoom;
+}
+
 /* tells a display that has to be told (virtio-gpu) which part of its framebuffer changed */
 static void fb_present(struct screen *s, struct rect r)
 {
@@ -294,10 +330,10 @@ static void fb_compose(struct screen *s, struct rect r)
     r = rect_intersect(r, s->area);
     if (rect_empty(r) || r.w > 64)
         return;
-    uint32_t row[64];
+    uint32_t row[64], zoomed_row[64];
     const uint32_t *sprite = cursor_px[cursor_kind];
     for (int y = r.y; y < r.y + r.h; y++) {
-        const uint32_t *src = s->back.px + y * s->back.stride + r.x;
+        const uint32_t *src = source_row(s, r.x, y, r.w, zoomed_row);
         for (int i = 0; i < r.w; i++) {
             int cx = r.x + i - hw_drawn.x, cy = y - hw_drawn.y;
             uint32_t c = sprite && cx >= 0 && cy >= 0 && cx < hw_drawn.w && cy < hw_drawn.h ? sprite[cy * CURSOR_SIZE + cx] : 0;
@@ -308,11 +344,49 @@ static void fb_compose(struct screen *s, struct rect r)
     fb_present(s, r);
 }
 
+/* A pointer the display draws itself (virtio-gpu, one screen at scale 1): only its place and picture are sent.
+   hw_kind: the picture the display has (-1: none, or hidden); hw_none: this display has no such pointer. */
+static int hw_kind = -1;
+static bool hw_none;
+
+static bool hw_hardware(void)
+{
+    if (hw_none || screen_count != 1 || screens[0].scale != 1 || screens[0].turn)
+        return false;
+    struct screen *s = &screens[0];
+    bool show = hw_live && cursor_visible && !cursor_app_hidden && cursor_px[cursor_kind];
+    int x = hw_x - s->area.x, y = hw_y - s->area.y;
+    if (show && hw_kind != cursor_kind) {
+        if (!hal_cursor_image(&s->fb, cursor_px[cursor_kind], CURSOR_SIZE, CURSOR_SIZE, cursor_hot[cursor_kind][0],
+                              cursor_hot[cursor_kind][1], x, y)) {
+            hw_none = true;
+            return false;
+        }
+        hw_kind = cursor_kind;
+        return true;
+    }
+    if (hw_kind < 0)
+        return true;
+    hal_cursor_move(&s->fb, x, y, show);
+    if (!show)
+        hw_kind = -1; /* hidden: the picture is sent again to show it */
+    return true;
+}
+
 /* Puts the pointer where hw_x, hw_y say: one pass over the old and new places (they overlap while it moves). */
 static void hw_cursor_move(void)
 {
+    if (hw_hardware()) {
+        if (!rect_empty(hw_drawn)) { /* drawn by us before: put back what it covered */
+            struct rect was = hw_drawn;
+            hw_drawn = (struct rect){0, 0, 0, 0};
+            for (int i = 0; i < screen_count; i++)
+                fb_compose(&screens[i], was);
+        }
+        return;
+    }
     struct rect old = hw_drawn;
-    hw_drawn = hw_live && cursor_visible && cursor_px[cursor_kind]
+    hw_drawn = hw_live && cursor_visible && !cursor_app_hidden && cursor_px[cursor_kind]
                    ? (struct rect){hw_x - cursor_hot[cursor_kind][0], hw_y - cursor_hot[cursor_kind][1], CURSOR_SIZE,
                                    CURSOR_SIZE}
                    : (struct rect){0, 0, 0, 0};
@@ -346,8 +420,17 @@ struct flush_job {
 static void flush_rows(void *ctx, int from, int to)
 {
     const struct flush_job *j = ctx;
-    for (int y = j->r.y + from; y < j->r.y + to; y++)
-        fb_row(j->s, j->r.x, y, j->s->back.px + y * j->s->back.stride + j->r.x, j->r.w);
+    uint32_t buf[256];
+    for (int y = j->r.y + from; y < j->r.y + to; y++) {
+        if (!zoomed(j->s)) {
+            fb_row(j->s, j->r.x, y, j->s->back.px + y * j->s->back.stride + j->r.x, j->r.w);
+            continue;
+        }
+        for (int x = j->r.x; x < j->r.x + j->r.w; x += 256) {
+            int n = MIN(256, j->r.x + j->r.w - x);
+            fb_row(j->s, x, y, source_row(j->s, x, y, n, buf), n);
+        }
+    }
 }
 
 static void flush(struct screen *s, struct rect r)
@@ -763,7 +846,7 @@ struct ghost {
 
 static struct ghost *ghosts;
 static bool animations = true;
-static bool halo_windows = true;
+static bool halo_windows = false;
 
 static void draw_window(struct canvas *c, struct window *w);
 
@@ -1750,7 +1833,7 @@ static int set_snap(struct shell *sh, const char *value)
 }
 
 /* The yellow minimize light is off unless the user wants it (minimize stays on Cmd+M and in the Window menu). */
-static bool show_minimize = false;
+static bool show_minimize = true;
 
 static void get_minbutton(char *buf, size_t cap)
 {
@@ -1802,10 +1885,29 @@ void wm_toggle_fullscreen(struct window *w)
     wm_damage_all();
 }
 
+/* a frameless window that covers a screen (a game's borderless one) counts as full screen */
+static bool covers_screen(const struct window *w)
+{
+    return (w->flags & (WIN_BARE | WIN_FULLSCREEN)) == (WIN_BARE | WIN_FULLSCREEN);
+}
+
+void wm_cover_screen(struct window *w, bool on)
+{
+    if (!w || !(w->flags & WIN_BARE) || on == !!(w->flags & WIN_FULLSCREEN))
+        return;
+    if (on) {
+        set_frame(w, wm_screen_rect(wm_screen_at(w->frame.x + w->frame.w / 2, w->frame.y + w->frame.h / 2)));
+        w->flags |= WIN_FULLSCREEN;
+    } else {
+        w->flags &= ~WIN_FULLSCREEN;
+    }
+    wm_damage_all();
+}
+
 static struct window *fullscreen_window(void)
 {
     for (struct window *w = top; w; w = w->below)
-        if (visible(w) && !w->anim_hold && framed(w))
+        if (visible(w) && !w->anim_hold && (framed(w) || covers_screen(w)))
             return (w->flags & WIN_FULLSCREEN) &&
                            rect_contains(screens[0].area, w->frame.x + w->frame.w / 2, w->frame.y + w->frame.h / 2)
                        ? w
@@ -1922,9 +2024,10 @@ static bool light_shown(int i)
     return i != 1 || show_minimize;
 }
 
-#define CAPSULE_X 12
-#define CAPSULE_CELL 24
+#define CAPSULE_X 10
+#define CAPSULE_CELL 20
 #define CAPSULE_H 20
+#define LIGHT_R 6
 
 static int light_slot(int i)
 {
@@ -1976,42 +2079,41 @@ static void draw_more(struct canvas *c, struct window *w)
     gfx_symbol(c, r.x + 6, r.y + 3, SYM_MORE, 16, hot || w == focus ? style.text : style.tertiary);
 }
 
-/* The window controls: one small capsule of glass holding the close and zoom marks; the part under the pointer
-   lights up, coral for close and the accent for the others. */
+/* The window controls as on a Mac: red close, yellow minimize and green zoom lights, grey on a window in the
+   background; their marks show while the pointer is over them. */
 static int light_at_point(struct window *w);
 
-/* the capsule at x (its left edge), centred on cy; hot: the light under the pointer, grow: how lit it is (0..1024) */
+/* the lights from x (their left edge), centred on cy; hot: the light under the pointer, grow: how far the
+   marks have come in (0..1024) */
 static void paint_lights(struct canvas *c, const struct window *w, int x, int cy, int hot, int grow, bool active,
                          bool hover)
 {
-    int n = show_minimize ? 3 : 2;
-    struct rect cap = {x, cy - CAPSULE_H / 2, n * CAPSULE_CELL, CAPSULE_H};
-    gfx_round(c, cap, CAPSULE_H / 2, ALPHA(style.text, hover ? 26 : active ? 16 : 9));
+    static const uint32_t colors[3] = {RGB(255, 95, 87), RGB(254, 188, 46), RGB(40, 200, 64)};
     for (int i = 0; i < 3; i++) {
         if (!light_shown(i))
             continue;
         int cx = x + CAPSULE_CELL / 2 + light_slot(i) * CAPSULE_CELL;
         bool on = light_enabled(w, i);
-        uint32_t g = ALPHA(style.text, !on ? 40 : active || hover ? 170 : 80);
-        if (i == hot && on && grow > 0) {
-            uint32_t fill = i == 0 ? RGB(255, 94, 98) : style.accent;
-            if (pressed_light == i && drag_win == w)
-                fill = color_shade(fill, -40);
-            struct rect cell = {cx - CAPSULE_CELL / 2 + 1, cap.y + 1, CAPSULE_CELL - 2, CAPSULE_H - 2};
-            gfx_round(c, cell, cell.h / 2, ALPHA(fill, grow * 255 / 1024));
-            g = color_mix(g | 0xff000000u, RGB(255, 255, 255), grow * 255 / 1024);
-        }
+        uint32_t fill = on && (active || hover) ? colors[i]
+                        : style.dark            ? RGB(88, 88, 92)
+                                                : RGB(208, 208, 212);
+        if (on && pressed_light == i && drag_win == w)
+            fill = color_shade(fill, -40);
+        gfx_circle(c, cx, cy, LIGHT_R, color_shade(fill, -22));
+        gfx_circle(c, cx, cy, LIGHT_R - 1, fill);
+        if (!on || !hover || grow <= 0)
+            continue;
+        uint32_t g = ALPHA(RGB(70, 20, 10), (hot >= 0 ? 190 : 150) * grow / 1024);
         if (i == 0) {
-            gfx_thick_line(c, cx - 3, cy - 3, cx + 3, cy + 3, 2, g);
-            gfx_thick_line(c, cx - 3, cy + 3, cx + 3, cy - 3, 2, g);
-        } else if (i == 1) {
-            gfx_fill(c, (struct rect){cx - 4, cy, 8, 2}, g);
-        } else {
-            for (int k = 0; k < 4; k++) {
-                gfx_fill(c, (struct rect){cx - 4, cy - 4 + k, 4 - k, 1}, g);
-                gfx_fill(c, (struct rect){cx + k + 1, cy + 3 - k, 4 - k, 1}, g);
-            }
+            gfx_thick_line(c, cx - 2, cy - 2, cx + 2, cy + 2, 1, g);
             gfx_thick_line(c, cx - 2, cy + 2, cx + 2, cy - 2, 1, g);
+        } else if (i == 1) {
+            gfx_fill(c, (struct rect){cx - 3, cy, 7, 1}, g);
+        } else {
+            for (int k = 0; k < 3; k++) {
+                gfx_fill(c, (struct rect){cx - 3, cy - 3 + k, 3 - k, 1}, g);
+                gfx_fill(c, (struct rect){cx + k + 1, cy + 2 - k, 3 - k, 1}, g);
+            }
         }
     }
 }
@@ -2293,8 +2395,11 @@ void wm_render(void)
             stat_frames++;
         stat_ms += hal_ticks_ms() - t0;
         fb_busy = true;
-        for (int k = 0; k < count; k++)
-            flush(s, list[k]);
+        if (count && zoomed(s)) /* made bigger, any change moves pixels all over the display */
+            flush(s, s->area);
+        else
+            for (int k = 0; k < count; k++)
+                flush(s, list[k]);
         gfx_parallel = false;
         fb_busy = false;
     }
@@ -2636,6 +2741,34 @@ void wm_begin_move(struct window *w)
     drag_y = mouse_y - w->frame.y;
 }
 
+/* ... or to resize it from the edges (1 right, 2 bottom, 4 left, 8 top) */
+void wm_begin_resize(struct window *w, int edges)
+{
+    if (drag != DRAG_CLIENT || drag_win != w || !(w->flags & WIN_RESIZABLE) || !edges)
+        return;
+    drag = DRAG_RESIZE;
+    drag_edges = edges;
+    drag_x = mouse_x;
+    drag_y = mouse_y;
+    drag_frame = w->frame;
+}
+
+/* a program that draws its own title bar takes the title band into its content; the window controls stay on
+ * top */
+void wm_set_fullsize(struct window *w, bool on)
+{
+    if (!w || !(w->flags & WIN_FULLSIZE) == !on)
+        return;
+    if (on)
+        w->flags |= WIN_FULLSIZE;
+    else
+        w->flags &= ~WIN_FULLSIZE;
+    w->toolbar_h = on ? TITLE_HEIGHT : 0;
+    alloc_surface(w);
+    send(w, &(struct gui_event){.type = EV_RESIZE});
+    damage_window(w);
+}
+
 static void mouse_up(unsigned button)
 {
     struct window *w = drag_win;
@@ -2761,8 +2894,15 @@ static void mouse_moved(void)
         client_event(w, EV_MOUSE_MOVE, 0, 0, 0);
 }
 
+/* Where a program keeps the pointer (ClipCursor); w == 0: anywhere */
+static struct rect pointer_clip;
+
 static void nearest_point(int *px, int *py)
 {
+    if (pointer_clip.w > 0 && pointer_clip.h > 0) {
+        *px = CLAMP(*px, pointer_clip.x, pointer_clip.x + pointer_clip.w - 1);
+        *py = CLAMP(*py, pointer_clip.y, pointer_clip.y + pointer_clip.h - 1);
+    }
     int x = *px, y = *py;
     for (int i = 0; i < screen_count; i++)
         if (rect_contains(screens[i].area, x, y))
@@ -2840,8 +2980,82 @@ static void pointer_irq(struct pointer_event *ev)
         hw_cursor_move();
 }
 
+/* Raw motion for programs that ask for it (WM_INPUT): what the mouse reported, before acceleration and the edges of
+   the screen (a tablet's absolute points give their steps); kept in a ring, numbered */
+#define RAW_RING 256
+static struct wm_raw *raw_ring; /* made at the first motion */
+static uint32_t raw_next;
+static unsigned raw_buttons;
+static int raw_abs_x = -1, raw_abs_y;
+
+static void raw_record(const struct pointer_event *ev)
+{
+    int dx = ev->dx, dy = ev->dy;
+    if (ev->absolute) {
+        int x = ev->x, y = ev->y;
+        if (!ev->placed)
+            absolute_point(ev, &x, &y);
+        dx = raw_abs_x < 0 ? 0 : x - raw_abs_x, dy = raw_abs_x < 0 ? 0 : y - raw_abs_y;
+        raw_abs_x = x, raw_abs_y = y;
+    }
+    if ((!dx && !dy && !ev->wheel && ev->buttons == raw_buttons) ||
+        (!raw_ring && !(raw_ring = kmalloc(sizeof(*raw_ring) * RAW_RING))))
+        return;
+    raw_ring[raw_next % RAW_RING] = (struct wm_raw){dx, dy, ev->wheel, ev->buttons, ev->buttons ^ raw_buttons};
+    raw_buttons = ev->buttons;
+    __atomic_store_n(&raw_next, raw_next + 1, __ATOMIC_RELEASE);
+}
+
+void wm_pointer_clip(const struct rect *r)
+{
+    pointer_clip = r ? *r : (struct rect){0};
+    if (r)
+        wm_pointer_warp(mouse_x, mouse_y);
+}
+
+bool wm_pointer_clipped(struct rect *r)
+{
+    *r = pointer_clip;
+    return pointer_clip.w > 0;
+}
+
+/* SetCursorPos: the pointer jumps; no raw motion (a game recentring the cursor must not see its own jump) */
+void wm_pointer_warp(int x, int y)
+{
+    int old_x = mouse_x, old_y = mouse_y;
+    clamp_mouse(x, y);
+    if (old_x == mouse_x && old_y == mouse_y)
+        return;
+    hw_x = mouse_x;
+    hw_y = mouse_y;
+    hw_cursor_refresh();
+    mouse_moved();
+}
+
+/* SendInput's mouse: motion and buttons a program made, recorded as if the mouse had reported them */
+void wm_raw_inject(int dx, int dy, int wheel, unsigned press, unsigned release)
+{
+    struct pointer_event ev = {.dx = dx, .dy = dy, .wheel = wheel, .buttons = (raw_buttons | press) & ~release};
+    raw_record(&ev);
+}
+
+uint32_t wm_raw_count(void)
+{
+    return __atomic_load_n(&raw_next, __ATOMIC_ACQUIRE);
+}
+
+bool wm_raw_get(uint32_t seq, struct wm_raw *out)
+{
+    uint32_t n = wm_raw_count();
+    if (seq >= n || n - seq > RAW_RING || !raw_ring)
+        return false;
+    *out = raw_ring[seq % RAW_RING];
+    return true;
+}
+
 void wm_pointer(const struct pointer_event *ev)
 {
+    raw_record(ev);
     int old_x = mouse_x, old_y = mouse_y;
     if (ev->placed) {
         clamp_mouse(ev->x, ev->y);
@@ -2863,6 +3077,8 @@ void wm_pointer(const struct pointer_event *ev)
             hw_y = mouse_y;
             hw_cursor_refresh();
         }
+        if (zoom > 100) /* the zoomed part follows the pointer */
+            wm_damage_all();
         mouse_moved();
     }
     unsigned buttons = ev->buttons;
@@ -2982,6 +3198,14 @@ struct window *wm_top_popup(void)
 void wm_set_cursor_visible(bool on)
 {
     cursor_visible = on;
+    hw_cursor_refresh();
+}
+
+void wm_pointer_hide(bool hide)
+{
+    if (cursor_app_hidden == hide)
+        return;
+    cursor_app_hidden = hide;
     hw_cursor_refresh();
 }
 
@@ -3117,6 +3341,7 @@ bool wm_start(const struct framebuffer *fbs, const struct rect *origins, int cou
     hw_x = mouse_x;
     hw_y = mouse_y;
     hw_drawn = (struct rect){0, 0, 0, 0};
+    hw_kind = -1, hw_none = false;
     hw_live = true;
     hw_dirty = true;
     hal_pointer_hook(pointer_irq);
@@ -3129,6 +3354,9 @@ static void hw_cursor_off(void)
     uint32_t flags = hal_irq_save();
     hw_live = false;
     hw_drawn = (struct rect){0, 0, 0, 0};
+    if (hw_kind >= 0 && screen_count)
+        hal_cursor_move(&screens[0].fb, 0, 0, false);
+    hw_kind = -1;
     hal_irq_restore(flags);
 }
 

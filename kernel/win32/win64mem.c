@@ -1,4 +1,5 @@
 #include <synth/heap.h>
+#include <synth/log.h>
 #include <synth/string.h>
 #include <synth/vmm.h>
 
@@ -87,11 +88,19 @@ static uint32_t shadow(const struct hregion *r, uint64_t a)
     return s ? hm->arena + (uint32_t)(s - 1) * SLOT + (uint32_t)(a & (SLOT - 1)) : 0;
 }
 
+/* an address above 4 GB outside every region keeps its low 32 bits; logged, as a built-in using it may reach
+   memory that is not the program's */
 void *w64_high_ptr(uint64_t v)
 {
     struct hregion *r = region_at(v);
     uint32_t low = r ? shadow(r, v) : 0;
-    return (void *)(uintptr_t)(low ? low : (uint32_t)v);
+    if (!low) {
+        static uint32_t reported;
+        if (reported++ < 8)
+            klog("win64: a built-in was passed %llx, which is not mapped", (unsigned long long)v);
+        return (void *)(uintptr_t)(uint32_t)v;
+    }
+    return (void *)(uintptr_t)low;
 }
 
 uint64_t w64_high_back(uint64_t v)

@@ -33,6 +33,15 @@ _start:
 begin:
     cli
     mov ebp, eax
+    ; the UEFI loader puts the pack where the firmware had memory and says where (BOOT_PACK, pack_addr)
+    cmp eax, 0x5359424f
+    jne .own_pack
+    test dword [ebx + 24], 0x40
+    jz .own_pack
+    mov edi, [ebx + 172]
+    mov [boot_pack_addr], edi
+    jmp .moved
+.own_pack:
     ; the pack goes right behind the kernel's bss, 2 MiB aligned
     mov edi, PHYS(__bss_end) + 0x1fffff
     and edi, ~0x1fffff

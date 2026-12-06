@@ -1,10 +1,10 @@
-#include <synth/hal.h>
 #include <synth/bundle.h>
 #include <synth/codepage.h>
 #include <synth/config.h>
 #include <synth/console.h>
 #include <synth/error.h>
 #include <synth/fmt.h>
+#include <synth/hal.h>
 #include <synth/heap.h>
 #include <synth/http.h>
 #include <synth/net.h>
@@ -23,6 +23,8 @@
 #include <synth/module.h>
 
 #include <synth/vpn.h>
+#include <synth/wifi.h>
+#include <synth/block.h>
 
 #include "../internal.h"
 
@@ -82,6 +84,7 @@ enum pane {
     P_TERMINAL,
     P_SCREENSHOT,
     P_AI,
+    P_BATTERY,
     P_COUNT,
 };
 
@@ -103,6 +106,7 @@ static void pane_apps(struct page *p);
 static void pane_terminal(struct page *p);
 static void pane_screenshot(struct page *p);
 static void pane_ai(struct page *p);
+static void pane_battery(struct page *p);
 static void pane_about(struct page *p);
 static void pane_storage(struct page *p);
 static void pane_datetime(struct page *p);
@@ -142,6 +146,7 @@ static const struct {
     {"Terminal", "terminal", SYM_TERMINAL, RGB(60, 60, 64), 4, P_APPS, pane_terminal},
     {"Screenshot", "screenshot", SYM_SCREENSHOT, RGB(142, 142, 148), 4, P_APPS, pane_screenshot},
     {"AI", "ai", SYM_SPARKLE, RGB(124, 92, 236), 2, -1, pane_ai},
+    {"Battery & Power", "battery", SYM_BATTERY, RGB(52, 199, 89), 2, -1, pane_battery},
 };
 
 static const char *const wall_names[WALLS] = {"From the look", "Mono", "Halo", "Sunrise", "Earthset", "Aurora",
@@ -706,6 +711,88 @@ static void vpn_section(struct page *p)
            "IPv6 outside it stops when it takes all traffic.");
 }
 
+#ifdef __x86_64__
+/* Wi-Fi: on and off, the networks around, joining one (a password asked for in a dialog), the remembered ones */
+static char wifi_target[33];
+static bool wifi_looked;
+
+static void wifi_password(struct window *owner, const char *value)
+{
+    UNUSED(owner);
+    if (!value || !wifi_target[0])
+        return;
+    int err = wifi_connect(wifi_target, value);
+    if (err == E_RANGE)
+        gui_notify("Wi-Fi", "A WPA2 password has 8 to 63 characters.");
+    else if (err)
+        gui_notify("Wi-Fi", "Wi-Fi cannot join networks right now.");
+}
+
+static void wifi_section(struct page *p)
+{
+    struct wifi_status st;
+    wifi_get_status(&st);
+    if (st.state == WIFI_NONE)
+        return;
+    section(p, "Wi-Fi");
+    toggle_setting(p, "Wi-Fi", NULL, "wifi");
+    if (st.state == WIFI_OFF) {
+        end(p, "Wi-Fi is off; Ethernet and the VPN still work.");
+        return;
+    }
+    char text[128];
+    if (st.state == WIFI_CONNECTED)
+        ksnprintf(text, sizeof(text), "Connected to %s", st.ssid);
+    else if (st.state == WIFI_JOINING || st.state == WIFI_HANDSHAKE)
+        ksnprintf(text, sizeof(text), "Joining %s...", st.ssid);
+    else if (st.state == WIFI_SCANNING)
+        ksnprintf(text, sizeof(text), "Looking for networks...");
+    else
+        ksnprintf(text, sizeof(text), "%s", st.error[0] ? st.error : "Not connected");
+    info(p, "Status", text);
+    if (st.state == WIFI_CONNECTED && button(p, "Leave this network", "It is not joined again by itself until you "
+                                                                        "join it here", "Disconnect"))
+        wifi_disconnect();
+    struct wifi_network nets[16];
+    int n = wifi_results(nets, 16);
+    if (!n && !wifi_looked && st.state == WIFI_IDLE && !p->measure) {
+        wifi_looked = true;
+        wifi_scan_start();
+    }
+    for (int i = 0; i < n; i++) {
+        const struct wifi_network *w = &nets[i];
+        static const char *const kinds[] = {"Open", "WPA2", "WPA3 only (not supported yet)",
+                                            "WEP, WPA or Enterprise (not supported)"};
+        char desc[96];
+        ksnprintf(desc, sizeof(desc), "%s · %d dBm · channel %d%s", kinds[w->security], w->rssi, w->channel,
+                  w->known ? " · remembered" : "");
+        bool here = st.state >= WIFI_JOINING && !strcmp(st.ssid, w->ssid);
+        if (here || (w->security != WIFI_OPEN && w->security != WIFI_WPA2)) {
+            info(p, w->ssid, here ? (st.state == WIFI_CONNECTED ? "Connected" : "Joining...") : desc);
+            continue;
+        }
+        if (!button(p, w->ssid, desc, "Join"))
+            continue;
+        if (w->security == WIFI_OPEN || w->known) {
+            wifi_connect(w->ssid, NULL);
+        } else {
+            static char label[96];
+            str_copy(wifi_target, w->ssid, sizeof(wifi_target));
+            ksnprintf(label, sizeof(label), "The password of %s:", w->ssid);
+            ui_prompt_secret(p->ui->win, "Join Wi-Fi Network", label, wifi_password);
+        }
+    }
+    if (button(p, "Look for networks again", NULL, "Scan"))
+        wifi_scan_start();
+    char known[8][33];
+    int k = wifi_known(known, 8);
+    for (int i = 0; i < k; i++)
+        if (button(p, known[i], "Remembered: joined by itself when in range", "Forget"))
+            wifi_forget(known[i]);
+    end(p, "Joins WPA2-Personal and open networks; WPA3-only, WEP, WPA and Enterprise networks are not supported yet.");
+}
+#endif
+
 static void pane_network(struct page *p)
 {
     if (!net_interface_count()) {
@@ -729,8 +816,10 @@ static void pane_network(struct page *p)
         struct netdev *d = ifc->dev;
         bool link_up = !d->link || d->link(d);
         char title[48];
-        ksnprintf(title, sizeof(title), "Ethernet %d", i + 1);
-        const char *status = !link_up ? "Cable unplugged" : ifc->configured ? "Connected" : "Getting an address";
+        ksnprintf(title, sizeof(title), d->wireless ? "Wi-Fi" : "Ethernet %d", i + 1);
+        const char *status = !link_up            ? (d->wireless ? "Not connected" : "Cable unplugged")
+                             : ifc->configured ? "Connected"
+                                               : "Getting an address";
         struct rect r = row(p, title, status, 60, 0);
         if (!p->measure && p->ui->c) {
             uint32_t dot = ifc->configured && link_up ? RGB(52, 199, 89)
@@ -744,12 +833,16 @@ static void pane_network(struct page *p)
         }
     }
     end(p, NULL);
+#ifdef __x86_64__
+    wifi_section(p);
+#endif
     vpn_section(p);
     for (int i = 0; i < net_interface_count(); i++) {
         struct net_iface *ifc = net_interface(i);
         struct netdev *d = ifc->dev;
         char title[48], ip[16], mask[16], gw[16], dns[16], mac[24];
-        ksnprintf(title, sizeof(title), net_interface_count() > 1 ? "Ethernet %d" : "TCP/IP", i + 1);
+        const char *kind = d->wireless ? "Wi-Fi TCP/IP" : net_interface_count() > 1 ? "Ethernet %d" : "TCP/IP";
+        ksnprintf(title, sizeof(title), kind, i + 1);
         net_format_ip(ifc->ip, ip, sizeof(ip));
         net_format_ip(ifc->mask, mask, sizeof(mask));
         net_format_ip(ifc->gateway, gw, sizeof(gw));
@@ -795,7 +888,19 @@ static void pane_sound(struct page *p)
     toggle_setting(p, "Mute", NULL, "mute");
     const char *dev = hal_audio_name();
     info(p, "Output device", dev && *dev ? dev : "Built-in sound");
-    end(p, "Music, Video and the built-in songs play through Intel HD Audio or AC'97.");
+    end(p, "Sound plays through a USB headset or speaker while one is plugged in, else through Intel HD Audio or "
+           "AC'97.");
+    section(p, "Input");
+    static const char *const in_labels[] = {"Automatic", "Built-in", "USB"};
+    static const char *const in_values[] = {"auto", "builtin", "usb"};
+    choice(p, "Microphone", NULL, "micinput", in_labels, in_values, 3, 260);
+    const char *builtin = NULL, *usb = NULL;
+    bool has_builtin = hal_audio_input_present(HAL_INPUT_BUILTIN, &builtin);
+    bool has_usb = hal_audio_input_present(HAL_INPUT_USB, &usb);
+    info(p, "Built-in microphone", has_builtin ? (builtin && *builtin ? builtin : "Ready") : "None found");
+    info(p, "USB microphone", has_usb ? (usb && *usb ? usb : "Ready") : "None plugged in");
+    end(p, "Automatic records from a USB microphone or headset while one is plugged in, else from the built-in one. "
+           "Hey Synth and the assistant record from the microphone chosen here.");
     section(p, "Focus");
     toggle_setting(p, "Do Not Disturb", "Banners stay hidden; they still land in Notification Center", "dnd");
     end(p, "Control Center and the moon in the menu bar turn it on and off too.");
@@ -1087,13 +1192,22 @@ static void pane_datetime(struct page *p)
 
 /* ---- Appearance */
 
-/* Wallpaper previews stay painted between openings of the window. */
-static struct canvas thumbs[WALLS], look_thumbs[8];
+/* Wallpaper previews stay painted between openings of the window, on the heap: the kernel image has little room */
+static struct canvas *thumbs, *look_thumbs;
 static bool thumbs_dark;
 static const struct gui_look *thumbs_look;
 
+static bool thumbs_ready(void)
+{
+    if (!thumbs && (thumbs = kzalloc(sizeof(*thumbs) * (WALLS + 8))))
+        look_thumbs = thumbs + WALLS;
+    return thumbs;
+}
+
 static void make_look_thumbs(struct settings *s)
 {
+    if (!thumbs_ready())
+        return;
     for (int i = 0; i < look_count() && i < 8; i++) {
         if (look_thumbs[i].px || !canvas_alloc(&look_thumbs[i], LOOK_W, LOOK_H))
             continue;
@@ -1147,7 +1261,7 @@ static void pane_appearance(struct page *p)
             const struct gui_look *l = look_get(i);
             struct rect t = {x0 + i * (LOOK_W + gap), r.y + 14, LOOK_W, LOOK_H};
             bool sel = l == look_current();
-            if (p->ui->c && look_thumbs[i].px) {
+            if (p->ui->c && look_thumbs && look_thumbs[i].px) {
                 gfx_blit_round(p->ui->c, t, &look_thumbs[i], 10, false);
                 draw_layout(p->ui->c, t, l);
                 gfx_round_frame(p->ui->c, t, 10, ALPHA(0, 30));
@@ -1195,6 +1309,10 @@ static void pane_appearance(struct page *p)
             }
         }
     }
+    static const char *const shapes[] = {"Squircle", "Rounded", "Circle", "Square", "Leaf"};
+    static const char *const shape_values[] = {"squircle", "rounded", "circle", "square", "leaf"};
+    choice(p, "Icon shape", "Of every app icon: the Dock, Launchpad, menus and notifications", "iconshape", shapes,
+           shape_values, 5, 400);
     end(p, NULL);
     section(p, "Glass");
     static const char *const glass[] = {"Liquid Glass", "Frosted"};
@@ -1234,6 +1352,21 @@ static void pane_access(struct page *p)
     header(p, SYM_ACCESS, panes[P_ACCESS].color, "Accessibility",
            "Make SynthOS calmer and easier to read and to use with the keyboard and the mouse.");
     section(p, "Vision");
+    bool narrator = gui_narrator_on;
+    if (toggle(p, "Narrator", "A voice reads the window and control in front, what you type and notifications. "
+                              "Ctrl+Win+Enter turns it on or off; Tab moves between controls", &narrator))
+        apply("narrator", narrator ? "on" : "off");
+    int zoom = wm_zoom() / 100;
+    if (slider(p, "Zoom", "Make the screen bigger around the pointer: Win+Plus and Win+Minus, Win+Esc to stop",
+               &zoom, 1, 8, "Off", "8x")) {
+        char v[8];
+        ksnprintf(v, sizeof(v), "%d", zoom * 100);
+        apply("zoom", v);
+    }
+    bool contrast = is_on("highcontrast");
+    if (toggle(p, "High contrast", "Black, white and yellow everywhere, nothing see-through (Alt+Shift+PrtScn)",
+               &contrast))
+        apply("highcontrast", contrast ? "on" : "off");
     bool still = !is_on("animations");
     if (toggle(p, "Reduce motion", "Windows, menus and the Dock appear without moving", &still))
         apply("animations", still ? "off" : "on");
@@ -1254,6 +1387,13 @@ static void pane_access(struct page *p)
            340);
     end(p, NULL);
     section(p, "Motor");
+    bool sticky = hal_sticky_keys(-1) >> 8 & 1;
+    if (toggle(p, "Sticky Keys", "Shift, Ctrl and Alt pressed on their own hold for the next key; twice, they lock. "
+                                 "Shift five times turns this on or off", &sticky))
+        apply("stickykeys", sticky ? "on" : "off");
+    if (button(p, "On-screen keyboard", "Type with the mouse or a touch screen into the window you were in",
+               "Open"))
+        gui_app_launch(gui_app_find("Keyboard"), NULL);
     if (link(p, panes[P_MOUSE].sym, panes[P_MOUSE].color, "Pointer speed and buttons", "Mouse"))
         go(s, P_MOUSE);
     if (link(p, panes[P_KEYBOARD].sym, panes[P_KEYBOARD].color, "Key repeat and shortcuts", "Keyboard"))
@@ -1333,10 +1473,8 @@ static void pane_dock(struct page *p)
         look_reset();
     end(p, NULL);
     section(p, "Dock Effects");
-    toggle_setting(p, "Glass takes the icons' colors", "Each icon pours its color into the glass under it",
+    toggle_setting(p, "Icon colors under the icons", "Each icon pours its color into the glass under it",
                    "dockhalo");
-    toggle_setting(p, "Glowing icons", "A soft glow of each icon's color behind it, brighter under the pointer",
-                   "dockglow");
     toggle_setting(p, "Light follows the pointer", "A light moves along the glass with the pointer", "dockspot");
     static const char *const fx[] = {"Subtle", "Normal", "Vivid"};
     static const char *const fx_values[] = {"subtle", "normal", "vivid"};
@@ -1498,6 +1636,8 @@ static void pane_displays(struct page *p)
 
 static void make_thumbs(struct settings *s)
 {
+    if (!thumbs_ready())
+        return;
     if (thumbs[0].px && thumbs_dark == style.dark && thumbs_look == look_current())
         return;
     for (int i = 0; i < WALLS; i++) {
@@ -1547,7 +1687,7 @@ static void wallpaper_sections(struct page *p)
             struct rect t = {x0 + (i % cols) * (THUMB_W + 16), r.y + 16 + (i / cols) * (THUMB_H + 34), THUMB_W,
                              THUMB_H};
             bool sel = !strcmp(value, wall_values[i]);
-            if (p->ui->c && thumbs[i].px) {
+            if (p->ui->c && thumbs && thumbs[i].px) {
                 gfx_blit_round(p->ui->c, t, &thumbs[i], 8, false);
                 gfx_round_frame(p->ui->c, t, 8, ALPHA(0, 30));
                 if (sel)
@@ -1610,6 +1750,66 @@ static void pane_lock(struct page *p)
     end(p, NULL);
 }
 
+/* the batteries, Low Power Mode, and what the power button, the lid and sleep do */
+static void pane_battery(struct page *p)
+{
+    struct battery_info b[2];
+    int n = hal_batteries(b, 2), ac = hal_ac_online();
+    char text[96];
+    section(p, "Battery");
+    for (int i = 0; i < n; i++) {
+        if (b[i].minutes >= 0)
+            ksnprintf(text, sizeof(text), "%d%%, %s, %d:%02d %s", b[i].percent,
+                      b[i].charging ? "charging" : b[i].discharging ? "on battery" : "not charging",
+                      b[i].minutes / 60, b[i].minutes % 60, b[i].charging ? "until full" : "remaining");
+        else
+            ksnprintf(text, sizeof(text), "%d%%, %s", b[i].percent,
+                      b[i].charging ? "charging" : b[i].discharging ? "on battery" : "not charging");
+        row(p, b[i].model[0] ? b[i].model : b[i].name, text, 0, 0);
+        if (b[i].design) {
+            ksnprintf(text, sizeof(text), "%u%% of its capacity when new",
+                      (unsigned)((uint64_t)b[i].full * 100 / b[i].design));
+            if (b[i].cycles)
+                ksnprintf(text + strlen(text), sizeof(text) - strlen(text), ", %u charge cycles",
+                          (unsigned)b[i].cycles);
+            row(p, "Battery health", text, 0, 0);
+        }
+    }
+    if (!n)
+        row(p, "No battery", "This computer runs from the mains", 0, 0);
+    if (ac >= 0)
+        row(p, "Power source", ac ? "Power adapter" : "Battery", 0, 0);
+    end(p, NULL);
+    section(p, NULL);
+    static const char *const lows[] = {"Never", "Always", "Only on Battery"};
+    static const char *const low_values[] = {"off", "on", "battery"};
+    choice(p, "Low Power Mode", "Fewer frames while things move and a dimmer screen", "lowpower", lows, low_values, 3,
+           340);
+    end(p, NULL);
+    section(p, "Buttons and Lid");
+    static const char *const buttons[] = {"Ask", "Shut down", "Sleep", "Do nothing"};
+    static const char *const button_values[] = {"ask", "shutdown", "sleep", "nothing"};
+    popup(p, "Power button", NULL, "powerbutton", buttons, button_values, 4);
+    static const char *const lids[] = {"Lock and turn off the screen", "Sleep", "Do nothing"};
+    static const char *const lid_values[] = {"lock", "sleep", "nothing"};
+    popup(p, "Closing the lid", NULL, "lidclose", lids, lid_values, 3);
+    end(p, NULL);
+    section(p, NULL);
+    char why[96];
+    bool s3 = hal_can_suspend(why, sizeof(why));
+    if (!s3)
+        ksnprintf(text, sizeof(text), "Only the screen turns off: %s", why);
+    if (button(p, "Sleep", s3 ? "Suspend to RAM (S3): wakes on a key, the power button or the lid" : text, "Sleep")) {
+        p->ui->win = NULL;
+        gui_sleep();
+    }
+    end(p, NULL);
+}
+
+#ifdef __x86_64__
+static void vault_section(struct page *p);
+#endif
+
 static void pane_privacy(struct page *p)
 {
     struct settings *s = p->s;
@@ -1635,12 +1835,69 @@ static void pane_privacy(struct page *p)
     if (link(p, panes[P_USERS].sym, panes[P_USERS].color, "Passwords", NULL))
         go(s, P_USERS);
     end(p, NULL);
+#ifdef __x86_64__
+    vault_section(p);
+#endif
 }
 
 static struct settings *dialog_settings(struct window *w)
 {
     return wm_window_alive(w) ? w->data : NULL;
 }
+
+#ifdef __x86_64__
+#define VAULT_MB 64
+
+static void done_vault_unlock(struct window *w, const char *value)
+{
+    if (!dialog_settings(w) || !*value)
+        return;
+    int err = vault_open(value);
+    if (err)
+        gui_message("The vault stays locked", err == E_PERM ? "The password is wrong." : err_str(err));
+    wm_invalidate(w);
+}
+
+static void done_vault_create(struct window *w, const char *value)
+{
+    if (!dialog_settings(w) || !*value)
+        return;
+    char recovery[48], text[256];
+    int err = vault_make(VAULT_MB, value, recovery);
+    if (err) {
+        gui_message("The vault was not created", err == E_RANGE ? "The password needs at least 4 characters."
+                                                 : err == E_NOSPC ? "There is not enough room in your home folder."
+                                                                  : err_str(err));
+    } else {
+        ksnprintf(text, sizeof(text), "Write this recovery key down and keep it apart from the computer. It opens "
+                  "the vault when the password is forgotten (vault unlock --recovery KEY):\n\n%s", recovery);
+        gui_message("Vault created", text);
+    }
+    wm_invalidate(w);
+}
+
+/* the encrypted folder /home/Vault (kernel/fs/crypt.c) */
+static void vault_section(struct page *p)
+{
+    section(p, "Vault");
+    int state = vault_state();
+    if (state < 0) {
+        if (button(p, "Encrypted folder", "A 64 MB folder at /home/Vault that opens only with its password",
+                   "Create..."))
+            ui_prompt_secret(p->ui->win, "Create Vault", "Choose a password for the vault (at least 4 characters):",
+                             done_vault_create);
+    } else if (state == 0) {
+        if (button(p, "Vault", "Locked: its files are encrypted", "Unlock..."))
+            ui_prompt_secret(p->ui->win, "Unlock Vault", "The password of the vault:", done_vault_unlock);
+    } else if (button(p, "Vault", "Unlocked at /home/Vault", "Lock")) {
+        int err = vault_close();
+        if (err)
+            gui_message("The vault stays unlocked",
+                        err == E_BUSY ? "A file in it is still open; close it first." : err_str(err));
+    }
+    end(p, "Files in the vault are encrypted with AES-256-XTS. Disks and partitions: crypt in the terminal.");
+}
+#endif
 
 static void done_password(struct window *w, const char *value)
 {
@@ -1786,10 +2043,13 @@ static void pane_devices(struct page *p)
     section(p, "Sound");
     const char *dev = hal_audio_name();
     info(p, "Speakers and headphones", dev && *dev ? dev : "None found");
-    info(p, "Microphone", "Recording is not supported yet");
+    bool recording = false, mic = hal_audio_record_present(&recording);
+    info(p, "Microphone", !mic ? "None found (recording works with Intel HD Audio and USB microphones)"
+                          : recording ? "In use now" : "Ready");
     if (link(p, panes[P_SOUND].sym, panes[P_SOUND].color, "Volume and alerts", "Sound & Notifications"))
         go(s, P_SOUND);
-    end(p, "Sound plays through Intel HD Audio (Realtek and other codecs) and AC'97.");
+    end(p, "Sound plays through Intel HD Audio (Realtek and other codecs), AC'97 and USB audio; the microphone "
+           "records through Intel HD Audio or USB.");
     section(p, "Displays");
     for (int i = 0; i < wm_screen_count(); i++) {
         struct rect a = wm_screen_rect(i);
@@ -2201,7 +2461,9 @@ static void login_file(void *ctx, const char *path)
 /* What opens after login: apps from a menu, files from the open panel; no typing. */
 static void login_items(struct page *p)
 {
-    static char items[AUTOSTART_MAX][AUTOSTART_LEN];
+    static char (*items)[AUTOSTART_LEN]; /* from the heap: the 32-bit kernel's image has no room */
+    if (!items && !(items = kmalloc(sizeof(*items) * AUTOSTART_MAX)))
+        return;
     int n = autostart_items(items, AUTOSTART_MAX);
     section(p, "Open at Login");
     if (!n)

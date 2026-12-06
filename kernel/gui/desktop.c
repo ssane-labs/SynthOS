@@ -1,4 +1,5 @@
 #include <synth/versions.h>
+#include <synth/power.h>
 #include <synth/module.h>
 #include <synth/log.h>
 #include <synth/config.h>
@@ -49,6 +50,7 @@ static char wallpaper_setting[PATH_MAX_LEN] = "auto";
 static char appearance_setting[10] = "auto";
 static char accent_setting[12] = "auto";
 static char glass_setting[10] = "liquid";
+static bool high_contrast; /* Accessibility: black, white and yellow, nothing see-through */
 static bool autostart = true;
 static int last_minute = -1;
 static uint64_t last_scan;
@@ -63,7 +65,7 @@ struct desktop_icon {
     bool selected;
 };
 
-static struct volume known_volumes[8];
+static struct volume *known_volumes; /* 8, on the heap: the kernel image has little room */
 static int known_count = -1;
 
 static struct desktop_icon *icons; /* MAX_ICONS of them, from the heap: the 32-bit kernel image is full */
@@ -301,6 +303,25 @@ void gui_style_refresh(void)
     style.button = style.control;
     style.button_hover = style.control_pressed;
     style.accent2 = color_mix(accent, dark ? 0xff000000u : 0xffffffffu, 60);
+    if (high_contrast) { /* as Windows' Contrast themes: every line and letter stands out, colour is not needed */
+        uint32_t black = RGB(0, 0, 0), white = RGB(255, 255, 255), yellow = RGB(255, 230, 0);
+        style.dark = true;
+        style.glass = GLASS_SOLID;
+        style.window = style.content = style.sidebar = style.titlebar = style.titlebar_inactive = black;
+        style.field = style.zebra = style.group = style.menu = style.desktop = style.panel = black;
+        style.control = style.button = RGB(0, 0, 0);
+        style.control_pressed = style.button_hover = RGB(60, 60, 0);
+        style.text = style.secondary = style.muted = white;
+        style.tertiary = RGB(200, 200, 200);
+        style.separator = style.border = style.control_border = style.field_border = white;
+        style.hover = ALPHA(yellow, 60);
+        style.accent = style.selection = style.accent2 = yellow;
+        style.accent_text = black;
+        style.selection_inactive = RGB(90, 90, 90);
+        style.error = RGB(255, 96, 96);
+        style.ok = RGB(64, 255, 128);
+        style.warning = yellow;
+    }
     const char *console = theme_current()->name;
     if (!strcmp(console, "mirage") || !strcmp(console, "mirage-light")) {
         const char *want = dark ? "mirage" : "mirage-light";
@@ -317,6 +338,10 @@ void gui_wallpaper_refresh(void)
             canvas_free(&wallpapers[i]);
         if (!wallpapers[i].px && !canvas_alloc(&wallpapers[i], a.w, a.h))
             continue;
+        if (high_contrast) {
+            gfx_clear(&wallpapers[i], (struct rect){0, 0, a.w, a.h}, RGB(0, 0, 0));
+            continue;
+        }
         wallpaper_paint(&wallpapers[i], strcmp(wallpaper_setting, "auto") ? wallpaper_setting : look_current()->wallpaper,
                         style.dark);
     }
@@ -434,8 +459,10 @@ static void scan_desktop(void)
                 gui_notify(volumes[i].label, "The drive is connected and ready to use.");
         }
     }
-    memcpy(known_volumes, volumes, sizeof(volumes[0]) * (size_t)volume_count);
-    known_count = volume_count;
+    if (known_volumes || (known_volumes = kmalloc(sizeof(volumes)))) {
+        memcpy(known_volumes, volumes, sizeof(volumes[0]) * (size_t)volume_count);
+        known_count = volume_count;
+    }
     struct vdir d;
     if (vfs_opendir(dir, &d) == 0) {
         struct vfs_dirent ent;
@@ -736,13 +763,15 @@ void desktop_paint(struct canvas *c, int screen, struct rect area)
 static struct program_icon {
     char path[PATH_MAX_LEN];
     struct image img;
-} program_icons[PROGRAM_ICONS];
+} *program_icons; /* PROGRAM_ICONS of them, on the heap: the kernel image has little room */
 static int program_icon_next;
 
 static const struct image *program_icon(const char *path)
 {
     const char *ext = path_ext(path);
     if (!ext || (str_casecmp(ext, ".exe") && str_casecmp(ext, ".lnk")))
+        return NULL;
+    if (!program_icons && !(program_icons = kzalloc(sizeof(*program_icons) * PROGRAM_ICONS)))
         return NULL;
     for (int i = 0; i < PROGRAM_ICONS; i++)
         if (!strcmp(program_icons[i].path, path))
@@ -1257,7 +1286,10 @@ static bool start_program(const char *path, char *args, const char *dir)
         str_copy(cwd, dir, sizeof(cwd));
     else
         path_dirname(path, cwd, sizeof(cwd));
-    return session && w32_start(session, path, argc, argv, cwd) == 0;
+    int rc = session ? w32_start(session, path, argc, argv, cwd) : E_BUSY;
+    if (rc)
+        klog("desktop: %s did not start (%d)", path, rc);
+    return rc == 0;
 }
 
 /* a program the desktop talks to through its standard input and output (a browser engine) */
@@ -1399,12 +1431,14 @@ bool gui_open_url(const char *url)
 
 /* Windows programs ask for files and links to be opened while they run; the desktop does it between frames */
 #define OPEN_QUEUE 4
-static char open_queue[OPEN_QUEUE][512];
+static char (*open_queue)[512]; /* from the heap: the 32-bit kernel's image has no room */
 static int open_count;
 
 #if CONFIG_WIN32
 static void queue_open(const char *target)
 {
+    if (!open_queue && !(open_queue = kmalloc(sizeof(*open_queue) * OPEN_QUEUE)))
+        return;
     if (open_count < OPEN_QUEUE)
         str_copy(open_queue[open_count++], target, sizeof(open_queue[0]));
 }
@@ -1645,6 +1679,8 @@ void gui_notify(const char *title, const char *text)
         notify_record(title, text);
     if (do_not_disturb)
         return;
+    if (gui_narrator_on && gui_narrator_hooks)
+        gui_narrator_hooks->notify(title, text);
     struct note *n = kzalloc(sizeof(*n));
     if (!n)
         return;
@@ -1713,6 +1749,9 @@ static bool terminal_at_start;
 enum { KEYS_BOTH, KEYS_WINDOWS, KEYS_MAC };
 static int key_set = KEYS_BOTH;
 
+static void narrator_toggle(void);
+static void zoom_step(int step);
+
 static bool windows_keys(void)
 {
     return key_set != KEYS_MAC;
@@ -1738,6 +1777,7 @@ static bool win_key(int key)
     case 'a': control_center_toggle(s.x + s.w - 8); return true;
     case 'n': notification_center_toggle(); return true;
     case 'v': gui_clipboard_history_show(); return true;
+    case 'h': assistant_dictate(); return true;
     case 'c': assistant_toggle(); return true;
     case 'm': desktop_show_toggle(); return true;
     case 's':
@@ -1756,6 +1796,24 @@ static void cmd_key(int key)
     struct window *f = wm_focused();
     int base = KEY_BASE(key);
     int mods = key & KEY_MOD_MASK & ~KEY_MOD_SUPER;
+    if ((base == KEY_ENTER && (mods & KEY_MOD_CTRL)) || base == KEY_F5) { /* Ctrl+Win+Enter (Narrator), Cmd+F5 */
+        narrator_toggle();
+        return;
+    }
+    /* Zoom: Win+Plus / Win+Minus / Win+Esc as Windows' Magnifier; Option+Cmd+= / - / 8 as on a Mac */
+    bool zoom_keys = windows_keys() || (mods & KEY_MOD_ALT);
+    if (zoom_keys && (base == '=' || base == '+')) {
+        zoom_step(100);
+        return;
+    }
+    if (zoom_keys && (base == '-' || base == '_')) {
+        zoom_step(-100);
+        return;
+    }
+    if ((base == KEY_ESC && wm_zoom() > 100) || ((mods & KEY_MOD_ALT) && base == '8')) {
+        zoom_step(wm_zoom() > 100 ? 0 : 100);
+        return;
+    }
     if (key_set == KEYS_WINDOWS) {
         if (base == KEY_LEFT || base == KEY_RIGHT || base == KEY_UP || base == KEY_DOWN) {
             if (mods & KEY_MOD_CTRL)
@@ -1822,6 +1880,10 @@ static void cmd_key(int key)
         screenshot_start(SHOT_PANEL);
         return;
     }
+    if (base == 'T') { /* Super+Shift+T: the text in an area, as PowerToys' Text Extractor */
+        screenshot_start(SHOT_TEXT);
+        return;
+    }
     if ((key & KEY_MOD_CTRL) && (base == KEY_LEFT || base == KEY_RIGHT)) {
         wm_space_switch(wm_space_current() + (base == KEY_RIGHT ? 1 : -1));
         return;
@@ -1860,6 +1922,10 @@ static void cmd_key(int key)
         gui_clipboard_history_show();
         return;
     }
+    if (key_set == KEYS_BOTH && base == 'h') { /* Win+H: dictation, as on Windows */
+        assistant_dictate();
+        return;
+    }
     if ((base >= 'a' && base <= 'z') || (base >= 'A' && base <= 'Z')) {
         wm_key(KEY_CTRL(base) | (mods & KEY_MOD_SHIFT));
         return;
@@ -1867,8 +1933,64 @@ static void cmd_key(int key)
     wm_key(base | mods);
 }
 
+/* the power and sleep buttons and the lid (ACPI), as the "powerbutton" and "lidclose" settings say */
+static bool power_key(int key)
+{
+    switch (key) {
+    case KEY_POWER:
+        if (power_button_action() == POWER_SHUTDOWN)
+            gui_quit(QUIT_POWEROFF);
+        else if (power_button_action() == POWER_ASK)
+            shell_power_menu(false);
+        else if (power_button_action() == POWER_SLEEP)
+            gui_sleep();
+        return true;
+    case KEY_SLEEP:
+        gui_sleep();
+        return true;
+    case KEY_LID_CLOSE:
+        if (power_lid_action() == LID_SLEEP) {
+            gui_sleep();
+        } else if (power_lid_action() == LID_LOCK) {
+            if (user_current()->has_password && !gui_locked())
+                gui_lock();
+            display_screen(false);
+        }
+        return true;
+    case KEY_LID_OPEN:
+        display_screen(true);
+        last_input = hal_ticks_ms();
+        return true;
+    case KEY_SWIPE_LEFT: /* the fingers go left: the space to the right comes in, as on macOS */
+    case KEY_SWIPE_RIGHT:
+        if (!gui_locked())
+            wm_space_switch(wm_space_current() + (key == KEY_SWIPE_LEFT ? 1 : -1));
+        return true;
+    case KEY_SWIPE_UP:
+        if (!gui_locked())
+            mission_toggle();
+        return true;
+    case KEY_SWIPE_DOWN:
+        if (!gui_locked())
+            launchpad_toggle();
+        return true;
+    case KEY_BRIGHTNESS_UP:
+    case KEY_BRIGHTNESS_DOWN: { /* sixteen steps, as on a Mac */
+        char level[8];
+        int v = display_brightness() + (key == KEY_BRIGHTNESS_UP ? 6 : -6);
+        ksnprintf(level, sizeof(level), "%d", CLAMP(v, 10, 100));
+        gui_setting("brightness", level);
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 static void handle_key(int key)
 {
+    if (power_key(key))
+        return;
     if (KEY_BASE(key) == ' ' && (key & KEY_MOD_SUPER) &&
         ((key & KEY_MOD_SHIFT) || (hal_key_modifiers() & KEY_MOD_SHIFT))) { /* the Assistant, in every key set */
         assistant_toggle();
@@ -1917,6 +2039,10 @@ static void handle_key(int key)
         switcher_next(KEY_MOD_ALT, hal_key_modifiers() & KEY_MOD_SHIFT);
         return;
     }
+    if (base == KEY_PRINT && (key & KEY_MOD_ALT) && (key & KEY_MOD_SHIFT)) { /* Left Alt+Shift+PrtScn */
+        gui_setting("highcontrast", high_contrast ? "off" : "on");
+        return;
+    }
     if (base == KEY_PRINT && !(key & KEY_MOD_SUPER)) {
         screenshot_start(SHOT_PANEL);
         return;
@@ -1952,17 +2078,105 @@ static bool pumping;
 
 #define DRAG_FRAME_MS 8
 
+/* A shell on the debug serial port beside the desktop, for machines tested without a keyboard or a screen (QEMU):
+   on when a drive mounted at the start has a file named synthos-serial-shell at its root, as putting it there needs
+   the hands on the machine that its serial port does. Each byte is echoed; each line runs between two turns of the
+   desktop, and after it the prompt "serial> " says the next can come. Only in the 64-bit kernel: the 32-bit one has
+   no room to spare below 3.5 MiB. */
+#ifdef __x86_64__
+static struct shell *serial_sh;
+static char serial_line[1024];
+static size_t serial_len;
+
+static long serial_write(struct stream *st, const void *buf, size_t n)
+{
+    UNUSED(st);
+    const char *c = buf;
+    for (size_t i = 0; i < n; i++)
+        hal_debug_write(c[i] == '\n' ? "\r\n" : &c[i], c[i] == '\n' ? 2 : 1);
+    return (long)n;
+}
+
+static long serial_read(struct stream *st, void *buf, size_t n)
+{
+    UNUSED(st), UNUSED(buf), UNUSED(n);
+    return 0;
+}
+
+static const struct stream_ops serial_ops = {serial_read, serial_write, NULL};
+static struct stream serial_stream = {&serial_ops, NULL, STREAM_STATIC};
+
+static void serial_shell_start(void)
+{
+    static const char *const drives[] = {"/mnt/hdb", "/mnt/hdc", "/mnt/hdd", "/mnt/usb0", "/mnt/usb1"};
+    if (serial_sh)
+        return;
+    for (size_t i = 0; i < ARRAY_SIZE(drives); i++) {
+        char path[64];
+        ksnprintf(path, sizeof(path), "%s/synthos-serial-shell", drives[i]);
+        if (!vfs_exists(path))
+            continue;
+        if (!(serial_sh = shell_create()))
+            return;
+        serial_sh->in = &serial_stream, serial_sh->out = &serial_stream, serial_sh->err = &serial_stream;
+        klog("desktop: a shell on the serial port (%s)", path);
+        stream_puts(&serial_stream, "\nserial> ");
+        return;
+    }
+}
+
+static void serial_shell_poll(void)
+{
+    static bool running; /* a line can turn the desktop's loop itself (a program starting): no line inside a line */
+    if (!serial_sh || running)
+        return;
+    for (int i = 0; i < 256; i++) {
+        int c = hal_debug_getc();
+        if (c < 0)
+            return;
+        if (c == '\r' || c == '\n') {
+            if (!serial_len)
+                continue;
+            serial_line[serial_len] = 0;
+            serial_len = 0;
+            stream_puts(&serial_stream, "\n");
+            running = true;
+            shell_exec(serial_sh, serial_line);
+            running = false;
+            stream_puts(&serial_stream, "\nserial> ");
+            return;
+        }
+        if (serial_len + 1 < sizeof(serial_line)) { /* echoed: a sender can wait for it before the next byte */
+            serial_line[serial_len++] = (char)c;
+            char e = (char)c;
+            hal_debug_write(&e, 1);
+        }
+    }
+}
+#else
+static void serial_shell_start(void)
+{
+}
+
+static void serial_shell_poll(void)
+{
+}
+#endif
+
 static void pump(int timeout_ms)
 {
     if (pumping)
         return;
     pumping = true;
     input_pump_mark();
+    serial_shell_poll();
     bool busy = false;
     for (int i = 0; i < 64; i++) {
         int key = hal_key_read(0);
         if (key == KEY_NONE)
             break;
+        if (gui_narrator_on && gui_narrator_hooks)
+            gui_narrator_hooks->key(key);
         handle_key(key);
         busy = true;
     }
@@ -2004,8 +2218,19 @@ static void pump(int timeout_ms)
         last_scan = now;
         scan_desktop();
     }
+    {
+        char text[128];
+        enum power_note note = power_battery_check(text, sizeof(text));
+        if (note == NOTE_LOW || note == NOTE_CRITICAL)
+            gui_notify(note == NOTE_LOW ? "Low Battery" : "Battery Almost Empty", text);
+        else if (note == NOTE_SHUTDOWN)
+            gui_quit(QUIT_POWEROFF);
+        if (note != NOTE_NONE)
+            chrome_changed();
+    }
     terminal_flush();
     screenshot_tick();
+    menubar_sticky_tick();
     hotcorner_tick();
     static uint64_t last_frame;
     bool paced = wm_dragging();
@@ -2044,17 +2269,24 @@ static void pump(int timeout_ms)
         in_jobs = false;
     }
     open_queued();
-    /* While something moves, frames start every 16 ms whatever drawing one took; otherwise wait up to 8 ms. */
-    static uint64_t frame_start;
+    /* While something moves, frames start on a steady 60 Hz clock whatever drawing one took (30 Hz in Low
+       Power Mode): the clock counts thirds of a millisecond so 16.67 ms periods do not drift into a 16/17 ms
+       judder, and a late frame is drawn at once without pulling the ones after it off the beat. Otherwise
+       wait up to 8 ms. */
+    static uint64_t due3;
     uint64_t done = hal_ticks_ms();
     int nap = timeout_ms > 0 ? MIN(timeout_ms, 8) : 8;
-    if (wm_animating())
-        nap = (int)CLAMP((int64_t)frame_start + 16 - (int64_t)done, 0, 8);
+    if (wm_animating()) {
+        uint64_t now3 = done * 3;
+        due3 += power_low() ? 100 : 50;
+        if (due3 < now3 || due3 > now3 + 100)
+            due3 = now3;
+        nap = (int)((due3 - now3 + 2) / 3);
+    }
     if (paced) {
         nap = (int)CLAMP((int64_t)last_frame + DRAG_FRAME_MS - (int64_t)done, 0, DRAG_FRAME_MS);
         busy = false;
     }
-    frame_start = done + (uint64_t)nap;
 #if CONFIG_WIN32
     if (timeout_ms != 0)
         w32_background();
@@ -2149,7 +2381,7 @@ int gui_run(struct shell *sh)
     }
     input_set_pump(pump);
 #if CONFIG_WIN32
-    winshell_open_hook = queue_open;
+    winshell_set_open_hook(queue_open);
 #endif
     last_input = hal_ticks_ms();
     if (gui_setup_needed()) {
@@ -2163,13 +2395,14 @@ int gui_run(struct shell *sh)
         chromium_auto_arm();
     }
     con_reset();
+    serial_shell_start();
 
     shell_repl(sh);
 
     sh->ctl = CTL_NONE;
     input_set_pump(NULL);
 #if CONFIG_WIN32
-    winshell_open_hook = NULL;
+    winshell_set_open_hook(NULL);
 #endif
     media_stop();
     widgets_stop();
@@ -2312,6 +2545,26 @@ static int set_glass(struct shell *sh, const char *value)
     return 0;
 }
 
+static void get_contrast(char *buf, size_t cap)
+{
+    str_copy(buf, high_contrast ? "on" : "off", cap);
+}
+
+static int set_contrast(struct shell *sh, const char *value)
+{
+    UNUSED(sh);
+    if (strcmp(value, "on") && strcmp(value, "off"))
+        return E_INVAL;
+    high_contrast = !strcmp(value, "on");
+    refresh_all();
+    return 0;
+}
+
+static const struct setting s_contrast = {"highcontrast", "on|off",
+                                          "black, white and yellow everywhere, nothing see-through (Alt+Shift+PrtScn)",
+                                          get_contrast, set_contrast};
+SETTING(s_contrast);
+
 static const struct setting s_glass = {"glass", "liquid|frosted|solid", "transparency of menus, dock and sidebars",
                                        get_glass, set_glass};
 SETTING(s_glass);
@@ -2351,7 +2604,7 @@ static const struct setting s_strength = {"glassstrength", "0..100",
 SETTING(s_strength);
 
 static const char *const glass_effects[] = {"regular", "clear", "tinted", "smoky", "prism", "halo"};
-static int glass_effect = GLASS_FX_HALO, glass_edge = 50, glass_frost = 50;
+static int glass_effect = GLASS_FX_REGULAR, glass_edge = 50, glass_frost = 50;
 
 int gui_glass_effect(void)
 {
@@ -2594,6 +2847,64 @@ static const struct setting s_browser = {"browser", "obscura|chromium|chrome|<in
                                          "the web browser that opens pages and links", get_browser, set_browser};
 SETTING(s_browser);
 
+/* the screen reader: the narrator module reads what this says and is told of keys and notifications */
+bool gui_narrator_on;
+const struct narrator_hooks *gui_narrator_hooks;
+
+static void get_narrator(char *buf, size_t cap)
+{
+    setting_flag_get(gui_narrator_on, buf, cap);
+}
+
+static int set_narrator(struct shell *sh, const char *value)
+{
+    UNUSED(sh);
+    return setting_flag(value, &gui_narrator_on);
+}
+
+static const struct setting s_narrator = {"narrator", "on|off",
+                                          "a voice reads the focused window and control, what is typed and "
+                                          "notifications (Ctrl+Win+Enter)",
+                                          get_narrator, set_narrator};
+SETTING(s_narrator);
+
+static void narrator_toggle(void)
+{
+    gui_setting("narrator", gui_narrator_on ? "off" : "on");
+}
+
+static void get_zoom(char *buf, size_t cap)
+{
+    ksnprintf(buf, cap, "%d", wm_zoom());
+}
+
+static int set_zoom(struct shell *sh, const char *value)
+{
+    UNUSED(sh);
+    long v;
+    if (!strcmp(value, "off"))
+        v = 100;
+    else if (!str_parse_long(value, &v) || v < 100 || v > 1600)
+        return E_INVAL;
+    wm_set_zoom((int)v);
+    return 0;
+}
+
+static const struct setting s_zoom = {"zoom", "100..1600|off",
+                                      "the screen made bigger around the pointer, in percent (Win+Plus, Win+Minus, "
+                                      "Win+Esc)",
+                                      get_zoom, set_zoom};
+SETTING(s_zoom);
+
+/* Win+Plus and Win+Minus: a step of 100 percent, Win+Esc back to 100 */
+static void zoom_step(int step)
+{
+    char v[12];
+    int z = step ? CLAMP(wm_zoom() + step, 100, 1600) : 100;
+    ksnprintf(v, sizeof(v), "%d", z);
+    gui_setting("zoom", v);
+}
+
 static void get_dnd(char *buf, size_t cap)
 {
     setting_flag_get(do_not_disturb, buf, cap);
@@ -2708,7 +3019,8 @@ static void list_app(const struct gui_app *app, void *ctx)
     sh_role(sh, ROLE_TEXT);
 }
 
-COMMAND(launch, "xopen,open", "system", "launch [app|file] [file]", "start a desktop app or open a file in one")
+COMMAND(launch, "xopen,open", "system", "launch [app|file] [file|program arguments...]",
+        "start a desktop app, open a file in one or start a Windows program with arguments")
 {
     if (argc < 2) {
         gui_app_foreach(list_app, sh);
@@ -2731,6 +3043,16 @@ COMMAND(launch, "xopen,open", "system", "launch [app|file] [file]", "start a des
         return gui_open_url(argv[1]) ? 0 : 1;
     if (!exists)
         return sh_error(sh, "launch", "no such app or file: %s", argv[1]);
+    size_t n = strlen(path);
+    if (argc > 2 && n > 4 && !str_casecmp(path + n - 4, ".exe")) {
+        char args[512] = "";
+        for (int i = 2; i < argc; i++) {
+            if (i > 2)
+                str_append(args, " ", sizeof(args));
+            str_append(args, argv[i], sizeof(args));
+        }
+        return gui_start_program(path, args) ? 0 : sh_error(sh, "launch", "%s did not start", argv[1]);
+    }
     return gui_open_file(path) ? 0 : sh_error(sh, "launch", "nothing can open %s", argv[1]);
 }
 

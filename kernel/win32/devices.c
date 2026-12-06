@@ -123,6 +123,8 @@ static const struct w32_export hid_exports[] = {
     W32_AS("HidD_GetProductString", HidD_GetString),
     W32_AS("HidD_GetManufacturerString", HidD_GetString),
     W32_AS("HidD_GetSerialNumberString", HidD_GetString),
+    W32_AS("HidD_GetFeature", HidD_GetString),
+    W32_AS("HidD_SetFeature", HidD_GetString),
     W32_AS("HidP_GetButtonCaps", HidP_Caps),
     W32_AS("HidP_GetValueCaps", HidP_Caps),
     W32_FN(HidP_GetCaps),
@@ -140,6 +142,8 @@ static const struct w32_export cfgmgr32_exports[] = {
     W32_FN(CM_Get_DevNode_PropertyW),
     W32_FN(CM_Get_Device_IDW),
     W32_FN(CM_Get_Parent),
+    W32_AS("CM_Get_Child", CM_Get_Parent),
+    W32_AS("CM_Get_Sibling", CM_Get_Parent),
     W32_FN(CM_Locate_DevNodeW),
     W32_FN(CM_Locate_DevNode_ExW),
     W32_AS("CM_Locate_DevNode_ExA", CM_Locate_DevNode_ExW),
@@ -378,6 +382,20 @@ static uint32_t WINAPI ThemeSysSize(HANDLE theme, int index)
 
 static const struct w32_export uxtheme_exports[] = {
     W32_AS("OpenThemeData", w32_zero2),
+    /* the unnamed dark-mode calls of Windows 10 1809 and later, which programs take by ordinal without checking */
+    W32_AS("OpenNcThemeData", w32_zero2),
+    W32_AS("RefreshImmersiveColorPolicyState", w32_zero0),
+    W32_AS("GetIsImmersiveColorUsingHighContrast", w32_zero1),
+    W32_AS("ShouldAppsUseDarkMode", w32_zero0),
+    W32_AS("AllowDarkModeForWindow", w32_zero2),
+    W32_AS("SetPreferredAppMode", w32_zero1),
+    W32_AS("FlushMenuThemes", w32_zero0),
+    W32_AS("IsDarkModeAllowedForWindow", w32_zero1),
+    W32_AS("ShouldSystemUseDarkMode", w32_zero0),
+    W32_AS("IsDarkModeAllowedForApp", w32_zero0),
+    W32_AS("GetImmersiveColorFromColorSetEx", w32_zero4),
+    W32_AS("GetImmersiveUserColorSetPreference", w32_zero2),
+    W32_AS("GetImmersiveColorTypeFromName", w32_zero1),
     W32_AS("OpenThemeDataForDpi", w32_zero3),
     W32_AS("CloseThemeData", w32_zero1),
     W32_AS("IsThemeActive", w32_zero0),
@@ -536,8 +554,10 @@ static const struct w32_export ndfapi_exports[] = {
 /* what the Steam client probes: no services, event logs, mixers, TCP tables or device nodes */
 STUB(CancelSynchronousIo, 1, 0, ERROR_NOT_FOUND)
 STUB(SetSystemPowerState, 2, 0, 5u)
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
 STUB(StartServiceW, 3, 0, 1058u)
 STUB(ControlService, 3, 0, 1062u)
+#endif
 STUB(OpenEventLogA, 2, 0, 5u)
 STUB(ReadEventLogW, 7, 0, 38u)
 STUB(mixer3, 3, 6, 0)
@@ -585,9 +605,15 @@ static const struct w32_export probe_kernel32[] = {
 };
 
 static const struct w32_export probe_advapi32[] = {
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_FN(StartServiceW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("StartServiceA", StartServiceW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_FN(ControlService),
+#endif
     W32_FN(OpenEventLogA),
     W32_AS("OpenEventLogW", OpenEventLogA),
     W32_AS("CloseEventLog", w32_one1),
@@ -717,7 +743,22 @@ W32_EXPORTS(propsys_module, "propsys.dll", propsys_exports);
 W32_EXPORTS(tbs_module, "tbs.dll", tbs_exports);
 W32_EXPORTS(ncrypt_module, "ncrypt.dll", ncrypt_exports);
 W32_EXPORTS(winspool_module, "winspool.drv", winspool_exports);
-static const char *const uxtheme_ordinals[] = {[47] = "DrawThemeBackgroundEx"};
+static const char *const uxtheme_ordinals[] = {
+    [47] = "DrawThemeBackgroundEx",
+    [49] = "OpenNcThemeData",
+    [95] = "GetImmersiveColorFromColorSetEx",
+    [96] = "GetImmersiveUserColorSetPreference",
+    [98] = "GetImmersiveColorTypeFromName",
+    [104] = "RefreshImmersiveColorPolicyState",
+    [106] = "GetIsImmersiveColorUsingHighContrast",
+    [132] = "ShouldAppsUseDarkMode",
+    [133] = "AllowDarkModeForWindow",
+    [135] = "SetPreferredAppMode",
+    [136] = "FlushMenuThemes",
+    [137] = "IsDarkModeAllowedForWindow",
+    [138] = "ShouldSystemUseDarkMode",
+    [139] = "IsDarkModeAllowedForApp",
+};
 W32_EXPORTS(uxtheme_module, "uxtheme.dll", uxtheme_exports, .ordinals = uxtheme_ordinals,
             .ordinal_count = ARRAY_SIZE(uxtheme_ordinals));
 W32_EXPORTS(dcomp_module, "dcomp.dll", dcomp_exports);

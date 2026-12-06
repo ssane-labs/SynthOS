@@ -105,6 +105,11 @@ enum {
     WM_MBUTTONDOWN = 0x0207,
     WM_MBUTTONUP = 0x0208,
     WM_MOUSEWHEEL = 0x020a,
+    WM_NCMOUSEMOVE = 0x00a0,
+    WM_NCLBUTTONDOWN = 0x00a1,
+    WM_NCLBUTTONUP = 0x00a2,
+    WM_NCLBUTTONDBLCLK = 0x00a3,
+    WM_NCRBUTTONDOWN = 0x00a4,
     WM_NCRBUTTONUP = 0x00a5,
     WM_MOUSEHOVER = 0x02a1,
     WM_MOUSELEAVE = 0x02a3,
@@ -205,6 +210,7 @@ struct w32_window {
     uint8_t *extra;
     bool visible, enabled, destroyed;
     bool need_paint, erase;
+    bool need_size; /* an overlapped window: WM_SIZE and WM_MOVE wait for the first ShowWindow, as in Windows */
     uint32_t validated;
     struct rect painted;
     struct rect update;
@@ -232,6 +238,8 @@ struct w32_window {
     struct rect caption;
     uint64_t caption_due;
     uint8_t caption_tries;
+    bool own_frame;  /* WM_NCCALCSIZE left the title band to the program, which draws its own title bar */
+    int8_t nc_press; /* the WM_NCHITTEST button (minimize, maximize, close) the left button went down on */
     struct subclasses *subs;
     struct w32_scroll bars[3];
     bool rich;
@@ -281,6 +289,7 @@ const struct ui_font *w32_font_of(HANDLE font);
 HANDLE w32_stock(int index);
 HANDLE w32_check_sheet(void);
 void w32_fill_brush(HANDLE dc, const RECT *r, HANDLE brush);
+bool w32_brush_rgb(HANDLE dc, HANDLE brush, uint32_t *rgb);
 struct canvas *w32_dc_canvas(HANDLE dc, int *ox, int *oy);
 bool w32_gui_pick_file(const struct gui_picker *o, char *out, size_t cap);
 void w32_dc_damage(HANDLE dc, struct rect r);
@@ -292,6 +301,7 @@ bool w32_bitmap_size(HANDLE bitmap, int *w, int *h);
 HANDLE w32_icon_load(HANDLE inst, const void *name, bool wide, bool icon, int cx, int cy);
 bool w32_icon_render(HANDLE icon, uint32_t *out, int w, int h);
 HANDLE w32_icon_from_argb(const uint32_t *px, int w, int h, int stride);
+HANDLE w32_icon_from_file(const uint8_t *d, size_t n, bool icon, int cx, int cy);
 bool w32_icon_size(HANDLE icon, int *w, int *h);
 void w32_icon_paint(HANDLE icon, struct canvas *c, struct rect clip, int x, int y, int w, int h, UINT how);
 HANDLE w32_icon_copy(HANDLE icon, int cx, int cy);
@@ -299,6 +309,7 @@ const struct ui_font *w32_pick_font(int height, int weight, const char *face, in
 uint32_t w32_stream_call(void *stream, int slot, const void *buf, uint32_t n, uint32_t *done);
 HANDLE w32_dc_font(HANDLE dc);
 COLORREF w32_dc_text_color(HANDLE dc);
+void w32_dc_set_text_color(HANDLE dc, COLORREF color);
 
 struct w32_paint {
     HANDLE dc;
@@ -316,6 +327,8 @@ int w32_popup_choose(const struct menu_item *items, int count, int x, int y);
 void w32_client_origin(struct w32_window *w, int *x, int *y);
 int w32_combo_field_height(struct w32_window *w);
 short w32_get_key_state(int vk);
+bool w32_vk_held(int vk);
+bool w32_program_in_front(void);
 int w32_string_message(struct w32_window *w, UINT msg);
 LRESULT WINAPI w32_listbox_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp);
 LRESULT WINAPI w32_combobox_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -332,6 +345,8 @@ enum { WH_CBT = 5, HCBT_CREATEWND = 3, HCBT_DESTROYWND = 4 };
 LRESULT w32_call_hooks(int id, int code, WPARAM wp, LPARAM lp);
 LRESULT WINAPI w32_mdiclient_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp);
 LRESULT WINAPI w32_scrollbar_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp);
+void w32_draw_arrow(struct canvas *c, struct rect r, int dir, uint32_t color);
+void w32_draw_check(struct canvas *c, struct rect box, uint32_t color);
 LRESULT WINAPI w32_header_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp);
 LRESULT WINAPI w32_toolbar_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp);
 LRESULT WINAPI w32_status_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp);

@@ -1,5 +1,6 @@
 #include <synth/config.h>
 #include <synth/fmt.h>
+#include <synth/sha256.h>
 #include <synth/string.h>
 
 #include "win32.h"
@@ -35,9 +36,11 @@ static void *local_alloc(SIZE_T n)
     return fn ? fn(0x40, n) : NULL;
 }
 
-static BOOL WINAPI AllocateAndInitializeSid(const uint8_t *authority, uint8_t count, DWORD s0, DWORD s1, DWORD s2,
-                                            DWORD s3, DWORD s4, DWORD s5, DWORD s6, DWORD s7, struct sid **out)
+static BOOL WINAPI AllocateAndInitializeSid(const uint8_t *authority, DWORD count_arg, DWORD s0, DWORD s1,
+                                            DWORD s2, DWORD s3, DWORD s4, DWORD s5, DWORD s6, DWORD s7,
+                                            struct sid **out)
 {
+    uint8_t count = (uint8_t)count_arg;
     if (!authority || !out || count > 8) {
         w32_set_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -208,6 +211,7 @@ static DWORD WINAPI SetEntriesInAclA(ULONG count, void *entries, void *old, void
     return 0;
 }
 
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
 /* The service control manager opens, and lists no services: none are installed, so none can be opened. */
 #define ERROR_SERVICE_DOES_NOT_EXIST 1060
 
@@ -316,6 +320,8 @@ static HANDLE WINAPI CreateServiceW(HANDLE scm, const void *name, const void *di
     return NULL;
 }
 
+#endif
+
 /* A token object: value holds the type (1 primary, 2 impersonation) and the impersonation level, max the integrity
    RID, owner whether it was restricted. Nothing is enforced; a program sees what it set up. */
 static HANDLE token_new(uint32_t type, uint32_t level, uint32_t rid, uint32_t flags)
@@ -395,6 +401,25 @@ static BOOL WINAPI SetThreadToken(HANDLE *thread, HANDLE token)
 static BOOL WINAPI ImpersonateLoggedOnUser(HANDLE token)
 {
     return SetThreadToken(NULL, token);
+}
+
+/* the anonymous logon token: an impersonation token at untrusted integrity */
+static BOOL WINAPI ImpersonateAnonymousToken(HANDLE thread)
+{
+    struct w32_thread *t = token_thread(thread);
+    if (!t) {
+        w32_set_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    t->token[0] = 2 | 2u << 8;
+    t->token[1] = 0;
+    t->token[2] = 1;
+    return TRUE;
+}
+
+static DWORD WINAPI NtImpersonateAnonymousToken(HANDLE thread)
+{
+    return ImpersonateAnonymousToken(thread) ? 0 : 0xc0000008u;
 }
 
 static BOOL WINAPI RevertToSelf(void)
@@ -667,13 +692,15 @@ static uint8_t *WINAPI GetSidIdentifierAuthority(struct sid *s)
     return s->authority;
 }
 
-static DWORD WINAPI GetSidLengthRequired(uint8_t count)
+static DWORD WINAPI GetSidLengthRequired(DWORD count_arg)
 {
+    uint8_t count = (uint8_t)count_arg;
     return 8u + 4u * count;
 }
 
-static BOOL WINAPI InitializeSid(struct sid *s, const uint8_t *authority, uint8_t count)
+static BOOL WINAPI InitializeSid(struct sid *s, const uint8_t *authority, DWORD count_arg)
 {
+    uint8_t count = (uint8_t)count_arg;
     if (!s || !authority || count > 15)
         return FALSE;
     s->revision = 1;
@@ -1052,9 +1079,10 @@ static ULONG WINAPI QueryAllTracesW(void **props, ULONG count, ULONG *sessions)
     return 0;
 }
 
-static ULONG WINAPI EnableTraceEx2(uint64_t handle, const void *guid, ULONG control, uint8_t level, uint64_t any,
-                                   uint64_t all, ULONG timeout, void *params)
+static ULONG WINAPI EnableTraceEx2(uint64_t handle, const void *guid, ULONG control, DWORD level_arg,
+                                   uint64_t any, uint64_t all, ULONG timeout, void *params)
 {
+    uint8_t level = (uint8_t)level_arg;
     UNUSED(handle);
     UNUSED(guid);
     UNUSED(control);
@@ -1129,22 +1157,38 @@ static const struct w32_export security_exports[] = {
     W32_FN(RegUnLoadKeyW),
     W32_AS("RegUnLoadKeyA", RegUnLoadKeyW),
     W32_AS("GetKernelObjectSecurity", w32_fail5),
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("ChangeServiceConfigA", w32_fail11),
+#endif
     W32_AS("CreateProcessWithLogonW", w32_fail11),
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_FN(CreateServiceW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("CreateServiceA", CreateServiceW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("DeleteService", w32_fail1),
+#endif
     W32_AS("QueryServiceObjectSecurity", w32_fail5),
     W32_AS("SetServiceObjectSecurity", w32_fail3),
     W32_FN(IsTextUnicode),
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("ChangeServiceConfig2W", w32_fail3),
+#endif
     W32_FN(ImpersonateLoggedOnUser),
     W32_AS("MakeAbsoluteSD", w32_fail11),
     W32_AS("SetSecurityDescriptorOwner", w32_one3),
     W32_AS("SetSecurityDescriptorGroup", w32_one3),
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("StartServiceCtrlDispatcherW", w32_fail1),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("RegisterServiceCtrlHandlerW", w32_fail2),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("SetServiceStatus", w32_fail2),
+#endif
     W32_AS("AddMandatoryAce", w32_one5),
     W32_AS("AddConditionalAce", w32_one8),
     W32_AS("AddAccessAllowedAce", w32_one4),
@@ -1176,9 +1220,15 @@ static const struct w32_export security_exports[] = {
     W32_FN(SaferIdentifyLevel),
     W32_AS("SaferCloseLevel", w32_one1),
     W32_AS("SaferComputeTokenFromLevel", w32_zero5),
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("ChangeServiceConfigW", w32_fail11),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("QueryServiceConfigW", w32_fail4),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("QueryServiceStatus", w32_fail2),
+#endif
     W32_AS("CryptGetProvParam", w32_fail5),
     W32_AS("CryptSetHashParam", w32_fail4),
     W32_AS("CryptSignHashW", w32_fail6),
@@ -1219,7 +1269,7 @@ static const struct w32_export security_exports[] = {
     W32_FN(SetTokenInformation),
     W32_FN(SetThreadToken),
     W32_FN(AdjustTokenPrivileges),
-    W32_AS("ImpersonateAnonymousToken", w32_fail1),
+    W32_FN(ImpersonateAnonymousToken),
     W32_AS("ImpersonateNamedPipeClient", w32_fail1),
     W32_FN(RevertToSelf),
     W32_FN(AllocateAndInitializeSid),
@@ -1236,19 +1286,220 @@ static const struct w32_export security_exports[] = {
     W32_FN(InitializeSecurityDescriptor),
     W32_FN(SetSecurityDescriptorDacl),
     W32_FN(SetEntriesInAclA),
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_FN(OpenSCManagerA),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_FN(OpenSCManagerW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("OpenServiceA", OpenServiceW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_FN(OpenServiceW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_FN(EnumServicesStatusW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("EnumServicesStatusA", EnumServicesStatusW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_FN(EnumServicesStatusExW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("EnumServicesStatusExA", EnumServicesStatusExW),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_FN(CloseServiceHandle),
+#endif
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_FN(QueryServiceStatusEx),
+#endif
     W32_FN(OpenProcessToken),
     W32_FN(OpenThreadToken),
     W32_FN(GetTokenInformation),
 };
 
 W32_EXPORTS(security_module, "advapi32.dll", security_exports);
+
+/* AppContainers (Chromium's network service runs in one): the SIDs Windows derives from names. The name, lowercased,
+   is hashed with SHA-256: an AppContainer is S-1-15-2 and the first seven words of the hash, a capability
+   S-1-15-3-1024 and all eight, its group S-1-5-32 and all eight. */
+static struct sid *derived_sid(const WCHAR *name, uint8_t authority, const DWORD *head, uint8_t nhead, uint8_t words)
+{
+    size_t n = name ? w32_wcslen(name) : 0;
+    WCHAR *lower = w32_alloc((n + 1) * sizeof(WCHAR));
+    if (!lower)
+        return NULL;
+    for (size_t i = 0; i < n; i++)
+        lower[i] = w32_towlower(name[i]);
+    uint8_t hash[32];
+    sha256(lower, n * sizeof(WCHAR), hash);
+    w32_free(lower);
+    uint8_t count = (uint8_t)(nhead + words);
+    struct sid *s = local_alloc(8u + 4u * count);
+    if (!s)
+        return NULL;
+    s->revision = 1;
+    s->count = count;
+    memset(s->authority, 0, 6);
+    s->authority[5] = authority;
+    uint32_t *sub = (uint32_t *)((uint8_t *)s + 8);
+    for (uint8_t i = 0; i < nhead; i++)
+        sub[i] = head[i];
+    memcpy(sub + nhead, hash, 4u * words);
+    return s;
+}
+
+static DWORD WINAPI DeriveAppContainerSidFromAppContainerName(const WCHAR *name, struct sid **sid)
+{
+    static const DWORD head[] = {2};
+    if (!name || !sid)
+        return 0x80070057u;
+    *sid = derived_sid(name, 15, head, 1, 7);
+    return *sid ? 0 : 0x8007000eu;
+}
+
+static DWORD WINAPI CreateAppContainerProfile(const WCHAR *name, const WCHAR *display, const WCHAR *description,
+                                              const void *capabilities, DWORD count, struct sid **sid)
+{
+    UNUSED(display);
+    UNUSED(description);
+    UNUSED(capabilities);
+    UNUSED(count);
+    return DeriveAppContainerSidFromAppContainerName(name, sid);
+}
+
+static DWORD WINAPI DeleteAppContainerProfile(const WCHAR *name)
+{
+    UNUSED(name);
+    return 0;
+}
+
+static BOOL WINAPI DeriveCapabilitySidsFromName(const WCHAR *name, struct sid ***groups, DWORD *group_count,
+                                                struct sid ***sids, DWORD *sid_count)
+{
+    static const DWORD group_head[] = {32}, cap_head[] = {3, 1024};
+    struct sid **g = local_alloc(sizeof(*g)), **c = local_alloc(sizeof(*c));
+    if (g)
+        g[0] = derived_sid(name, 5, group_head, 1, 8);
+    if (c)
+        c[0] = derived_sid(name, 15, cap_head, 2, 8);
+    if (!g || !c || !g[0] || !c[0]) {
+        w32_set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    *groups = g;
+    *group_count = 1;
+    *sids = c;
+    *sid_count = 1;
+    return TRUE;
+}
+
+/* the monikers registered for AppContainer SIDs, for AppContainerLookupMoniker */
+#define MONIKERS 16
+static W32_STATE struct {
+    uint8_t sid[8 + 4 * 15];
+    WCHAR name[64];
+} monikers[MONIKERS];
+
+static BOOL WINAPI AppContainerRegisterSid(const struct sid *sid, const WCHAR *moniker, const WCHAR *display)
+{
+    UNUSED(display);
+    if (!sid || !moniker || sid->count > 15) {
+        w32_set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    int slot = -1;
+    for (int i = 0; i < MONIKERS && slot < 0; i++)
+        if (!monikers[i].name[0] || !memcmp(monikers[i].sid, sid, sid_size(sid)))
+            slot = i;
+    if (slot < 0)
+        slot = 0;
+    memcpy(monikers[slot].sid, sid, sid_size(sid));
+    size_t n = MIN(w32_wcslen(moniker), ARRAY_SIZE(monikers[slot].name) - 1);
+    memcpy(monikers[slot].name, moniker, n * sizeof(WCHAR));
+    monikers[slot].name[n] = 0;
+    return TRUE;
+}
+
+static BOOL WINAPI AppContainerUnregisterSid(const struct sid *sid)
+{
+    for (int i = 0; sid && i < MONIKERS; i++)
+        if (monikers[i].name[0] && !memcmp(monikers[i].sid, sid, sid_size(sid)))
+            monikers[i].name[0] = 0;
+    return TRUE;
+}
+
+static BOOL WINAPI AppContainerLookupMoniker(const struct sid *sid, WCHAR **moniker)
+{
+    for (int i = 0; sid && moniker && i < MONIKERS; i++)
+        if (monikers[i].name[0] && !memcmp(monikers[i].sid, sid, sid_size(sid))) {
+            size_t n = w32_wcslen(monikers[i].name) + 1;
+            if (!(*moniker = local_alloc(n * sizeof(WCHAR)))) {
+                w32_set_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            memcpy(*moniker, monikers[i].name, n * sizeof(WCHAR));
+            return TRUE;
+        }
+    w32_set_error(ERROR_NOT_FOUND);
+    return FALSE;
+}
+
+static BOOL WINAPI AppContainerFreeMemory(void *p)
+{
+    FreeSid(p);
+    return TRUE;
+}
+
+/* the token an AppContainer process starts with: a low-integrity copy (owner bit 2 marks the AppContainer) */
+static BOOL WINAPI CreateAppContainerToken(HANDLE token, const void *capabilities, HANDLE *out)
+{
+    UNUSED(capabilities);
+    struct w32_object *o = token ? token_get(token) : NULL;
+    if (token && !o)
+        return FALSE;
+    *out = token_new(1, 0, 0x1000, (o ? o->owner : 0) | 2);
+    return *out != NULL;
+}
+
+static DWORD WINAPI NtCreateLowBoxToken(HANDLE *out, HANDLE token, DWORD access, void *attributes,
+                                        const void *package, DWORD ncaps, void *caps, DWORD nhandles, void *handles)
+{
+    UNUSED(access);
+    UNUSED(attributes);
+    UNUSED(package);
+    UNUSED(ncaps);
+    UNUSED(caps);
+    UNUSED(nhandles);
+    UNUSED(handles);
+    return CreateAppContainerToken(token, NULL, out) ? 0 : 0xc0000008u;
+}
+
+static const struct w32_export appcontainer_ntdll[] = {
+    W32_FN(NtCreateLowBoxToken),
+    W32_FN(NtImpersonateAnonymousToken),
+    W32_AS("ZwImpersonateAnonymousToken", NtImpersonateAnonymousToken),
+};
+
+W32_EXPORTS(appcontainer_ntdll_module, "ntdll.dll", appcontainer_ntdll);
+
+static const struct w32_export appcontainer_kernelbase[] = {
+    W32_FN(CreateAppContainerToken),
+    W32_FN(DeriveCapabilitySidsFromName),
+    W32_FN(AppContainerRegisterSid),
+    W32_FN(AppContainerUnregisterSid),
+    W32_FN(AppContainerLookupMoniker),
+    W32_FN(AppContainerFreeMemory),
+};
+
+static const struct w32_export appcontainer_userenv[] = {
+    W32_FN(DeriveAppContainerSidFromAppContainerName),
+    W32_FN(CreateAppContainerProfile),
+    W32_FN(DeleteAppContainerProfile),
+};
+
+W32_EXPORTS(appcontainer_module, "advapi32.dll", appcontainer_kernelbase);
+W32_EXPORTS(appcontainer_userenv_module, "userenv.dll", appcontainer_userenv);

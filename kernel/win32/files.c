@@ -185,12 +185,25 @@ HANDLE w32_create_file(const char *name, DWORD access, DWORD disposition)
     return h;
 }
 
+/* a folder opens only with FILE_FLAG_BACKUP_SEMANTICS; without it Windows refuses, which is how fopen and the C
+   runtimes learn that a name is a folder */
+static bool folder_without_backup(const char *name, DWORD flags)
+{
+    char path[PATH_MAX_LEN];
+    if ((flags & 0x02000000u) || !name || w32_is_pipe_name(name) || w32_path(name, path, sizeof(path)) != 0 ||
+        !vfs_is_dir(path))
+        return false;
+    w32_set_error(ERROR_ACCESS_DENIED);
+    return true;
+}
+
 static HANDLE WINAPI CreateFileA(LPCSTR name, DWORD access, DWORD share, void *sa, DWORD disposition, DWORD flags,
                                  HANDLE tmpl)
 {
     UNUSED(share);
-    UNUSED(flags);
     UNUSED(tmpl);
+    if (folder_without_backup(name, flags))
+        return INVALID_HANDLE_VALUE;
     return w32_inheritable(w32_create_file(name, access, disposition), sa);
 }
 
@@ -198,10 +211,10 @@ static HANDLE WINAPI CreateFileW(LPCWSTR name, DWORD access, DWORD share, void *
                                  HANDLE tmpl)
 {
     UNUSED(share);
-    UNUSED(flags);
     UNUSED(tmpl);
     char *n = narrow(name);
-    HANDLE h = w32_inheritable(w32_create_file(n, access, disposition), sa);
+    HANDLE h = folder_without_backup(n, flags) ? INVALID_HANDLE_VALUE
+                                               : w32_inheritable(w32_create_file(n, access, disposition), sa);
     w32_free(n);
     return h;
 }
@@ -1300,27 +1313,55 @@ static UINT WINAPI GetSystemWow64DirectoryW(LPWSTR buf, UINT size)
     return to_wide_buffer("C:\\Windows\\SysWOW64", buf, size);
 }
 
+/* C: is the system's tree; another letter is a drive when /mnt/<letter> is there (as winpath maps it) */
+DWORD w32_drive_mask(void)
+{
+    DWORD mask = 1u << 2;
+    char path[8] = "/mnt/d";
+    for (int k = 3; k < 25; k++) {
+        path[5] = (char)('a' + k);
+        if (vfs_is_dir(path))
+            mask |= 1u << k;
+    }
+    return mask;
+}
+
+static UINT drive_type(int letter)
+{
+    letter = to_upper(letter);
+    return letter >= 'A' && letter <= 'Z' && (w32_drive_mask() >> (letter - 'A') & 1) ? 3 : 1;
+}
+
 static UINT WINAPI GetDriveTypeA(LPCSTR root)
 {
-    return !root || to_upper((uint8_t)root[0]) == 'C' || root[0] == '\\' ? 3 : 1;
+    return !root || root[0] == '\\' ? 3 : drive_type((uint8_t)root[0]);
 }
 
 static UINT WINAPI GetDriveTypeW(LPCWSTR root)
 {
-    return !root || root[0] == 'C' || root[0] == 'c' || root[0] == '\\' ? 3 : 1;
+    return !root || root[0] == '\\' ? 3 : root[0] < 128 ? drive_type(root[0]) : 1;
 }
 
 static DWORD WINAPI GetLogicalDrives(void)
 {
-    return 1u << 2;
+    return w32_drive_mask();
 }
 
 static DWORD WINAPI GetLogicalDriveStringsA(DWORD size, LPSTR buf)
 {
-    if (size < 5)
-        return 5;
-    memcpy(buf, "C:\\\0", 5);
-    return 4;
+    DWORD mask = w32_drive_mask(), n = 0;
+    for (int k = 0; k < 26; k++)
+        n += (mask >> k & 1) * 4;
+    if (size < n + 1 || !buf)
+        return n + 1;
+    for (int k = 0, at = 0; k < 26; k++)
+        if (mask >> k & 1) {
+            memcpy(buf + at, "C:\\", 4);
+            buf[at] = (char)('A' + k);
+            at += 4;
+        }
+    buf[n] = 0;
+    return n;
 }
 
 static void disk_space(uint64_t *total, uint64_t *free)

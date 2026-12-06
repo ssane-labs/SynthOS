@@ -1,11 +1,14 @@
 #include <synth/config.h>
 #if CONFIG_WIN32
 #include <synth/exec.h>
+#include <synth/gui.h>
 #include <synth/inflate.h>
+#include <synth/net.h>
+#include <synth/picture.h>
 #include <synth/string.h>
-#include <synth/winshell.h>
 #include <synth/vfs.h>
 #include <synth/vmm.h>
+#include <synth/winshell.h>
 
 /* The Windows subsystem is x32 code: 4-byte pointers, size_t and long. The kernel functions it calls that write a
    pointer or a size_t through a pointer, read an array of pointers or take a signed long are reached through these
@@ -63,6 +66,24 @@ int x32k_inflate_into(const void *in, uint32_t in_len, void *out, uint32_t out_c
     return r;
 }
 
+uint32_t x32k_utf8_next(uint32_t *s)
+{
+    const char *p = (const char *)(uintptr_t)*s;
+    uint32_t c = utf8_next(&p);
+    *s = (uint32_t)(uintptr_t)p;
+    return c;
+}
+
+int x32k_png_encode(const uint32_t *px, int w, int h, int stride, uint32_t *out, uint32_t *len)
+{
+    uint8_t *data = NULL;
+    size_t n = 0;
+    int r = png_encode(px, w, h, stride, &data, &n);
+    *out = (uint32_t)(uintptr_t)data;
+    *len = (uint32_t)n;
+    return r;
+}
+
 int x32k_vmm_map_pages(uintptr_t vaddr, const uint32_t *pages, size_t count, bool cow)
 {
     for (size_t i = 0; i < count; i++)
@@ -117,5 +138,31 @@ bool winshell_split(const char *cmdline, char *program, size_t cap, const char *
     if (args)
         *args = (const char *)(uintptr_t)a;
     return ok;
+}
+/* one network interface in a layout x32 code reads the same (struct net_iface starts with a kernel pointer)
+ */
+struct x32k_net_info {
+    uint32_t ip, mask, gateway, dns;
+    uint8_t mac[6];
+    uint8_t wireless, up, dhcp, configured;
+    uint64_t rx_bytes, tx_bytes;
+    char name[16];
+};
+
+bool x32k_net_info(int index, struct x32k_net_info *out)
+{
+    struct net_iface *f = index < net_interface_count() ? net_interface(index) : NULL;
+    if (!f || !f->dev)
+        return false;
+    memset(out, 0, sizeof(*out));
+    out->ip = f->ip, out->mask = f->mask, out->gateway = f->gateway, out->dns = f->dns;
+    memcpy(out->mac, f->dev->mac, 6);
+    out->wireless = f->dev->wireless;
+    out->up = !f->dev->link || f->dev->link(f->dev);
+    out->dhcp = f->dhcp;
+    out->configured = f->configured;
+    out->rx_bytes = f->rx_bytes, out->tx_bytes = f->tx_bytes;
+    str_copy(out->name, f->dev->name, sizeof(out->name));
+    return true;
 }
 #endif

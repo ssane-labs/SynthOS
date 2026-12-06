@@ -1,4 +1,5 @@
 #include <synth/hal.h>
+#include <synth/log.h>
 #include <synth/string.h>
 #include <synth/vfs.h>
 
@@ -127,6 +128,75 @@ static BOOL WINAPI GetLogicalProcessorInformation(uint32_t *buf, DWORD *len)
     return TRUE;
 }
 
+/* GetLogicalProcessorInformationEx: the same records as variable-size entries, plus the processor group; the
+   affinity masks are pointer-sized, so the sizes follow the calling program */
+static uint32_t cpu_record_ex(uint32_t relation, uint8_t *e, bool pe64)
+{
+    uint32_t mask = pe64 ? 16 : 12, size;
+    switch (relation) {
+    case 2:
+        size = 8 + 32 + mask;
+        break;
+    case 4:
+        size = 8 + 24 + (pe64 ? 48 : 44);
+        break;
+    default:
+        size = 8 + 24 + mask;
+        break;
+    }
+    if (!e)
+        return size;
+    memset(e, 0, size);
+    memcpy(e, &relation, 4);
+    memcpy(e + 4, &size, 4);
+    uint8_t *u = e + 8;
+    if (relation == 4) {
+        u[0] = u[2] = 1; /* one group of one processor */
+        u[24] = u[25] = 1;
+        u[24 + 40] = 1;
+    } else {
+        uint32_t at = relation == 2 ? 30 : 22;
+        u[at] = 1;
+        u[at + 2] = 1;
+    }
+    return size;
+}
+
+static BOOL WINAPI GetLogicalProcessorInformationEx(DWORD relation, uint8_t *buf, DWORD *len)
+{
+    if (!len) {
+        w32_set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    bool pe64 = w32->win64;
+    DWORD need = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        DWORD at = 0;
+        for (int i = 0; i <= (int)ARRAY_SIZE(cpu_layout); i++) {
+            uint32_t rel = i < (int)ARRAY_SIZE(cpu_layout) ? cpu_layout[i].relation : 4;
+            if (relation != 0xffff && relation != rel)
+                continue;
+            uint8_t *e = pass ? buf + at : NULL;
+            at += cpu_record_ex(rel, e, pe64);
+            if (e && rel == 2) {
+                e[8] = cpu_layout[i].level;
+                e[9] = cpu_layout[i].assoc;
+                memcpy(e + 10, &cpu_layout[i].line, 2);
+                memcpy(e + 12, &cpu_layout[i].size, 4);
+                memcpy(e + 16, &cpu_layout[i].type, 4);
+            }
+        }
+        need = at;
+        if (!pass && (!buf || *len < need)) {
+            *len = need;
+            w32_set_error(ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
+    }
+    *len = need;
+    return TRUE;
+}
+
 static BOOL WINAPI GetProductInfo(DWORD major, DWORD minor, DWORD sp_major, DWORD sp_minor, DWORD *type)
 {
     UNUSED(major);
@@ -161,16 +231,19 @@ static BOOL WINAPI QueryThreadCycleTime(HANDLE thread, uint64_t *cycles)
     return TRUE;
 }
 
-static BOOL WINAPI copy_memory(HANDLE process, void *a, const void *b, SIZE_T n, SIZE_T *done, bool write)
+static BOOL WINAPI copy_memory(HANDLE process, void *a, const void *b, SIZE_T n, SIZE_T *done,
+                               DWORD write_arg)
 {
+    bool write = (bool)write_arg;
     struct w32_process *p = w32_process_of(process);
     if (!p) {
         w32_set_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    if (p == w32)
-        memcpy(a, b, n);
-    else if (!w32_cross_copy(p, a, b, n, write)) {
+    if (!w32_cross_copy(p, a, b, n, write)) {
+        if (w32_logging_errors())
+            klog("win32: %s pid %u at %p (%u bytes) failed", write ? "WriteProcessMemory" : "ReadProcessMemory",
+             p->child ? p->child->pid : 0, write ? a : b, (unsigned)n);
         if (done)
             *done = 0;
         w32_set_error(299);
@@ -256,13 +329,18 @@ static BOOL WINAPI K32GetPerformanceInfo(uint32_t *info, DWORD size)
     return TRUE;
 }
 
+/* PROCESS_MEMORY_COUNTERS(_EX): the sizes after the page fault count all give what the process holds */
 static BOOL WINAPI K32GetProcessMemoryInfo(HANDLE process, uint32_t *counters, DWORD size)
 {
-    UNUSED(process);
-    if (size < 40)
+    struct w32_process *p = w32_process_of(process);
+    if (size < 40 || !p)
         return FALSE;
     memset(counters, 0, size);
     counters[0] = size;
+    uint64_t bytes = w32_process_bytes(p);
+    int word = w32->win64 ? 8 : 4;
+    for (DWORD at = 8; at + (DWORD)word <= size && at < 80; at += (DWORD)word)
+        memcpy((uint8_t *)counters + at, &bytes, (size_t)word);
     return TRUE;
 }
 
@@ -300,6 +378,7 @@ static const struct w32_export ntapi_ntdll[] = {
 
 static const struct w32_export ntapi_kernel32[] = {
     W32_FN(GetLogicalProcessorInformation),
+    W32_FN(GetLogicalProcessorInformationEx),
     W32_FN(GetProductInfo),
     W32_FN(K32GetModuleInformation),
     W32_AS("GetModuleInformation", K32GetModuleInformation),

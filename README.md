@@ -7,7 +7,7 @@
 Свой загрузчик, своё ядро, свои драйверы, свой рабочий стол со «стеклом», свой браузер, магазин приложений —
 и программы для Windows, которые запускаются без Wine и без Windows.
 
-**Версия 1.2 «Nebula»** · 64-битное ядро · 32-битная сборка для ПК от i486 · BIOS и UEFI с Secure Boot
+**Версия 1.3 «Quasar»** · 64-битное ядро · 32-битная сборка для ПК от i486 · BIOS и UEFI с Secure Boot
 
 [**Скачать**](../../releases/latest) · [Установка](docs/INSTALL.md) · [Инструкция](INSTRUCTIONS.md) ·
 [Устройство](docs/ARCHITECTURE.md)
@@ -90,9 +90,10 @@ Microsoft и один экран MokManager), SATA может быть в реж
 
 ## Собрать самому
 
-Нужны `gcc`, `binutils`, `nasm`, `make`, `qemu-system-x86`; по желанию `clang`, `mingw-w64` (программы Windows,
-UEFI-загрузчик), `dosfstools` + `mtools` (раздел UEFI), `ovmf` (UEFI в QEMU), `openssl` и `python3`
-(тесты HTTPS).
+Нужны `gcc`, `binutils`, `nasm`, `make`, `qemu-system-x86`, `dosfstools` и `mtools` (раздел UEFI: без него
+ядро на диск не помещается); по желанию `clang`, `mingw-w64` (программы Windows, UEFI-загрузчик), `ovmf` (UEFI в
+QEMU), `openssl` и `python3` (тесты HTTPS, `numpy` — тесты ассистента). Chromium и Obscura скачиваются при сборке и
+проверяются по SHA-256 (`CHROMIUM_SHA256`, `OBSCURA_SHA256` в `Makefile`).
 
 ```sh
 make              # загрузочный образ build/vga/synthos.img (BIOS + UEFI)
@@ -153,4 +154,5 @@ programs/, rootfs/ программы и файлы, которые попада
 tools/, tests/     утилиты сборки, автотесты, матрица железа, скриншоты
 ```
 
-Лицензии сторонних шрифтов, обоев и движка браузера — в [docs/LICENSES.md](docs/LICENSES.md).
+Лицензии сторонних шрифтов, обоев и движка браузера — в [docs/LICENSES.md](docs/LICENSES.md). Логотип и его
+варианты — в [docs/BRAND.md](docs/BRAND.md).

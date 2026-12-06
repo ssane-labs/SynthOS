@@ -45,7 +45,11 @@ FONTS = [
      [ord(c) for c in "0123456789: "]),
     ("font_display", INTER + "InterDisplay-Light.otf", DEJAVU + "DejaVuSans.ttf", 46,
      [ord(c) for c in " 0123456789.,-+e×÷−=%()ErorCandivbyzIlpt:°AMP"]),
+    ("font_hero", INTER + "InterDisplay-SemiBold.otf", DEJAVU + "DejaVuSans-Bold.ttf", 40, TEXT),
 ]
+
+# fonts only the 64-bit kernel has: the 32-bit kernel image has no room for their glyph tables
+ONLY_64 = {"font_hero"}
 
 
 IN_KERNEL = {"font_sans", "font_bold", "font_mono"}
@@ -95,6 +99,8 @@ def main():
     for name, path, fallback, size, codes in FONTS:
         ascent, descent, glyphs, data = render(path, fallback, size, codes)
         packed = lz4pack.compress(data)
+        if name in ONLY_64:
+            print("#ifdef __x86_64__")
         if name in IN_KERNEL:
             source, at = f"{name}_lz", 0
             print(f"static const uint8_t {name}_lz[] = {{")
@@ -111,6 +117,8 @@ def main():
         print("};\n")
         print(f"const struct ui_font {name} = {{{ascent + descent}, {ascent}, {len(glyphs)}, {name}_glyphs, {source}, "
               f"{len(packed)}, {len(data)}, {at}, &{name}_alpha}};\n")
+        if name in ONLY_64:
+            print("#endif\n")
     with open(PACK, "wb") as f:
         f.write(pack)
 

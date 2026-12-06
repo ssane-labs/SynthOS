@@ -4,6 +4,8 @@
 #include <string.h>
 #include <windows.h>
 #include <commctrl.h>
+#define DIRECTINPUT_VERSION 0x0800
+#include <dinput.h>
 
 #include "../win32/dxgi_probe.h"
 
@@ -115,6 +117,63 @@ static void window_test(void)
     DestroyWindow(parent);
 }
 
+static const GUID iid_di8a = {0xbf798030, 0x483a, 0x4da2, {0xaa, 0x99, 0x5d, 0x64, 0xed, 0x36, 0x97, 0x00}};
+static const GUID sys_keyboard = {0x6f1d2b61, 0xd5a0, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+static const GUID sys_mouse = {0x6f1d2b60, 0xd5a0, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+
+static BOOL CALLBACK count_device(LPCDIDEVICEINSTANCEA d, LPVOID ctx)
+{
+    (*(int *)ctx) += d->dwSize == sizeof(*d);
+    return DIENUM_CONTINUE;
+}
+
+/* DirectInput 8 for the keyboard and the mouse, loaded the way games do it; XInput sees no controller */
+static void input_test(void)
+{
+    HMODULE dll = LoadLibraryA("dinput8.dll");
+    typedef HRESULT(WINAPI * create_fn)(HINSTANCE, DWORD, REFIID, void **, IUnknown *);
+    create_fn create = dll ? (create_fn)(void *)GetProcAddress(dll, "DirectInput8Create") : NULL;
+    IDirectInput8A *di = NULL;
+    HRESULT made = create ? create(GetModuleHandleA(NULL), 0x800, &iid_di8a, (void **)&di, NULL) : E_FAIL;
+    int devices = 0, events = -1;
+    HRESULT kbd = E_FAIL, acq = E_FAIL, state = E_FAIL, mouse = E_FAIL;
+    if (di) {
+        IDirectInput8_EnumDevices(di, DI8DEVCLASS_ALL, count_device, &devices, DIEDFL_ATTACHEDONLY);
+        IDirectInputDevice8A *k = NULL, *m = NULL;
+        kbd = IDirectInput8_CreateDevice(di, &sys_keyboard, &k, NULL);
+        if (k) {
+            DIDATAFORMAT f = {sizeof(f), sizeof(DIOBJECTDATAFORMAT), 0, 256, 0, NULL};
+            IDirectInputDevice8_SetDataFormat(k, &f);
+            DIPROPDWORD p = {{sizeof(p), sizeof(p.diph), 0, DIPH_DEVICE}, 16};
+            IDirectInputDevice8_SetProperty(k, DIPROP_BUFFERSIZE, &p.diph);
+            acq = IDirectInputDevice8_Acquire(k);
+            BYTE keys[256];
+            state = IDirectInputDevice8_GetDeviceState(k, sizeof(keys), keys);
+            DIDEVICEOBJECTDATA data[16];
+            DWORD n = 16;
+            if (IDirectInputDevice8_GetDeviceData(k, sizeof(data[0]), data, &n, 0) == DI_OK)
+                events = (int)n;
+            IDirectInputDevice8_Unacquire(k);
+            IDirectInputDevice8_Release(k);
+        }
+        if (IDirectInput8_CreateDevice(di, &sys_mouse, &m, NULL) == DI_OK) {
+            DIDATAFORMAT f = {sizeof(f), sizeof(DIOBJECTDATAFORMAT), 2, sizeof(DIMOUSESTATE), 0, NULL};
+            IDirectInputDevice8_SetDataFormat(m, &f);
+            IDirectInputDevice8_Acquire(m);
+            DIMOUSESTATE ms;
+            mouse = IDirectInputDevice8_GetDeviceState(m, sizeof(ms), &ms);
+            IDirectInputDevice8_Release(m);
+        }
+        IDirectInput8_Release(di);
+    }
+    HMODULE xi = LoadLibraryA("xinput1_4.dll");
+    typedef DWORD(WINAPI * state_fn)(DWORD, void *);
+    state_fn get = xi ? (state_fn)(void *)GetProcAddress(xi, "XInputGetState") : NULL;
+    BYTE pad[16];
+    printf("dinput load=%d create=%lx devices=%d kbd=%lx acquire=%lx state=%lx events=%d mouse=%lx xinput=%lu\n",
+           dll != NULL, made, devices, kbd, acq, state, events, mouse, get ? get(0, pad) : 0);
+}
+
 int main(void)
 {
     DWORD len = 0;
@@ -147,5 +206,6 @@ int main(void)
     hook_test();
     sandbox_test();
     window_test();
+    input_test();
     return 0;
 }

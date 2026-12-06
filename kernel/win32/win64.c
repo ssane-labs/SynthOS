@@ -159,10 +159,15 @@ static void release_file(uint64_t v)
 
 #define OUT_UNSET 0xfeedf00du
 
-static NORETURN void missing(struct w64_stub *s)
+/* every 64-bit caller pops its own arguments, so a function this system lacks just fails, the way a stub does */
+static uint64_t missing(struct w64_stub *s)
 {
-    ksnprintf(w32->message, sizeof(w32->message), "%s!%s is not supported yet (64-bit)", s->module, s->name);
-    w32_exit(STATUS_ENTRYPOINT_NOT_FOUND);
+    if (!(s->flags & W64F_LOGGED)) {
+        s->flags |= W64F_LOGGED;
+        klog("win64: %s!%s is missing, the call fails", s->module, s->name);
+    }
+    uint32_t r = w32_missing_result(s->module, s->name);
+    return r & 0x80000000u ? w64_sx(r) : r;
 }
 
 static uint64_t dispatch(struct w64_stub *s, uint64_t *a, const uint64_t *f)
@@ -172,7 +177,7 @@ static uint64_t dispatch(struct w64_stub *s, uint64_t *a, const uint64_t *f)
     if (s->fn)
         return s->fn(a, f, s->target);
     if (!s->target)
-        missing(s);
+        return missing(s);
     if (s->flags & W64F_MATH)
         return w64_math(s->target, (int)(s->flags >> 8 & 0xff), a, f);
     uint32_t args[MAX_ARGS];
@@ -538,7 +543,7 @@ static bool build_peb64(void)
     put32(params + 4, 0x400);
     put32(params + 8, 1);
     for (int i = 0; i < 3; i++)
-        put64(params + 0x20 + i * 8, U(w32_std_handle(i)));
+        put64(params + 0x20 + i * 8, U(w32_program_std_handle(i)));
     put_ustr(params + 0x60, w32->wargv[0]);
     put_ustr(params + 0x70, w32->cmdline_w);
     put64(params + 0x80, U(w32->env_block_w));
@@ -604,6 +609,7 @@ void w64_tls_callbacks(uint32_t reason)
 void w64_cleanup(void)
 {
     crt_slots64 = 0;
+    w64_audio_cleanup();
     w64_mem_cleanup();
 }
 
@@ -1703,10 +1709,7 @@ static bool process_copy(uint64_t *a, bool write)
         rp = P(r);
         if (p != self)
             w32_process_enter(self);
-        if (p == self)
-            memcpy(write ? rp : lp, write ? lp : rp, chunk);
-        else
-            ok = w32_cross_copy(p, write ? rp : lp, write ? lp : rp, chunk, write);
+        ok = w32_cross_copy(p, write ? rp : lp, write ? lp : rp, chunk, write);
         if (ok)
             done += chunk;
     }
@@ -1931,6 +1934,15 @@ static const struct w64_export msvcrt_exports[] = {
     W64_TO("_strftime_l", "strftime", 0),
     W64_TO("___mb_cur_max_l_func", "___mb_cur_max_func", 0),
     W64_TO("__std_terminate", "abort", 0),
+    /* C++ new and delete as msvcrt.dll exports them (MinGW's libstdc++ has its own) */
+    W64_TO("??2@YAPEAX_K@Z", "malloc", 0),
+    W64_TO("??_U@YAPEAX_K@Z", "malloc", 0),
+    W64_TO("??2@YAPEAX_KAEBUnothrow_t@std@@@Z", "malloc", 0),
+    W64_TO("??_U@YAPEAX_KAEBUnothrow_t@std@@@Z", "malloc", 0),
+    W64_TO("??3@YAXPEAX@Z", "free", 0),
+    W64_TO("??_V@YAXPEAX@Z", "free", 0),
+    W64_TO("??3@YAXPEAX_K@Z", "free", 0),
+    W64_TO("??_V@YAXPEAX_K@Z", "free", 0),
     W64_FN("wcstod", h_wcstod),
     W64_FN("atof", h_atof),
     W64_FN("_i64toa", h_i64to),

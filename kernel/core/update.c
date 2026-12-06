@@ -334,9 +334,11 @@ static int write_files(const char *root, const struct update_pkg *pkg)
     return err;
 }
 
-/* Updates the FAT volume at [start, start + count) of `root` if it is an EFI partition of this system. */
-static int try_esp(const struct update_pkg *pkg, struct blockdev *root, uint32_t start, uint32_t count,
-                   uint32_t system_lba, bool inside, int *written)
+/* Runs `fn` on the FAT volume at [start, start + count) of `root` if it is an EFI partition of this system,
+   mounting it for the moment if it is not mounted already. Returns 0 when it is not one, or what `fn`
+   returned. */
+static int on_esp(struct blockdev *root, uint32_t start, uint32_t count, uint32_t system_lba, bool inside,
+                  int (*fn)(const char *path, void *ctx), void *ctx)
 {
     const char *path = mounted_at(root, start);
     struct blockdev *dev = NULL;
@@ -363,11 +365,8 @@ static int try_esp(const struct update_pkg *pkg, struct blockdev *root, uint32_t
     bool ours = inside ? exists(path, "SYNTHOS/KERNEL.BIN") && (!exists(path, "SYNTHOS/SYSTEM.CFG") ||
                                                                  starts_us(path, system_lba))
                        : starts_us(path, system_lba);
-    if (ours) {
-        err = write_files(path, pkg);
-        if (!err)
-            (*written)++;
-    }
+    if (ours)
+        err = fn(path, ctx);
     if (dev) {
         int e2 = vfs_umount(path);
         if (!err)
@@ -379,11 +378,13 @@ static int try_esp(const struct update_pkg *pkg, struct blockdev *root, uint32_t
     return err;
 }
 
-static int write_esps(const struct update_pkg *pkg, struct blockdev *sys, int *written)
+/* Every EFI partition of this system: the one in its system area, then the ones on its disk whose SYSTEM.CFG
+   names it (next to Windows). `fn` returning > 0 stops the walk. */
+static int each_esp(struct blockdev *sys, int (*fn)(const char *path, void *ctx), void *ctx)
 {
     struct blockdev *root;
     uint32_t base = abs_start(sys, &root);
-    int err = try_esp(pkg, root, base + ESP_LBA, ESP_SECTORS, base, true, written);
+    int err = on_esp(root, base + ESP_LBA, ESP_SECTORS, base, true, fn, ctx);
     if (err || !sys->parent)
         return err;
     struct disk_map *map = kmalloc(sizeof(*map));
@@ -392,10 +393,66 @@ static int write_esps(const struct update_pkg *pkg, struct blockdev *sys, int *w
     if (disk_map_read(root, map) == 0)
         for (int i = 0; i < map->count && !err; i++)
             if (map->parts[i].kind == PART_EFI || !strncmp(map->parts[i].fs, "FAT", 3))
-                err = try_esp(pkg, root, map->parts[i].start, map->parts[i].count, base, false, written);
+                err = on_esp(root, map->parts[i].start, map->parts[i].count, base, false, fn, ctx);
     kfree(map);
     return err;
 }
+
+struct esp_write {
+    const struct update_pkg *pkg;
+    int written;
+};
+
+static int write_one(const char *path, void *ctx)
+{
+    struct esp_write *w = ctx;
+    int err = write_files(path, w->pkg);
+    if (!err)
+        w->written++;
+    return err;
+}
+
+static int write_esps(const struct update_pkg *pkg, struct blockdev *sys, int *written)
+{
+    struct esp_write w = {pkg, 0};
+    int err = each_esp(sys, write_one, &w);
+    *written = w.written;
+    return err;
+}
+
+#ifdef __x86_64__
+struct esp_take {
+    const char *rel;
+    char *data;
+    size_t size;
+};
+
+static int take_one(const char *path, void *ctx)
+{
+    struct esp_take *t = ctx;
+    char file[PATH_MAX_LEN];
+    ksnprintf(file, sizeof(file), "%s/%s", path, t->rel);
+    if (vfs_read_all(file, &t->data, &t->size) != 0)
+        return 0;
+    vfs_unlink(file);
+    return 1;
+}
+
+/* Takes a file left on this system's EFI partition (the Windows installer leaves what it learned from Windows
+   there): its contents, and it is removed. */
+int update_esp_take(const char *rel, char **data, size_t *size)
+{
+    struct blockdev *sys = hal_system_area();
+    struct esp_take t = {rel, NULL, 0};
+    if (!sys)
+        return E_NODEV;
+    if (each_esp(sys, take_one, &t) <= 0 || !t.data)
+        return E_NOENT;
+    *data = t.data;
+    *size = t.size;
+    return 0;
+}
+#endif
 
 static int write_boot(struct blockdev *sys, const struct update_pkg *pkg)
 {
@@ -403,12 +460,27 @@ static int write_boot(struct blockdev *sys, const struct update_pkg *pkg)
                              *k = update_file(pkg, "boot/kernel");
     /* the copy before the EFI partition holds what fits; the loader reads the whole kernel from that partition */
     uint32_t sectors = MIN((k->size + 511) / 512, (uint32_t)(ESP_LBA - KERNEL_LBA));
-    uint8_t *buf = kzalloc((size_t)(STAGE2_SECTORS + sectors) * 512);
+    /* stage 2 and the kernel follow each other from sector 1; written 64 KB at a time (a buffer the size of the
+       kernel may not be there in a small memory) */
+    enum { CHUNK = 128 };
+    uint8_t *buf = kmalloc(CHUNK * 512);
     if (!buf)
         return E_NOMEM;
-    memcpy(buf, s2->data, s2->size);
-    memcpy(buf + STAGE2_SECTORS * 512, k->data, MIN(k->size, sectors * 512));
-    int err = block_write(sys, 1, STAGE2_SECTORS + sectors, buf);
+    uint32_t total = STAGE2_SECTORS + sectors;
+    int err = 0;
+    for (uint32_t at = 0; at < total && !err; at += CHUNK) {
+        uint32_t n = MIN((uint32_t)CHUNK, total - at);
+        memset(buf, 0, (size_t)n * 512);
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t sec = at + i;
+            const uint8_t *src = sec < STAGE2_SECTORS ? s2->data : k->data;
+            size_t size = sec < STAGE2_SECTORS ? s2->size : k->size;
+            size_t off = (size_t)(sec < STAGE2_SECTORS ? sec : sec - STAGE2_SECTORS) * 512;
+            if (off < size)
+                memcpy(buf + (size_t)i * 512, src + off, MIN((size_t)512, size - off));
+        }
+        err = block_write(sys, 1 + at, n, buf);
+    }
     kfree(buf);
     if (err)
         return err;

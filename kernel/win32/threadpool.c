@@ -138,8 +138,9 @@ static BOOL WINAPI TrySubmitThreadpoolCallback(void *callback, void *context, vo
 }
 
 /* registered waits call back with (context, timed out) */
-static void WINAPI tp_fired(struct tp_item *it, uint8_t timed_out)
+static void WINAPI tp_fired(struct tp_item *it, DWORD timed_out_arg)
 {
+    uint8_t timed_out = (uint8_t)timed_out_arg;
     if (it->closing)
         return;
     __sync_fetch_and_add(&it->running, 1);
@@ -231,8 +232,9 @@ struct tq_timer {
     bool closing;
 };
 
-static void WINAPI tq_fired(struct tq_timer *t, uint8_t timed_out)
+static void WINAPI tq_fired(struct tq_timer *t, DWORD timed_out_arg)
 {
+    uint8_t timed_out = (uint8_t)timed_out_arg;
     UNUSED(timed_out);
     if (t->closing)
         return;

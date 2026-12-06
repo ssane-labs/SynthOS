@@ -1,4 +1,5 @@
 #include <synth/error.h>
+#include <synth/hal.h>
 #include <synth/keys.h>
 #include <synth/shell.h>
 #include <synth/string.h>
@@ -217,3 +218,24 @@ static const struct setting s_keyboard = {"keyboard", "<layout>,<layout>,... (us
                                           "input languages, the primary one first; Win+Space switches between them",
                                           get_keyboard, set_keyboard};
 SETTING(s_keyboard);
+
+static void get_sticky(char *buf, size_t cap)
+{
+    setting_flag_get(hal_sticky_keys(-1) >> 8 & 1, buf, cap);
+}
+
+static int set_sticky(struct shell *sh, const char *value)
+{
+    UNUSED(sh);
+    bool on;
+    int err = setting_flag(value, &on);
+    if (!err)
+        hal_sticky_keys(on);
+    return err;
+}
+
+static const struct setting s_sticky = {"stickykeys", "on|off",
+                                        "Shift, Ctrl and Alt pressed on their own hold for the next key (Shift five "
+                                        "times turns this on or off)",
+                                        get_sticky, set_sticky};
+SETTING(s_sticky);

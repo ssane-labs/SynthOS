@@ -50,11 +50,13 @@ struct sock {
     int accept_count;
 };
 
-extern struct sock net_socks[NET_MAX_SOCKETS];
+extern struct sock *net_socks;
 
 uint16_t net_checksum(const void *data, size_t length, uint32_t sum);
 uint32_t net_pseudo_sum(uint32_t src, uint32_t dst, uint8_t proto, uint16_t length);
 int ip_send(uint32_t src, uint32_t dst, uint8_t proto, const void *payload, size_t length);
+int ip_send_via(struct net_iface *ifc, uint32_t src, uint32_t dst, uint8_t proto, const void *payload,
+                size_t length);
 uint32_t net_source_for(uint32_t dst);
 bool net_is_local(uint32_t ip);
 uint64_t net_now(void);

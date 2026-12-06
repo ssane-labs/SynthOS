@@ -180,6 +180,17 @@ static BOOL WINAPI SHGetSpecialFolderPathW(HANDLE wnd, LPWSTR out, int csidl, BO
 
 static LPWSTR *WINAPI CommandLineToArgvW(LPCWSTR line, int *argc)
 {
+    /* an empty line stands for the program itself: argc 1, its path */
+    WCHAR self[PATH_MAX_LEN + 2];
+    if (!line || !*line) {
+        typedef DWORD WINAPI (*module_fn)(HANDLE, WCHAR *, DWORD);
+        module_fn get = (module_fn)w32_builtin_lookup("kernel32.dll", "GetModuleFileNameW");
+        DWORD n = get ? get(NULL, self + 1, PATH_MAX_LEN) : 0;
+        self[0] = '"';
+        self[n + 1] = '"';
+        self[n + 2] = 0;
+        line = self;
+    }
     size_t len = w32_wcslen(line);
     LPWSTR *argv = w32_alloc(sizeof(LPWSTR) * (len / 2 + 2) + (len + 1) * sizeof(WCHAR));
     if (!argv)
@@ -231,7 +242,12 @@ static uint32_t shell_thunk(void *line)
     return (uint32_t)shell_exec(w32->ctx->sh, line);
 }
 
-void (*winshell_open_hook)(const char *target);
+static void (*winshell_open_hook)(const char *target);
+
+void winshell_set_open_hook(void (*hook)(const char *target))
+{
+    winshell_open_hook = hook;
+}
 
 static bool program_ext(const char *ext)
 {

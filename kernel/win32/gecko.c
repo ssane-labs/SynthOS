@@ -57,8 +57,25 @@ STUB(DestroyPrivateObjectSecurity, 1, 1, 0)
 STUB(SetKernelObjectSecurity, 3, 1, 0)
 
 /* avrt, ktmw32, cfgmgr32 */
-STUB(AvSetMmThreadCharacteristicsA, 2, 1, 0)
-STUB(AvRevertMmThreadCharacteristics, 1, 1, 0)
+/* MMCSS: the thread answers in time (audio): it wakes ahead of busy threads */
+static HANDLE WINAPI AvSetMmThreadCharacteristicsA(const char *task, DWORD *index)
+{
+    UNUSED(task);
+    if (index)
+        *index = 1;
+    if (w32->current)
+        w32_set_urgent(w32->current, true);
+    return (HANDLE)(uintptr_t)(w32->current ? w32->current->id : 1);
+}
+
+static BOOL WINAPI AvRevertMmThreadCharacteristics(HANDLE h)
+{
+    UNUSED(h);
+    if (w32->current && w32->current->priority < 2)
+        w32_set_urgent(w32->current, false);
+    return TRUE;
+}
+
 STUB(CreateTransaction, 7, (uint32_t)-1, ERROR_CALL_NOT_IMPLEMENTED)
 STUB(CommitTransaction, 1, 0, ERROR_CALL_NOT_IMPLEMENTED)
 STUB(CM_Register_Notification, 4, 19, 0)
@@ -222,8 +239,9 @@ static DWORD WINAPI GetProcessIdOfThread(HANDLE thread)
     return pid();
 }
 
-static BOOL WINAPI GetTimeZoneInformationForYear(uint16_t year, void *dynamic, void *tzi)
+static BOOL WINAPI GetTimeZoneInformationForYear(DWORD year_arg, void *dynamic, void *tzi)
 {
+    uint16_t year = (uint16_t)year_arg;
     UNUSED(year);
     UNUSED(dynamic);
     DWORD(WINAPI * get)(void *) = fn("kernel32.dll", "GetTimeZoneInformation");
@@ -251,6 +269,53 @@ STUB(NtCancelIoFileEx, 3, 0xc0000225u, 0)
 STUB(NtDeviceIoControlFile, 10, 0xc0000002u, 0)
 STUB(NtOpenDirectoryObject, 3, 0xc0000034u, 0)
 STUB(NtQueryDirectoryObject, 7, 0x8000001au, 0)
+#if defined(SYNTH_X32) || defined(SYNTH_W32SIG)
+/* no object-manager links to open and no drivers to load; programs probing for them carry on without */
+STUB(NtOpenSymbolicLinkObject, 3, 0xc0000034u, 0)
+STUB(NtQuerySymbolicLinkObject, 3, 0xc0000008u, 0)
+STUB(NtLoadDriver, 1, 0xc0000061u, 0)
+STUB(NtUnloadDriver, 1, 0xc0000061u, 0)
+STUB0(RtlGetUnloadEventTrace, 0)
+STUB(DevNodeStatus, 4, 0xd, 0)
+
+/* the unload trace: element size, count and the array; none recorded */
+static void WINAPI RtlGetUnloadEventTraceEx(uint32_t **size, uint32_t **count, void **trace)
+{
+    static uint32_t zero;
+    static uint8_t empty[8];
+    if (size)
+        *size = &zero;
+    if (count)
+        *count = &zero;
+    if (trace)
+        *trace = empty;
+}
+
+/* EXPLICIT_ACCESS entries of a DACL; none are reported, which callers read as an empty list */
+static DWORD WINAPI GetExplicitEntriesFromAclW(void *acl, ULONG *count, void **list)
+{
+    UNUSED(acl);
+    if (count)
+        *count = 0;
+    if (list)
+        *list = NULL;
+    return 0;
+}
+
+/* registry reflection between the 32- and 64-bit views is gone since Windows 7: on and off both succeed */
+STUB(RegDisableReflectionKey, 1, 0, 0)
+
+static LONG WINAPI RegQueryReflectionKey(HANDLE key, BOOL *disabled)
+{
+    UNUSED(key);
+    if (disabled)
+        *disabled = TRUE;
+    return 0;
+}
+
+/* no WPAD here: the answer Windows gives when no proxy script is found */
+STUB(WinHttpDetectAutoProxyConfigUrl, 2, 0, 12180)
+#endif
 
 struct unicode_string {
     uint16_t length, max_length;
@@ -342,7 +407,6 @@ STUB(GetGUIThreadInfo, 2, 0, ERROR_CALL_NOT_IMPLEMENTED)
 STUB(GetGestureInfo, 2, 0, ERROR_NOT_SUPPORTED)
 STUB0(GetOpenClipboardWindow, 0)
 STUB(GetPointerFrameTouchInfo, 3, 0, ERROR_NOT_SUPPORTED)
-STUB(GetRawInputDeviceInfoA, 4, (uint32_t)-1, 0)
 STUB(GetTouchInputInfo, 4, 0, ERROR_NOT_SUPPORTED)
 STUB0(InSendMessage, 0)
 STUB(InSendMessageEx, 1, 0, 0)
@@ -379,17 +443,38 @@ static BOOL WINAPI InternetGetConnectedStateExW(DWORD *flags, WCHAR *name, DWORD
 }
 
 static const struct w32_export gecko_advapi32[] = {
-    W32_FN(CreatePrivateObjectSecurityEx), W32_FN(CredDeleteA), W32_FN(CredFree), W32_FN(CredReadA),
-    W32_FN(CredWriteA), W32_FN(DestroyPrivateObjectSecurity),
+    W32_FN(CreatePrivateObjectSecurityEx),
+    W32_FN(CredDeleteA),
+    W32_FN(CredFree),
+    W32_FN(CredReadA),
+    W32_FN(CredWriteA),
+    W32_FN(DestroyPrivateObjectSecurity),
     W32_FN(SetKernelObjectSecurity),
+#if defined(SYNTH_X32) || defined(SYNTH_W32SIG)
+    W32_FN(GetExplicitEntriesFromAclW),
+    W32_AS("GetExplicitEntriesFromAclA", GetExplicitEntriesFromAclW),
+    W32_FN(RegDisableReflectionKey),
+    W32_AS("RegEnableReflectionKey", RegDisableReflectionKey),
+    W32_FN(RegQueryReflectionKey),
+#endif
 };
+#if defined(SYNTH_X32) || defined(SYNTH_W32SIG)
+static const struct w32_export gecko_winhttp[] = {W32_FN(WinHttpDetectAutoProxyConfigUrl)};
+W32_EXPORTS(gecko_winhttp_module, "winhttp.dll", gecko_winhttp);
+#endif
 static const struct w32_export gecko_avrt[] = {W32_FN(AvSetMmThreadCharacteristicsA),
                                                W32_AS("AvSetMmThreadCharacteristicsW", AvSetMmThreadCharacteristicsA),
                                                W32_FN(AvRevertMmThreadCharacteristics)};
 static const struct w32_export gecko_ktmw32[] = {W32_FN(CreateTransaction), W32_FN(CommitTransaction)};
-static const struct w32_export gecko_cfgmgr32[] = {W32_FN(CM_Register_Notification), W32_FN(CM_Unregister_Notification),
-                                                   W32_FN(CM_Get_Device_Interface_List_SizeW),
-                                                   W32_FN(CM_Get_Device_Interface_ListW)};
+static const struct w32_export gecko_cfgmgr32[] = {
+    W32_FN(CM_Register_Notification),
+    W32_FN(CM_Unregister_Notification),
+    W32_FN(CM_Get_Device_Interface_List_SizeW),
+    W32_FN(CM_Get_Device_Interface_ListW),
+#if defined(SYNTH_X32) || defined(SYNTH_W32SIG)
+    W32_AS("CM_Get_DevNode_Status", DevNodeStatus),
+#endif
+};
 static const struct w32_export gecko_crypt32[] = {W32_FN(CertNameToStrA), W32_FN(CryptMsgOpenToDecode),
                                                   W32_FN(CryptMsgUpdate), W32_FN(CryptBinaryToStringW)};
 static const struct w32_export gecko_d3dcompiler[] = {W32_FN(D3DCompile)};
@@ -419,8 +504,21 @@ static const struct w32_export gecko_kernel32[] = {
 };
 static const struct w32_export gecko_msimg32[] = {W32_FN(GradientFill)};
 static const struct w32_export gecko_ntdll[] = {
-    W32_FN(NtCancelIoFileEx), W32_FN(NtDeviceIoControlFile), W32_FN(NtOpenDirectoryObject),
-    W32_FN(NtQueryDirectoryObject), W32_FN(RtlDosPathNameToNtPathName_U_WithStatus),
+    W32_FN(NtCancelIoFileEx),
+    W32_FN(NtDeviceIoControlFile),
+    W32_FN(NtOpenDirectoryObject),
+    W32_FN(NtQueryDirectoryObject),
+    W32_FN(RtlDosPathNameToNtPathName_U_WithStatus),
+#if defined(SYNTH_X32) || defined(SYNTH_W32SIG)
+    W32_FN(NtOpenSymbolicLinkObject),
+    W32_FN(NtQuerySymbolicLinkObject),
+    W32_FN(NtLoadDriver),
+    W32_FN(NtUnloadDriver),
+    W32_AS("ZwOpenSymbolicLinkObject", NtOpenSymbolicLinkObject),
+    W32_AS("ZwLoadDriver", NtLoadDriver),
+    W32_FN(RtlGetUnloadEventTrace),
+    W32_FN(RtlGetUnloadEventTraceEx),
+#endif
 };
 static const struct w32_export gecko_ole32[] = {
     W32_FN(CoGetCallerTID), W32_FN(CoRegisterChannelHook), W32_FN(OleFlushClipboard), W32_FN(OleGetClipboard),
@@ -441,7 +539,7 @@ static const struct w32_export gecko_user32[] = {
     W32_FN(BroadcastSystemMessageW), W32_FN(CloseGestureInfoHandle), W32_FN(CreateCaret), W32_FN(DestroyCaret),
     W32_FN(ShowCaret), W32_FN(CreateSyntheticPointerDevice), W32_FN(InjectSyntheticPointerInput),
     W32_FN(GetAutoRotationState), W32_FN(GetClassWord), W32_FN(GetGUIThreadInfo), W32_FN(GetGestureInfo),
-    W32_FN(GetOpenClipboardWindow), W32_FN(GetPointerFrameTouchInfo), W32_FN(GetRawInputDeviceInfoA),
+    W32_FN(GetOpenClipboardWindow), W32_FN(GetPointerFrameTouchInfo),
     W32_FN(GetTouchInputInfo), W32_FN(InSendMessage), W32_FN(InSendMessageEx),
     W32_FN(IsGUIThread), W32_FN(RegisterTouchWindow), W32_FN(ReplyMessage), W32_FN(SetGestureConfig),
     W32_FN(SetSysColors), W32_FN(WaitForInputIdle), W32_FN(GetKeyboardLayoutNameA),

@@ -16,6 +16,7 @@ struct netdev {
     int (*receive)(struct netdev *dev, void *frame, size_t cap);
     bool (*link)(struct netdev *dev);
     void *priv;
+    bool wireless; /* named wlanN: a Wi-Fi station (kernel/net/wifi.c) */
 };
 
 struct net_iface {
@@ -70,6 +71,7 @@ uint32_t net_activity(void);
 void net_wait(int ms);
 void net_await_address(void);
 struct net_iface *net_interface(int index);
+struct net_iface *net_iface_of(struct netdev *dev);
 int net_interface_count(void);
 bool net_interface_addr(int index, uint32_t *ip, uint32_t *mask);
 bool net_enabled(void);

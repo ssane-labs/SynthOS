@@ -1,6 +1,7 @@
 #include <synth/config.h>
 #if CONFIG_GUI
 #include <synth/codepage.h>
+#include <synth/log.h>
 #include <synth/string.h>
 
 #include "w32gui.h"
@@ -179,6 +180,10 @@ const struct ui_font *w32_pick_font(int height, int weight, const char *face, in
         return weight >= 600 ? &font_bold : &font_sans;
     if (h <= 23)
         return &font_title;
+#ifdef __x86_64__
+    if (h >= 36)
+        return &font_hero;
+#endif
     return &font_large;
 }
 
@@ -443,6 +448,13 @@ COLORREF w32_dc_text_color(HANDLE h)
     return d ? d->s.text : 0;
 }
 
+void w32_dc_set_text_color(HANDLE h, COLORREF color)
+{
+    struct w32_dc *d = dc_of(h);
+    if (d)
+        d->s.text = color;
+}
+
 static uint32_t brush_color(struct w32_dc *d, struct gdi_obj *b, bool *none)
 {
     *none = !b || b->style == BS_NULL;
@@ -484,6 +496,17 @@ void w32_fill_brush(HANDLE h, const RECT *r, HANDLE brush)
     struct rect area = {t.ox + r->left, t.oy + r->top, r->right - r->left, r->bottom - r->top};
     fill(&t, area, color);
     damage(d, &t, area);
+}
+
+/* the colour a solid brush paints with on dc, for controls that keep their text readable on it */
+bool w32_brush_rgb(HANDLE h, HANDLE brush, uint32_t *rgb)
+{
+    struct w32_dc *d = dc_of(h);
+    struct gdi_obj *b = brush_of(brush);
+    bool none = true;
+    if (d && b)
+        *rgb = brush_color(d, b, &none);
+    return d && b && !none;
 }
 
 static int WINAPI FillRect(HANDLE dc, const RECT *r, HANDLE brush)
@@ -2290,7 +2313,7 @@ static int layout_lines(const struct ui_font *f, const char *s, int width, UINT 
     return count;
 }
 
-static void strip_prefix(char *s)
+void w32_strip_prefix(char *s)
 {
     char *out = s;
     for (char *p = s; *p; p++) {
@@ -2311,7 +2334,7 @@ static int draw_text_box(HANDLE h, char *u, RECT *r, UINT format, int tab_chars)
     if (!d)
         return 0;
     if (!(format & DT_NOPREFIX))
-        strip_prefix(u);
+        w32_strip_prefix(u);
     const struct ui_font *f = dc_font(d);
     int width = r->right - r->left;
     int tabs = format & DT_EXPANDTABS ? (tab_chars > 0 ? tab_chars : 8) * MAX(gfx_text_width(f, "x"), 1) : 0;
@@ -2490,11 +2513,16 @@ static BOOL WINAPI DeleteDC(HANDLE h)
 
 static struct gdi_obj *new_bitmap(int w, int h, void *bits, int bpp)
 {
+    w = MAX(w, 1);
+    int height = h < 0 ? -h : MAX(h, 1);
+    /* like Windows, a bitmap too large to hold fails instead of wrapping its size */
+    if (w > 0x10000 || height > 0x10000 || (uint64_t)w * (uint64_t)height * (uint64_t)MAX(bpp, 1) > 8ull << 30) {
+        klog("win32: bitmap of %d x %d at %d bits refused", w, height, bpp);
+        return NULL;
+    }
     struct gdi_obj *o = new_obj(OBJ_BITMAP);
     if (!o)
         return NULL;
-    w = MAX(w, 1);
-    int height = h < 0 ? -h : MAX(h, 1);
     o->bpp = bpp;
     size_t stride = (size_t)(((w * bpp + 31) / 32) * 4);
     if (!bits) {

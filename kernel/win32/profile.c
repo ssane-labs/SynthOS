@@ -597,8 +597,9 @@ static WORD WINAPI FindAtomW(LPCWSTR s)
     return a;
 }
 
-static WORD WINAPI DeleteAtom(WORD a)
+static WORD WINAPI DeleteAtom(DWORD a_arg)
 {
+    WORD a = (WORD)a_arg;
     if (a < 0xc000)
         return 0;
     struct atom *e = a - 0xc000 < ATOM_MAX ? &atoms[a - 0xc000] : NULL;
@@ -630,13 +631,15 @@ static UINT atom_name(WORD a, char *out, int cap)
     return (UINT)strlen(out);
 }
 
-static UINT WINAPI GetAtomNameA(WORD a, LPSTR out, int cap)
+static UINT WINAPI GetAtomNameA(DWORD a_arg, LPSTR out, int cap)
 {
+    WORD a = (WORD)a_arg;
     return atom_name(a, out, cap);
 }
 
-static UINT WINAPI GetAtomNameW(WORD a, LPWSTR out, int cap)
+static UINT WINAPI GetAtomNameW(DWORD a_arg, LPWSTR out, int cap)
 {
+    WORD a = (WORD)a_arg;
     char name[260];
     UINT n = atom_name(a, name, sizeof(name));
     if (!n || !out || cap <= 0)

@@ -86,5 +86,41 @@ for i in range(3):
         rsa.RSAPublicNumbers(65537,n).public_key().verify(sig,msg,padding.PKCS1v15(),hashes.SHA256()); ok='valid'
     except Exception: ok='invalid'
     check('rsasign', ok, 'valid')
+# WPA2: the passphrase hash, the key expansion, the group key wrap and CCMP
+from cryptography.hazmat.primitives.ciphers.aead import AESCCM
+from cryptography.hazmat.primitives import keywrap
+# IEEE 802.11i-2004 J.4: "password" on the network "IEEE"
+check('pbkdf2-ieee', run('pbkdf2', b'password'.hex(), b'IEEE'.hex(), '4096', '32')[0],
+      'f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e')
+for pl, sl, r, n in [(8, 4, 1, 20), (13, 32, 2, 32), (63, 7, 4096, 32), (20, 20, 3, 50)]:
+    pw, salt = os.urandom(pl), os.urandom(sl)
+    check('pbkdf2', run('pbkdf2', pw.hex(), salt.hex(), str(r), str(n))[0],
+          hashlib.pbkdf2_hmac('sha1', pw, salt, r, n).hex())
+for n in [16, 48, 64, 80]:
+    k, d = os.urandom(32), os.urandom(76)
+    label = b'Pairwise key expansion\0'
+    want = b''.join(hmac.new(k, label + d + bytes([i]), hashlib.sha1).digest() for i in range(4))[:n]
+    check('prf%d' % n, run('prf', k.hex(), 'Pairwise key expansion', d.hex(), str(n))[0], want.hex())
+for kl in [16, 32]:
+    for n in [2, 3, 4, 5]:
+        k, d = os.urandom(kl), os.urandom(n * 8)
+        check('wrap%d-%d' % (kl, n), run('wrap', k.hex(), d.hex()),
+              [keywrap.aes_key_wrap(k, d).hex(), 'unwrap-ok', 'tamper-refused'])
+for pl in [0, 1, 15, 16, 17, 100, 1500]:
+    for al in [22, 24, 28, 30]:
+        k, nonce, aad, d = os.urandom(16), os.urandom(13), os.urandom(al), os.urandom(pl)
+        want = AESCCM(k, tag_length=8).encrypt(nonce, d, aad).hex()
+        check('ccm%d-%d' % (pl, al), run('ccm', k.hex(), nonce.hex(), aad.hex(), d.hex() if pl else ''),
+              [want, 'open-ok', 'tamper-refused'])
+# AES-XTS of disks: the sector number as a little-endian 16-byte tweak
+for kl in [32, 64]:
+    for sector, count in [(0, 1), (1, 2), (123456789, 3), (2**40 + 5, 1)]:
+        k, d = os.urandom(kl), os.urandom(512 * count)
+        want = b''.join(Cipher(algorithms.AES(k), modes.XTS((sector + i).to_bytes(16, 'little'))).encryptor()
+                        .update(d[512 * i:512 * (i + 1)]) for i in range(count)).hex()
+        check('xts%d-%d' % (kl, sector), run('xts', k.hex(), str(sector), d.hex()), [want, 'back-ok'])
+pw, salt = os.urandom(12), os.urandom(32)
+check('pbkdf2-sha256', run('pbkdf2', pw.hex(), salt.hex(), '1000', '32', 'sha256')[0],
+      hashlib.pbkdf2_hmac('sha256', pw, salt, 1000, 32).hex())
 print("crypto tests: %d failures" % fails)
 sys.exit(1 if fails else 0)

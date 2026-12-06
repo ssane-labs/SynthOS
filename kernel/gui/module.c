@@ -328,6 +328,15 @@ void assistant_toggle(void)
         gui_notify("Assistant", "Get the Assistant from the App Store: a chat with an AI that runs on this computer.");
 }
 
+void assistant_dictate(void)
+{
+    const struct assistant_service *a = assistant();
+    if (a && a->dictate)
+        a->dictate();
+    else if (gui_ai.on)
+        gui_notify("Dictation", "Dictation comes with the Assistant from the App Store; it runs on this computer.");
+}
+
 bool gui_module_shown(const char *name)
 {
     const struct module *m = find(name);
@@ -361,8 +370,10 @@ bool gui_module_owns(const struct gui_app *app)
 
 void gui_module_tick(void)
 {
+    if (gui_narrator_on) /* the screen reader is a module: on from the start, it must be there */
+        gui_module_load_all();
     for (int i = 0; i < module_count; i++)
-        if (modules[i].shown && modules[i].tick)
+        if ((modules[i].shown || !modules[i].app) && modules[i].tick) /* an extension is always on */
             modules[i].tick();
 }
 

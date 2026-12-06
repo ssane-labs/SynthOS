@@ -1966,8 +1966,9 @@ static int WINAPI GdipDeleteFontFamily(void *family)
     return Ok;
 }
 
-static int WINAPI GdipGetFamilyName(void *family, WCHAR *name, WORD lang)
+static int WINAPI GdipGetFamilyName(void *family, WCHAR *name, DWORD lang_arg)
 {
+    WORD lang = (WORD)lang_arg;
     UNUSED(lang);
     struct gp_font *f = FAMILY(family) ? FAMILY(family) : FONT(family);
     if (!f || !name)
@@ -2078,8 +2079,9 @@ static int WINAPI GdipGetLogFontW(void *font, void *graphics, LONG *lf)
     return Ok;
 }
 
-static int WINAPI GdipCreateStringFormat(int flags, WORD lang, void **out)
+static int WINAPI GdipCreateStringFormat(int flags, DWORD lang_arg, void **out)
 {
+    WORD lang = (WORD)lang_arg;
     UNUSED(lang);
     struct gp_format *f = out ? gp_new(GP_FORMAT, sizeof(*f)) : NULL;
     if (!f)

@@ -165,8 +165,13 @@ static void paint(struct w32_window *w, struct dtp *d)
             x += gfx_text_width(f, sep);
         }
     }
-    int ax = r.x + r.w - 14;
-    gfx_text(p.c, ax, y, f, (w->style & DTS_UPDOWN) || is_time(w) ? "^" : "v", style.secondary);
+    struct rect a = {r.x + r.w - 16, r.y, 14, r.h};
+    if ((w->style & DTS_UPDOWN) || is_time(w)) {
+        w32_draw_arrow(p.c, (struct rect){a.x, a.y, a.w, a.h / 2 + 1}, 0, style.secondary);
+        w32_draw_arrow(p.c, (struct rect){a.x, a.y + a.h / 2 - 1, a.w, a.h / 2 + 1}, 1, style.secondary);
+    } else {
+        w32_draw_arrow(p.c, a, 1, style.secondary);
+    }
     w32_ctl_end(w, &p);
 }
 
