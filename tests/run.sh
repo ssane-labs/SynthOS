@@ -1263,8 +1263,8 @@ config opentext Viewer; config opentext; config opentext default
 opentext = Viewer
 config openimage nosuchapp
 openimage: invalid value 'nosuchapp'
-fetch | grep "Nebula"
-SynthOS 1.2 "Nebula"
+fetch | grep "Quasar"
+SynthOS 1.3 "Quasar"
 music list
 2  Better Days - SynthOS Lofi
 music play 3; music status

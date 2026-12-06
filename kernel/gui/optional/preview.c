@@ -883,8 +883,8 @@ static void scene(struct mini *m, struct canvas *c, struct rect s, const char *p
         struct rect win = centered(s, s.w * 70 / 100, s.h * 70 / 100);
         gfx_drop_shadow(c, win, 14, 16, 90, 6);
         gfx_round(c, win, 14, ALPHA(0xff10131a, 240));
-        static const char *const lines[] = {"root@synth ~ > uname", "SynthOS 1.2 Nebula x86-64", "root@synth ~ > ls /mnt",
-                                            "hdcp1/  hdcp2/", "root@synth ~ > _"};
+        static const char *const lines[] = {"root@synth ~ > uname", "SynthOS 1.3 Quasar x86-64",
+                                            "root@synth ~ > ls /mnt", "hdcp1/  hdcp2/", "root@synth ~ > _"};
         int shown = (int)(ms / 700 % 7);
         for (int i = 0; i < 5 && i < shown; i++)
             gfx_text(c, win.x + 16, win.y + 18 + i * 22, &font_mono, lines[i],
