@@ -595,6 +595,9 @@ update: $(IMAGE) $(OUT)/esp.img
 # Install from Windows without a USB stick (tools/windows): the system area and the bundle, the EFI files and the
 # scripts that put them next to Windows.
 WIN_DIR := $(BUILD)/synthos-windows$(SUFFIX)
+# SynthOS Setup.exe (built below): defined before 'windows' needs it as a prerequisite
+SETUP_EXE  := $(BUILD)/setup/setup.exe
+SETUP_WALL := rootfs/system/wallpapers/Glacier.jpg
 windows: $(IMAGE) $(OUT)/esp.img $(SETUP_EXE)
 	@echo "  WINDOWS $(WIN_DIR).zip"
 	@rm -rf $(WIN_DIR) $(WIN_DIR).zip && mkdir -p $(WIN_DIR)/EFI
@@ -616,8 +619,6 @@ windows: $(IMAGE) $(OUT)/esp.img $(SETUP_EXE)
 
 # SynthOS Setup.exe: the Windows app that installs (or removes) SynthOS next to Windows. The program is the same for
 # both builds; 'windows' appends the system to it (tools/mkwinsetup.py).
-SETUP_EXE  := $(BUILD)/setup/setup.exe
-SETUP_WALL := rootfs/system/wallpapers/Glacier.jpg
 W64RES     ?= $(shell command -v x86_64-w64-mingw32-windres 2>/dev/null)
 $(SETUP_EXE): tools/windows/setup/setup.c tools/windows/setup/setup.rc tools/windows/setup/setup.manifest \
               tools/mkwinsetup.py
