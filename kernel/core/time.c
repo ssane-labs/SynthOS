@@ -1,8 +1,10 @@
 #include <synth/error.h>
 #include <synth/fmt.h>
+#include <synth/hal.h>
 #include <synth/shell.h>
 #include <synth/string.h>
 #include <synth/time.h>
+#include <synth/vfs.h>
 
 static bool leap(int y)
 {
@@ -50,8 +52,16 @@ uint32_t time_now(void)
     return time_from_rtc(&t);
 }
 
-/* The hardware clock keeps UTC; clocks people read add the time zone. */
+/* The hardware clock keeps UTC; clocks people read add the time zone. Windows keeps it in local time instead,
+   so next to Windows ("auto" on a system installed from Windows, or "local") hal_rtc takes the zone off. */
 static int zone_minutes;
+static int rtc_mode; /* 0 auto, 1 utc, 2 local */
+
+static void rtc_sync(void)
+{
+    bool local = rtc_mode == 2 || (rtc_mode == 0 && vfs_exists("/home/.from-windows"));
+    hal_rtc_shift = local ? zone_minutes : 0;
+}
 
 void time_local(struct rtc_time *t)
 {
@@ -81,6 +91,7 @@ static int set_zone(struct shell *sh, const char *value)
     UNUSED(sh);
     if (!str_casecmp(value, "utc") || !str_casecmp(value, "gmt")) {
         zone_minutes = 0;
+        rtc_sync();
         return 0;
     }
     int sign = *value == '-' ? -1 : 1;
@@ -97,12 +108,34 @@ static int set_zone(struct shell *sh, const char *value)
     if (total < -12 * 60 || total > 14 * 60)
         return E_INVAL;
     zone_minutes = total;
+    rtc_sync();
     return 0;
 }
 
 static const struct setting s_zone = {"timezone", "UTC|+HH:MM|-HH:MM", "time zone for clocks, date and cal", get_zone,
                                       set_zone};
 SETTING(s_zone);
+
+static void get_rtc(char *buf, size_t cap)
+{
+    str_copy(buf, rtc_mode == 1 ? "utc" : rtc_mode == 2 ? "local" : "auto", cap);
+}
+
+static int set_rtc(struct shell *sh, const char *value)
+{
+    UNUSED(sh);
+    int mode = !strcmp(value, "auto") ? 0 : !strcmp(value, "utc") ? 1 : !strcmp(value, "local") ? 2 : -1;
+    if (mode < 0)
+        return E_INVAL;
+    rtc_mode = mode;
+    rtc_sync();
+    return 0;
+}
+
+static const struct setting s_rtc = {
+    "rtcclock", "auto|utc|local",
+    "what the hardware clock keeps (auto: local time when installed from Windows)", get_rtc, set_rtc};
+SETTING(s_rtc);
 
 int time_weekday(const struct rtc_time *t)
 {

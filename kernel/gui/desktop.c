@@ -954,6 +954,7 @@ static void drop_icons(void)
 }
 
 static void file_pick(struct window *owner, int index);
+static void item_pick(struct window *owner, int index);
 
 void desktop_mouse(int x, int y, unsigned button, bool down, int clicks)
 {
@@ -1025,13 +1026,51 @@ void desktop_mouse(int x, int y, unsigned button, bool down, int clicks)
         static const char *const items[] = {"Open", "", "Hide from Desktop"};
         ui_menu(NULL, x, y, items, ARRAY_SIZE(items), file_pick);
     } else if (button == BUTTON_RIGHT && hit >= 0) {
-        static const char *const items[] = {"Open", "", "Move to Trash"};
-        ui_menu(NULL, x, y, items, ARRAY_SIZE(items), file_pick);
+        static const char *const items[] = {"Open", "", "Rename…", "", "Move to Trash"};
+        ui_menu(NULL, x, y, items, ARRAY_SIZE(items), item_pick);
     } else if (button == BUTTON_RIGHT) {
         static const char *const items[] = {"New Folder", "Open Desktop in Files", "", "Clean Up", "Sort by Name",
                                             "", "Change Wallpaper…", "Edit Widgets…", "Open Terminal"};
         ui_menu(NULL, x, y, items, ARRAY_SIZE(items), desktop_pick);
     }
+}
+
+static char rename_from[PATH_MAX_LEN];
+
+static void rename_done(struct window *owner, const char *value)
+{
+    UNUSED(owner);
+    if (!rename_from[0] || !value || !*value || strchr(value, '/'))
+        return;
+    char dir[PATH_MAX_LEN], to[PATH_MAX_LEN];
+    str_copy(dir, rename_from, sizeof(dir));
+    char *slash = strrchr(dir, '/');
+    if (!slash)
+        return;
+    *slash = 0;
+    path_join(dir[0] ? dir : "/", value, to, sizeof(to));
+    if (strcmp(to, rename_from) && !vfs_exists(to) && vfs_rename(rename_from, to) == 0)
+        scan_desktop();
+    rename_from[0] = 0;
+}
+
+/* a file or folder on the desktop: Open, Rename… (the one under the pointer), Move to Trash (all selected) */
+static void item_pick(struct window *owner, int index)
+{
+    if (index == 4) {
+        file_pick(owner, 2);
+        return;
+    }
+    if (index != 2) {
+        file_pick(owner, 0);
+        return;
+    }
+    for (int i = 0; i < icon_count; i++)
+        if (icons[i].selected && !icons[i].volume) {
+            str_copy(rename_from, icons[i].path, sizeof(rename_from));
+            ui_prompt(NULL, "Rename", "Enter a new name:", path_basename(icons[i].path), rename_done);
+            return;
+        }
 }
 
 static void file_pick(struct window *owner, int index)

@@ -160,7 +160,7 @@ static const char *fetch_error(int err)
 
 /* The desktop runs a download from its loop (not inside an app's event) and keeps a small progress card drawn. */
 
-static char pending[HTTP_URL_MAX];
+static char pending[1024];
 static struct window *card;
 static int card_permille = -1;
 static uint64_t card_drawn;

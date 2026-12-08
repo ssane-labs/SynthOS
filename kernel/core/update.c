@@ -30,7 +30,7 @@
 #define RECORD 416
 #define DEFAULT_URL "https://github.com/ssane-labs/synthos/releases/latest/download/"
 
-static char update_url[HTTP_URL_MAX] = DEFAULT_URL;
+static char update_url[1024] = DEFAULT_URL;
 
 static void get_url(char *buf, size_t cap)
 {

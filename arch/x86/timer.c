@@ -1,4 +1,5 @@
 #include <synth/hal.h>
+#include <synth/time.h>
 
 #include "io.h"
 #include "usb.h"
@@ -164,7 +165,11 @@ void hal_rtc(struct rtc_time *t)
     t->year = (uint16_t)(2000 + bcd(cmos(0x09), binary));
     if (pm)
         t->hour = (uint8_t)((t->hour + 12) % 24);
+    if (hal_rtc_shift)
+        time_to_rtc((uint32_t)((int64_t)time_from_rtc(t) - hal_rtc_shift * 60), t);
 }
+
+int hal_rtc_shift;
 
 uint16_t pit_counter(void)
 {

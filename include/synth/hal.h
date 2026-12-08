@@ -160,7 +160,8 @@ void hal_profile_callers(bool on);
 /* samples only while `since` (a time in ms) is at least ms old; NULL samples always */
 void hal_profile_gate(volatile const uint64_t *since, uint32_t ms);
 void hal_sleep_ms(uint32_t ms);
-void hal_rtc(struct rtc_time *t);
+void hal_rtc(struct rtc_time *t); /* UTC: hal_rtc_shift is taken off */
+extern int hal_rtc_shift; /* minutes the hardware clock runs ahead of UTC (Windows keeps it in local time) */
 void hal_beep(uint32_t hz, uint32_t ms);
 int hal_audio_open(int rate);
 int hal_audio_space(void);

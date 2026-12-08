@@ -3071,7 +3071,11 @@ static void draw_tab(struct canvas *c, const struct slot *s, bool hot)
         gfx_round(c, (struct rect){r.x + 2, 8, r.w - 4, 24}, 8, hover_back());
     }
     int ix = t->label[0] ? r.x + 11 : r.x + (r.w - 16) / 2, iy = sel ? 12 : 12;
-    if (sel && loading())
+    if (sel && hot && !t->pinned) {
+        /* the open tab under the pointer: its icon turns into the close button */
+        gfx_round(c, (struct rect){ix - 3, iy - 3, 22, 22}, 6, hover_back());
+        gfx_symbol(c, ix + 3, iy + 3, SYM_CLOSE, 10, style.text);
+    } else if (sel && loading())
         spinner(c, ix + 8, iy + 8, style.text);
     else
         site_icon(c, ix, iy, 16, t->url, &t->icon);
@@ -3299,7 +3303,9 @@ static void strip(struct ui *ui, int W)
             continue;
         ui->consumed = true;
         br->tip_tab = -1;
-        if (e->button == BUTTON_MIDDLE) {
+        int ix = br->tabs[s->tab].label[0] ? s->r.x + 11 : s->r.x + (s->r.w - 16) / 2;
+        if (e->button == BUTTON_MIDDLE || (e->button == BUTTON_LEFT && s->tab == br->cur &&
+                                           !br->tabs[s->tab].pinned && e->x >= ix - 3 && e->x < ix + 19)) {
             close_tab(s->tab);
         } else if (e->button == BUTTON_RIGHT) {
             tab_menu(s->tab, e->x, e->y);
