@@ -2186,6 +2186,14 @@ static void pane_keyboard(struct page *p)
     static const char *const key_values[] = {"both", "windows", "mac"};
     choice(p, "System shortcuts", "Windows: Win+E, Win+D, Alt+Tab, Alt+F4. macOS: Cmd+Q, Cmd+Space, Cmd+Tab "
            "(Cmd is the Windows key)", "shortcuts", key_sets, key_values, 3, 300);
+#ifdef __x86_64__
+    static const char *const menus[] = {"Start menu", "Launchpad"};
+    static const char *const menu_values[] = {"start", "launchpad"};
+    choice(p, "Windows key opens",
+           "Start menu: search, apps on pages, recent files and the Assistant. Launchpad: all "
+           "apps on the whole screen",
+           "winmenu", menus, menu_values, 2, 300);
+#endif
     end(p, NULL);
     section(p, NULL);
     int rate = (int)number("keyrate", 30);

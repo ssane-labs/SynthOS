@@ -1396,6 +1396,50 @@ struct window *wm_popup(int x, int y, int pw, int ph, const struct window_ops *o
     return w;
 }
 
+#ifdef __x86_64__
+static void compose(int index, struct rect area);
+
+/* A layer a program draws whole (drawer.c): no frame, glass or shadow, and no open or close animation of the
+   window manager's own; with WIN_PASSIVE the pointer goes through it to what is below. */
+struct window *wm_layer(struct rect r, const struct window_ops *ops, void *data, unsigned flags)
+{
+    struct window *w = kzalloc(sizeof(*w));
+    if (!w)
+        return NULL;
+    w->ops = ops;
+    w->data = data;
+    w->flags = WIN_POPUP | WIN_BARE | WIN_NOSHADOW | flags;
+    w->space = current_space;
+    w->frame = r;
+    if (!alloc_surface(w)) {
+        kfree(w);
+        return NULL;
+    }
+    link_top(w);
+    restack();
+    damage_window(w);
+    return w;
+}
+
+/* The screen as it is under w, composed afresh rather than taken from the last frame, which may still show a
+   menu that has just closed */
+bool wm_capture_below(struct window *w, struct rect r, struct canvas *out)
+{
+    unsigned saved = w->flags;
+    w->flags |= WIN_HIDDEN;
+    bool was = rendering;
+    rendering = true;
+    for (int i = 0; i < screen_count; i++) {
+        struct rect a = rect_intersect(r, screens[i].area);
+        if (!rect_empty(a))
+            compose(i, a);
+    }
+    rendering = was;
+    w->flags = saved;
+    return wm_capture(r, out);
+}
+#endif
+
 static void free_glass(struct window *w)
 {
     if (!w->glass)
@@ -2418,7 +2462,8 @@ static enum hit_kind hit_test(int x, int y, struct window **out)
 {
     *out = NULL;
     for (struct window *w = top; w; w = w->below)
-        if (visible(w) && floating(w) && rect_contains(w->frame, x, y)) {
+        if (visible(w) && floating(w) && rect_contains(w->frame, x, y) &&
+            (w->flags & (WIN_PASSIVE | WIN_BARE)) != (WIN_PASSIVE | WIN_BARE)) {
             *out = w;
             return HIT_WINDOW;
         }

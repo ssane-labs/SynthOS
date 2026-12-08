@@ -635,6 +635,12 @@ int sb_sign_esp(const char *root, bool windows, bool shim)
     if (!err && done) {
         ksnprintf(path, sizeof(path), "%s/SYNTHOS/synthos-key.cer", root);
         err = sb_save_cert(path);
+#ifdef __x86_64__ /* and where the installer put the first key, the file one picks in the firmware's db      \
+                     settings */
+        ksnprintf(path, sizeof(path), "%s/SYNTHOS.CER", root);
+        if (!err)
+            err = sb_save_cert(path);
+#endif
     }
     return err ? err : done ? 0 : E_NOENT;
 }

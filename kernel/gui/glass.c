@@ -849,10 +849,12 @@ void glass_look_for(struct glass_look *look, enum glass_kind kind, int radius)
         look->tint = ALPHA(color_mix(dark ? RGB(34, 34, 38) : RGB(250, 250, 252), style.tint | 0xff000000u, dark ? 50 : 26),
                            look->liquid ? 160 : 180);
         look->solid_color = dark ? RGB(44, 44, 48) : RGB(246, 246, 248);
-        look->band = 12;
-        look->refract = 10;
+        look->band = 8;
+        look->refract = 8;
         look->scale = 6;
         look->blur = 4;
+        look->rim =
+            look->liquid ? 48 : 24; /* a strong rim frosts the edge over: the menu looked less clear there */
         if (look->liquid)
             look->outline = dark ? ALPHA(0, 90) : ALPHA(0, 14);
         break;

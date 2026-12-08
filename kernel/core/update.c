@@ -516,7 +516,10 @@ int update_apply(const struct update_pkg *pkg, char *msg, size_t cap)
     }
     ksnprintf(msg, cap, "Updated to %s (boot sectors%s). Restart to use it.%s", pkg->build,
               esps ? ", EFI partition" : "",
-              sb_key_created() ? " Secure Boot: enroll SYNTHOS\\synthos-key.cer once (the key of this PC)." : "");
+              sb_key_created()
+                  ? " Secure Boot: before restarting, add SYNTHOS.CER (this PC's new key, on the EFI "
+                    "partition) to the firmware's db once."
+                  : "");
     return 0;
 }
 
