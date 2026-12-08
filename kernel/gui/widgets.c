@@ -72,8 +72,21 @@ const struct widget *widget_hover_w, *widget_pressed_w;
 
 /* ---- storage */
 
+#ifdef __x86_64__
+static bool lock_board, lock_seen, lock_painting; /* the lock screen's own widgets (lockscreen.c) */
+#else
+#define lock_board false
+#endif
+
+static const char *board_name(void)
+{
+    return lock_board ? "lock" : look_current()->name;
+}
+
 static int look_index(void)
 {
+    if (lock_board)
+        return 8;
     return CLAMP((int)(look_current() - look_get(0)), 0, 7);
 }
 
@@ -220,7 +233,7 @@ static void load(void)
         return;
     clear_all();
     loaded_look = look_index();
-    const char *look = look_current()->name;
+    const char *look = board_name();
     char path[PATH_MAX_LEN], *data;
     size_t size;
     file_path(path, sizeof(path));
@@ -231,8 +244,12 @@ static void load(void)
     for (char *p = data, *end = data + size; p < end;) {
         char *nl = memchr(p, '\n', (size_t)(end - p));
         char *le = nl ? nl : end;
-        if ((size_t)(le - p) > ln && !strncmp(p, look, ln) && p[ln] == ' ')
+        if ((size_t)(le - p) > ln && !strncmp(p, look, ln) && p[ln] == ' ') {
             parse_line(p + ln + 1, le);
+#ifdef __x86_64__
+            lock_seen = true;
+#endif
+        }
         p = le + 1;
     }
     kfree(data);
@@ -258,7 +275,7 @@ static void save(void)
         kfree(data);
         return;
     }
-    const char *look = look_current()->name;
+    const char *look = board_name();
     size_t ln = strlen(look);
     for (char *p = data, *end = data + size; p && p < end;) {
         char *nl = memchr(p, '\n', (size_t)(end - p));
@@ -305,6 +322,13 @@ void widgets_changed(void)
 
 static struct rect grid_area(void)
 {
+#ifdef __x86_64__
+    if (lock_board) { /* four cells wide on the right of the lock screen */
+        struct rect s = wm_screen_rect(0);
+        int w = 4 * CELL + 3 * CELL_GAP;
+        return (struct rect){s.x + s.w - 28 - w, s.y + 64, w, s.h - 64 - 112};
+    }
+#endif
     struct rect a = wm_work_area(0);
     return (struct rect){a.x + 20, a.y + 14, a.w - 40, a.h - 24};
 }
@@ -422,6 +446,12 @@ int widgets_right_reserved(void)
 
 void widget_damage(const struct widget *w)
 {
+#ifdef __x86_64__
+    if (lock_board) {
+        lock_widgets_damaged();
+        return;
+    }
+#endif
     if (w && w->used)
         wm_damage_z(rect_inset(w->r, -30), Z_DESKTOP);
 }
@@ -453,7 +483,7 @@ void widgets_layout(void)
         }
         int rise = (1024 - CLAMP(w->intro.pos, -400, 1024)) * 24 / 1024;
         w->r = (struct rect){w->ax.pos, w->ay.pos + rise, cell.w, cell.h};
-        bool glassy = w->style == ST_GLASS || w->style == ST_TINTED;
+        bool glassy = (w->style == ST_GLASS || w->style == ST_TINTED) && !lock_board;
         if (glassy) {
             w->glass.z = Z_DESKTOP + 1;
             glass_set_frame(&w->glass, w->r);
@@ -464,12 +494,20 @@ void widgets_layout(void)
         }
         wm_damage_z(rect_union(rect_inset(old, -30), rect_inset(w->r, -30)), Z_DESKTOP);
     }
+#ifdef __x86_64__
+    if (lock_board)
+        lock_widgets_damaged();
+#endif
 }
 
 /* ---- painting */
 
 uint32_t widget_ink(const struct widget *w)
 {
+#ifdef __x86_64__
+    if (lock_board) /* on the lock screen's wallpaper */
+        return RGB(255, 255, 255);
+#endif
     if (w->style == ST_SOLID)
         return style.text;
     if (w->style == ST_TINTED)
@@ -481,6 +519,10 @@ uint32_t widget_ink(const struct widget *w)
 
 uint32_t widget_soft(const struct widget *w)
 {
+#ifdef __x86_64__
+    if (lock_board)
+        return ALPHA(0xffffffffu, 190);
+#endif
     return ALPHA(widget_ink(w), 165);
 }
 
@@ -528,7 +570,14 @@ static void card(struct canvas *c, struct widget *w, bool lifted)
     default: {
         struct glass_look look;
         glass_look_for(&look, GLASS_PANEL, rad);
-        glass_draw(c, &w->glass, &look);
+#ifdef __x86_64__
+        if (lock_board) {
+            glass_look_for(&look, GLASS_DOCK, rad);
+            look.pointer_light = 0;
+            glass_canvas(c, w->r, &look);
+        } else
+#endif
+            glass_draw(c, &w->glass, &look);
         if (w->style == ST_TINTED)
             gfx_round(c, w->r, rad, ALPHA(style.accent, 150));
         if (style.glass != GLASS_LIQUID)
@@ -544,6 +593,10 @@ void widgets_paint(struct canvas *c, struct rect area)
 {
     if (!started)
         return;
+#ifdef __x86_64__
+    if (lock_board && !lock_painting) /* under the lock screen, which draws them itself */
+        return;
+#endif
     if (dragging && drag >= 0) {
         struct rect g = cell_rect(drop_col, drop_row, ws[drag].cw, ws[drag].ch);
         if (!rect_empty(rect_intersect(rect_inset(g, -4), area))) {
@@ -897,6 +950,48 @@ void widgets_stop(void)
     }
 }
 
+#ifdef __x86_64__
+/* The lock screen has widgets of its own, kept as the "lock" layout: while it is up they are the ones the
+   code here works on (painted, edited, saved); a first lock screen gets the weather and the tasks. */
+void widgets_lock_board(bool on)
+{
+    static bool desk_was;
+    if (lock_board == on)
+        return;
+    if (on)
+        desk_was = started;
+    widgets_stop();
+    lock_board = on;
+    lock_seen = false;
+    loaded_look = -1;
+    if (!on && !desk_was)
+        return;
+    widgets_start();
+    if (on && ws && !lock_seen) {
+        static const int first[2] = {WK_WEATHER, WK_TASKS};
+        for (int i = 0; i < 2; i++) {
+            struct widget *w = add_widget(first[i]);
+            if (w)
+                place_new(w);
+        }
+        save();
+        widgets_layout();
+    }
+}
+
+bool widgets_on_lock(void)
+{
+    return lock_board;
+}
+
+void widgets_paint_lock(struct canvas *c)
+{
+    lock_painting = true;
+    widgets_paint(c, c->clip);
+    lock_painting = false;
+}
+#endif
+
 void widgets_user_changed(void)
 {
     loaded_look = -1;
@@ -924,7 +1019,9 @@ static void add_kind(int kind)
 #define TILE_W 92
 #define TILE_H 84
 #define GALLERY_COLS 6
-#define GALLERY_H (2 * TILE_H + 24)
+#define GALLERY_ROWS                                                                                         \
+    ((WK_COUNT + GALLERY_COLS - 1) / GALLERY_COLS) /* every kind shows: a third row was cut off */
+#define GALLERY_H (GALLERY_ROWS * TILE_H + 24)
 #define DONE_W 88
 
 static int gallery_hover = -1;

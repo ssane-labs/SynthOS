@@ -1736,6 +1736,59 @@ static void wallpaper_sections(struct page *p)
 
 /* ---- Lock Screen, Privacy, Users */
 
+#ifdef __x86_64__
+static bool listed(const char *list, const char *word)
+{
+    size_t n = strlen(word);
+    for (const char *q = list; *q;) {
+        const char *e = q;
+        while (*e && *e != ',')
+            e++;
+        if ((size_t)(e - q) == n && !strncmp(q, word, n))
+            return true;
+        q = *e ? e + 1 : e;
+    }
+    return false;
+}
+
+/* what someone who has not signed in may do on the lock screen (the lockallow setting) */
+static void lock_rights(struct page *p)
+{
+    static const char *const keys[] = {"control", "network", "connect", "dark",    "night",  "focus",
+                                       "display", "sound",   "media",   "widgets", "layout", "power"};
+    static const char *const titles[] = {"Control Center",
+                                         "    Network",
+                                         "    Connectivity",
+                                         "    Dark Mode",
+                                         "    Night Shift",
+                                         "    Focus",
+                                         "    Display",
+                                         "    Sound",
+                                         "    Now Playing",
+                                         "Edit the lock screen widgets",
+                                         "Switch the keyboard layout",
+                                         "Sleep, Restart and Shut Down"};
+    char allow[192];
+    current("lockallow", allow, sizeof(allow));
+    section(p, "Without Signing In");
+    for (int i = 0; i < (int)ARRAY_SIZE(keys); i++) {
+        if (i >= 1 && i <= 8 && !listed(allow, "control"))
+            continue; /* its tiles matter only while the Control Center may open */
+        bool on = listed(allow, keys[i]);
+        if (!toggle(p, titles[i], i == 0 ? "Opened from the lock screen by anyone at the computer" : NULL,
+                    &on))
+            continue;
+        char out[192] = "";
+        size_t n = 0;
+        for (int k = 0; k < (int)ARRAY_SIZE(keys); k++)
+            if (k == i ? on : listed(allow, keys[k]))
+                n += (size_t)ksnprintf(out + n, sizeof(out) - n, "%s%s", n ? "," : "", keys[k]);
+        apply("lockallow", n ? out : "none");
+    }
+    end(p, "What someone who has not signed in may do on the lock screen.");
+}
+#endif
+
 static void pane_lock(struct page *p)
 {
     struct settings *s = p->s;
@@ -1756,6 +1809,9 @@ static void pane_lock(struct page *p)
         apply("lockmessage", s->lock_message.buf);
 #endif
     end(p, NULL);
+#ifdef __x86_64__
+    lock_rights(p);
+#endif
     const struct user *me = user_current();
     char value[USER_NAME_MAX + 4], title[96];
     current("autologin", value, sizeof(value));
