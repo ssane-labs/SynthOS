@@ -1019,7 +1019,9 @@ static void add_kind(int kind)
 #define TILE_W 92
 #define TILE_H 84
 #define GALLERY_COLS 6
-#define GALLERY_H (2 * TILE_H + 24)
+#define GALLERY_ROWS                                                                                         \
+    ((WK_COUNT + GALLERY_COLS - 1) / GALLERY_COLS) /* every kind shows: a third row was cut off */
+#define GALLERY_H (GALLERY_ROWS * TILE_H + 24)
 #define DONE_W 88
 
 static int gallery_hover = -1;

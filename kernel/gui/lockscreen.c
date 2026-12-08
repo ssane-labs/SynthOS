@@ -314,8 +314,8 @@ static void draw_clock(struct canvas *c, struct lockscreen *l, int cx, int top, 
     look.liquid = true;
     look.band = MAX(look.band, 12);
     look.refract = MAX(look.refract, 14);
-    look.tint = 0xffffffu | 150u << 24; /* frosted white */
-    look.brightness += 26;
+    look.tint = 0xffffffu | 80u << 24; /* clear, as the Dock */
+    look.brightness += 12;
     look.shape = digits_cover;
     look.shape_sdf = digits_sdf;
     look.shape_ctx = g;

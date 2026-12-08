@@ -997,8 +997,11 @@ void glass_canvas(struct canvas *c, struct rect r, const struct glass_look *look
         return;
     g->frame = r;
     g->valid = false;
-    if (!look->solid &&
-        !capture_in(c, g, look->blur, look->scale ? look->scale : 4, look->liquid, c->clip, 6)) {
+    int scale = look->scale ? look->scale : 4;
+    /* the lens bends what lies around the glass too: without that margin its rim smeared the edge pixels */
+    struct rect all = {0, 0, c->w, c->h};
+    if (!look->solid && !capture_in(c, g, look->blur, scale, look->liquid, all, glass_margin()) &&
+        !capture_in(c, g, look->blur, scale, look->liquid, c->clip, 0)) {
         gfx_round(c, r, look->radius, ALPHA(look->tint, 255));
         return;
     }
