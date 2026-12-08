@@ -487,6 +487,7 @@ void spotlight_toggle(void)
     spot_win->radius = 22;
 }
 
+#ifdef __x86_64__
 /* Spotlight opened on a search already started elsewhere: the start menu hands its typing over */
 void spotlight_search(const char *text)
 {
@@ -500,6 +501,7 @@ void spotlight_search(const char *text)
     wm_resize_client(spot_win, SPOT_W, spot_height(s));
     wm_invalidate(spot_win);
 }
+#endif
 
 struct pad {
     struct ui_state st;

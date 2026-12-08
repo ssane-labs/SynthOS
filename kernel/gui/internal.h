@@ -258,6 +258,8 @@ bool wm_capture_below(struct window *w, struct rect r, struct canvas *out);
 /* the Windows key: the start menu (startmenu.c) or Launchpad, as the winmenu setting says */
 void start_menu_toggle(void);
 int dock_rail_reserved(void);
+void dock_extend(int w, int h);
+struct rect dock_extension(void);
 
 #define PANEL_RADIUS 44
 

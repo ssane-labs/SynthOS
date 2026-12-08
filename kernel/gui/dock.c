@@ -94,6 +94,13 @@ static uint64_t bounce_start;
 static int bounce_done;
 static struct glass glass;
 static struct rect dock_rect, zone;
+/* The Assistant's room: the Dock's glass grows up (and out, when the Dock is narrower) to hold it, the icons
+   staying at the bottom under a line. body is the glass with it; dock_rect stays the row of icons. It eases
+   to its size without springing. */
+#ifdef __x86_64__
+static struct rect body;
+static int ext_w, ext_h, ext_tw, ext_th;
+#endif
 static bool started;
 static enum dock_kind kind;
 /* Sleep: after docksleep seconds untouched the Dock fades to gray (and dims in dark mode) until the pointer comes
@@ -424,6 +431,13 @@ static void layout_center(void)
     int shown = s.y + s.h - BOTTOM - h, hidden = s.y + s.h + 2;
     int y = hidden + (shown - hidden) * CLAMP(slide.pos, 0, 1024) / 1024;
     dock_rect = (struct rect){x, y, width, h};
+#ifdef __x86_64__
+    body = dock_rect;
+    if (ext_h > 0) {
+        int bw = MAX(width, ext_w);
+        body = (struct rect){s.x + (s.w - bw) / 2, y - ext_h, bw, h + ext_h};
+    }
+#endif
     x = s.x + (s.w - total - 2 * PAD) / 2 + PAD;
     for (int i = 0; i < count; i++) {
         int a = appear_of(i);
@@ -439,6 +453,10 @@ static void layout_center(void)
     }
     int extra = MAX(big - base_size, bounce_height()) + TOOLTIP_H + 14;
     zone = (struct rect){dock_rect.x - 60, dock_rect.y - extra, dock_rect.w + 120, dock_rect.h + extra + BOTTOM};
+#ifdef __x86_64__
+    if (ext_h > 0)
+        zone = rect_union(zone, rect_inset(body, -72));
+#endif
 }
 
 static void layout_rail(void)
@@ -589,12 +607,40 @@ static struct rect item_extent(int i)
     return rect_empty(items[i].r) ? items[i].r : rect_inset(items[i].r, -26);
 }
 
+static struct rect body_of(void)
+{
+#ifdef __x86_64__
+    return ext_h > 0 ? body : dock_rect;
+#else
+    return dock_rect;
+#endif
+}
+
+#ifdef __x86_64__
+void dock_extend(int w, int h)
+{
+    if (kind != DOCK_CENTER)
+        w = h = 0;
+    ext_tw = MAX(w, 0);
+    ext_th = MAX(h, 0);
+    wm_damage_z(zone, Z_DOCK);
+}
+
+/* the room above the icons, where the Assistant's window sits (empty while there is none) */
+struct rect dock_extension(void)
+{
+    if (ext_h <= 0 || kind != DOCK_CENTER)
+        return (struct rect){0, 0, 0, 0};
+    return (struct rect){body.x, body.y, body.w, ext_h};
+}
+#endif
+
 /* Redraw only what moved: the panel when its shape changes, otherwise the icons and tooltip that did. */
 static void damage_changes(struct rect old_zone)
 {
     static struct rect body_was, items_was[MAX_ITEMS], tip_was;
     static int count_was = -1, grid_hover_was = -1, hl_was, hl_alpha_was;
-    struct rect body = rect_inset(dock_rect, -36);
+    struct rect body = rect_inset(kind == DOCK_CENTER ? body_of() : dock_rect, -36);
     struct rect tip = tip_rect(hover_item);
     bool full = count != count_was || memcmp(&body, &body_was, sizeof(body)) || kind == DOCK_CENTER;
     if (!full && kind == DOCK_RAIL && (hl.pos != hl_was || hl_alpha.pos != hl_alpha_was))
@@ -649,7 +695,7 @@ static void layout(void)
             items[i].r.x += ox[i].pos;
             items[i].r.y += oy[i].pos;
         }
-    glass_set_frame(&glass, dock_rect);
+    glass_set_frame(&glass, kind == DOCK_CENTER ? body_of() : dock_rect);
     damage_changes(old);
 }
 
@@ -957,6 +1003,22 @@ bool dock_animate(void)
         busy |= spring_step(&appear[i], 260, 30, dt);
     }
     busy |= spring_step(&dock_w, 300, 32, dt);
+#ifdef __x86_64__
+    if (ext_h != ext_th || ext_w != ext_tw) { /* eased, no spring: a quarter of the way each 16 ms */
+        int sw = MAX(dock_rect.w, 1);
+        if (!ext_h && ext_th)
+            ext_w = sw; /* it grows out of the Dock as it is */
+        int dh = (ext_th - ext_h) * MIN(dt, 48) / 64, dw = (MAX(ext_tw, sw) - ext_w) * MIN(dt, 48) / 64;
+        ext_h = ABS(ext_th - ext_h) < 3 ? ext_th : ext_h + dh;
+        ext_w = ABS(MAX(ext_tw, sw) - ext_w) < 3 ? MAX(ext_tw, sw) : ext_w + dw;
+        if (!ext_th && !ext_h)
+            ext_w = ext_tw = 0;
+        wm_damage_z(rect_union(zone, rect_inset(body, -72)), Z_DOCK); /* with the frost around it */
+        busy = true;
+    }
+    if (ext_th)
+        last_use = now;
+#endif
     if (!last_use || over || dnd.active || pressed_item >= 0 || bounce_app || grow.target)
         last_use = now;
     doze.target = sleep_after && now - last_use > (uint64_t)sleep_after * 1000 ? 1024 : 0;
@@ -1254,13 +1316,71 @@ static void draw_icon_dozing(struct canvas *c, const struct item *it, struct rec
     gfx_blit_alpha(c, r.x, r.y, &src, (struct rect){0, 0, r.w, r.h}, alpha);
 }
 
+#ifdef __x86_64__
+/* The screen around the grown Dock frosted, fading out over `spread` pixels: what it looked like is kept,
+   the frosted glass drawn over it, and the two mixed by the distance from the Dock. */
+static void frost_around(struct canvas *c, struct rect b, int radius, int spread)
+{
+    if (spread < 4)
+        return;
+    struct rect o = rect_intersect(rect_inset(b, -spread), c->clip);
+    if (rect_empty(o))
+        return;
+    uint32_t *keep = kmalloc((size_t)o.w * (size_t)o.h * 4);
+    if (!keep)
+        return;
+    for (int y = 0; y < o.h; y++)
+        memcpy(keep + y * o.w, c->px + (o.y + y) * c->stride + o.x, (size_t)o.w * 4);
+    struct glass_look soft;
+    glass_look_for(&soft, GLASS_PANEL, radius + spread);
+    soft.liquid = false;
+    soft.solid = false;
+    soft.tint = style.dark ? ALPHA(0, 40) : ALPHA(0xffffffffu, 30);
+    soft.rim = 0;
+    soft.outline = 0;
+    soft.halo = false;
+    soft.saturation = 120;
+    soft.brightness = 0;
+    soft.blur = 8;
+    glass_canvas(c, rect_inset(b, -spread), &soft);
+    for (int y = 0; y < o.h; y++) {
+        uint32_t *row = c->px + (o.y + y) * c->stride + o.x, *was = keep + y * o.w;
+        int py = o.y + y, dy = MAX(MAX(b.y + radius - py, py - (b.y + b.h - 1 - radius)), 0);
+        for (int x = 0; x < o.w; x++) {
+            int px = o.x + x, dx = MAX(MAX(b.x + radius - px, px - (b.x + b.w - 1 - radius)), 0);
+            int d = gfx_dist16(dx * 16, dy * 16) / 16 - radius; /* outside the rounded Dock */
+            if (d <= 0)
+                continue;
+            int w = d >= spread ? 0 : (spread - d) * 256 / spread;
+            row[x] = color_mix(was[x] | 0xff000000u, row[x] | 0xff000000u, w);
+        }
+    }
+    kfree(keep);
+}
+#endif
+
 static void paint_center(struct canvas *c)
 {
     struct glass_look look;
     int radius = dock_rect.h * 2 / 5;
     int awake = 1024 - CLAMP(doze.pos, 0, 1024);
     glass_look_for(&look, GLASS_DOCK, radius);
+#ifdef __x86_64__
+    if (ext_h > 0) {
+        int k = ext_th ? MIN(1024, ext_h * 1024 / MAX(ext_th, 1)) : ext_h * 1024 / MAX(ext_h + 40, 1);
+        frost_around(c, body, radius, 64 * k / 1024);
+        unsigned a = look.tint >> 24;
+        look.tint = (look.tint & 0xffffffu) | MIN(255u, a + (unsigned)(80 * k / 1024)) << 24;
+    }
+#endif
     glass_draw_alpha(c, &glass, &look, awake * 255 / 1024);
+#ifdef __x86_64__
+    if (ext_h > 8) { /* the line between the Assistant and the icons */
+        int ly = body.y + ext_h;
+        gfx_fill(c, (struct rect){body.x + radius, ly, body.w - 2 * radius, 1},
+                 style.dark ? ALPHA(0xffffffffu, 46) : ALPHA(0, 34));
+    }
+#endif
     if (halo && awake > 0)
         paint_halo(c, radius, awake * fx_strength / 100);
     if (spot && awake > 0)
