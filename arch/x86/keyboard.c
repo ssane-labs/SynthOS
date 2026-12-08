@@ -14,6 +14,7 @@ static bool shift_l, shift_r, ctrl, alt, caps, extended, super, super_used;
    Shift five times in a row turns it on or off, as in Windows. */
 static bool sticky;
 static int latched, locked, alone, taps;
+static bool lang_combo; /* Alt and Shift went down together with no other key */
 static uint64_t tap_at;
 
 /* the keys held now, by DirectInput code (the set 1 scancode, + 0x80 for an 0xe0 one), and the last presses and
@@ -55,6 +56,12 @@ static int modifiers(void)
 /* a modifier went down or up; on its own, it may latch */
 static void modifier(int bit, bool release)
 {
+    if (!release && ((bit == KEY_MOD_ALT && (shift_l || shift_r)) || (bit == KEY_MOD_SHIFT && alt)))
+        lang_combo = true;
+    else if (release && lang_combo && (bit == KEY_MOD_ALT || bit == KEY_MOD_SHIFT)) {
+        lang_combo = false;
+        push(KEY_LANG_SWITCH);
+    }
     if (!release) {
         alone = bit;
         return;
@@ -123,6 +130,18 @@ static int extended_key(uint8_t code)
     case 0x35: return '/';
     case 0x37: return KEY_PRINT;
     case 0x5f: return KEY_SLEEP; /* the keyboard's Sleep key (ACPI keyboards) */
+    case 0x30:
+        return KEY_VOLUME_UP;
+    case 0x2e:
+        return KEY_VOLUME_DOWN;
+    case 0x20:
+        return KEY_MUTE;
+    case 0x22:
+        return KEY_PLAY_PAUSE;
+    case 0x19:
+        return KEY_NEXT_TRACK;
+    case 0x10:
+        return KEY_PREV_TRACK;
     default: return KEY_NONE;
     }
 }
@@ -192,6 +211,7 @@ static void handle(uint8_t sc)
     if (release)
         return;
     alone = 0;
+    lang_combo = false;
 
     int key = KEY_NONE;
     int mods = modifiers();
