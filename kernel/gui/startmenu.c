@@ -206,8 +206,8 @@ static void menu_paint(struct drawer *d, struct canvas *c, struct rect r)
     struct rect f = search_rect(r);
     gfx_round(c, f, 17, well);
     gfx_symbol(c, f.x + 12, f.y + 9, SYM_SEARCH, 16, dim);
-    gfx_text_box(c, (struct rect){f.x + 38, f.y, f.w - 48, f.h}, &font_sans,
-                 m->filter.len ? m->filter.buf : "Search apps", m->filter.len ? ink : dim, ALIGN_LEFT);
+    gfx_text_box(c, (struct rect){f.x + 38, f.y, f.w - 48, f.h}, &font_sans, "Spotlight Search", dim,
+                 ALIGN_LEFT);
     /* the apps: the page slides in from the side it is turned to */
     struct rect g = grid_rect(r);
     struct canvas grid = *c;
@@ -304,6 +304,11 @@ static void menu_event(struct drawer *d, struct gui_event *e, struct rect r)
             wm_invalidate(drawer_window(d));
         }
     } else if (e->type == EV_MOUSE_DOWN) {
+        if (rect_contains(search_rect(r), e->x, e->y)) {
+            drawer_close(d);
+            spotlight_search("");
+            return;
+        }
         int at = hit(m, r, e->x, e->y);
         if (at >= 0)
             pick(d, m, at);
@@ -321,9 +326,13 @@ static void menu_event(struct drawer *d, struct gui_event *e, struct rect r)
             turn(d, m, m->page + 1);
         } else if (base == KEY_LEFT || base == KEY_PGUP) {
             turn(d, m, m->page - 1);
-        } else if (ui_text_edit(&m->filter, e->key)) {
-            refill(m);
-            wm_invalidate(drawer_window(d));
+        } else if (ui_text_edit(&m->filter, e->key) && m->filter.len) {
+            /* typing searches with Spotlight itself, the one search of the system */
+            char q[sizeof(m->filter.buf)];
+            str_copy(q, m->filter.buf, sizeof(q));
+            ui_text_set(&m->filter, "");
+            drawer_close(d);
+            spotlight_search(q);
         }
     }
 }

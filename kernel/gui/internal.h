@@ -148,6 +148,7 @@ bool widgets_on_lock(void);
 void widgets_paint_lock(struct canvas *c);
 void lock_widgets_damaged(void);
 bool lock_allows(const char *what);
+uint32_t lock_ink(void);
 void wm_pointer(const struct pointer_event *ev);
 void wm_key(int key);
 void wm_cycle(void);
@@ -257,6 +258,8 @@ bool wm_capture_below(struct window *w, struct rect r, struct canvas *out);
 /* the Windows key: the start menu (startmenu.c) or Launchpad, as the winmenu setting says */
 void start_menu_toggle(void);
 int dock_rail_reserved(void);
+void dock_extend(int w, int h);
+struct rect dock_extension(void);
 
 #define PANEL_RADIUS 44
 
@@ -419,6 +422,7 @@ bool dock_hidden(void);
 void menubar_open_app_menu(void);
 
 void spotlight_toggle(void);
+void spotlight_search(const char *text);
 void settings_foreach_pane(void (*fn)(const char *name, const char *key, void *ctx), void *ctx);
 void launchpad_toggle(void);
 void control_center_toggle(int right);

@@ -20,9 +20,6 @@ static struct chat {
     bool probing;                   /* smart input: listening for any sound at all */
     uint64_t probe_at;
     int probe_peak;
-#ifdef __x86_64__
-    struct drawer *panel; /* the glass it sits in, flowing out of the Dock */
-#endif
 } *chat;
 
 static struct agent gui_agent;
@@ -620,8 +617,7 @@ static void destroy(struct window *w)
 {
     UNUSED(w);
 #ifdef __x86_64__
-    if (chat->panel)
-        drawer_close(chat->panel);
+    dock_extend(0, 0); /* the Dock folds back down */
 #endif
     kfree(chat);
     chat = NULL;
@@ -637,17 +633,6 @@ static int orb_x(int w)
     return (sw - w) / 2;
 }
 
-#ifdef __x86_64__
-static void panel_closed(struct drawer *d)
-{
-    if (chat && chat->panel == d) {
-        chat->panel = NULL;
-        if (wm_window_alive(chat->win))
-            wm_close(chat->win);
-    }
-}
-#endif
-
 /* the drop comes out of the Dock (the menu bar on 32-bit); ask: start asking the way Settings → AI says */
 static void orb_show(bool ask)
 {
@@ -659,30 +644,24 @@ static void orb_show(bool ask)
             return;
         chat->stick = true;
 #ifdef __x86_64__
+        /* the Dock grows up to make room; the window sits in that room, over its glass */
         int tw, th;
         orb_target(&tw, &th);
-        struct drawer_spec spec = {
-            .from = DRAWER_DOCK, .h = th, .max_h = CHAT_MAX_H + ORB + 60, .closed = panel_closed};
-        chat->panel = drawer_open(&spec);
-        if (!chat->panel) {
-            kfree(chat);
-            chat = NULL;
-            return;
-        }
-        struct rect p = drawer_panel(chat->panel);
-        chat->w = p.w;
-        chat->h = MAX(p.h, 1);
+        dock_extend(tw, th);
+        chat->w = tw;
+        chat->h = 1;
         chat->win = wm_open("Assistant", ICON_ASSISTANT, chat->w, chat->h, &ops, NULL,
                             WIN_OVERLAY | WIN_TRANSLUCENT | WIN_NOTITLE | WIN_NOSHADOW);
         if (!chat->win) {
-            drawer_close(chat->panel);
+            dock_extend(0, 0);
             kfree(chat);
             chat = NULL;
             return;
         }
         chat->win->radius = 0;
         chat->opened = hal_ticks_ms();
-        wm_move(chat->win, p.x, p.y);
+        struct rect p = dock_extension();
+        wm_move(chat->win, p.w ? p.x : orb_x(tw), p.w ? p.y : 0);
 #else
         chat->win = wm_open("Assistant", ICON_ASSISTANT, ORB, ORB, &ops, NULL, WIN_OVERLAY | WIN_GLASS | WIN_NOTITLE);
         if (!chat->win) {
@@ -731,8 +710,7 @@ static void orb_hide(void)
         voice_button();
     chat->leaving = orb_gone_at = hal_ticks_ms();
 #ifdef __x86_64__
-    if (chat->panel)
-        drawer_close(chat->panel);
+    dock_extend(0, 0);
 #endif
 }
 
@@ -768,13 +746,22 @@ static void orb_tick(void)
     int tw, th;
     orb_target(&tw, &th);
 #ifdef __x86_64__
-    if (!chat->panel) {
+    if (!chat->leaving)
+        dock_extend(tw, th);
+    struct rect p = dock_extension();
+    if (chat->leaving && p.h <= 2) { /* folded back into the Dock */
         wm_close(chat->win);
         return;
     }
-    if (!chat->leaving)
-        drawer_resize(chat->panel, th);
-    struct rect p = drawer_panel(chat->panel);
+    if (p.w <= 0) { /* not yet out (or a Dock that cannot grow: on the side or in the corner) */
+        p = (struct rect){orb_x(tw), MENUBAR_HEIGHT + 8, tw, th};
+        if (chat->leaving) {
+            wm_close(chat->win);
+            return;
+        }
+        if (hal_ticks_ms() - chat->opened < 200)
+            return;
+    }
     p.h = MAX(p.h, 1);
     if (p.w != chat->w || p.h != chat->h) {
         chat->w = p.w;

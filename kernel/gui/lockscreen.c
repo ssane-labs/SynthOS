@@ -24,11 +24,11 @@
    sleep or shut down) is the lockallow setting. Five wrong passwords in a row lock the field for 30 seconds,
    again after each further miss. */
 
-#define BAR_W 440
-#define BAR_H 64
-#define CARD_W 210
-#define CARD_H 56
-#define PIC 40
+#define BAR_W U(190)
+#define BAR_H U(34)
+#define CARD_W U(115)
+#define CARD_H U(30)
+#define PIC (CARD_H - 14)
 #define SCREEN_OFF_MS 120000
 #define TRIES 5
 #define LOCKOUT_MS 30000
@@ -40,7 +40,7 @@ enum hot_id { H_NONE, H_SLEEP, H_RESTART, H_OFF, H_SUBMIT, H_EYE, H_LAYOUT, H_CO
 
 struct digits { /* the clock's digits as a distance field, for their glass */
     char text[16];
-    int x, y, w, h;
+    int x, y, w, h, pad;
     int16_t *d;
 };
 
@@ -48,7 +48,7 @@ struct lockscreen {
     struct ui_state st;
     struct ui_text pass;
     int user, tries;
-    bool login, error, asleep, reveal, unlocked;
+    bool login, error, asleep, reveal, unlocked, luma_known;
     int hot, hot_seen, mx, my;
     int scroll, scroll_to;
     uint64_t shake_until, lockout_until, last_input, opened;
@@ -58,6 +58,31 @@ struct lockscreen {
 };
 
 static struct window *lock_win;
+
+/* The layout is the concept's, drawn 560 by 316: U scales its sizes and widths to the screen, V its heights
+   (the same on a 16:9 screen). The text is navy on a light wallpaper, as there, and white on a dark one. */
+static int scr_w = 1024, scr_h = 768;
+#define U(v) ((v) * scr_w / 560)
+#define V(v) ((v) * scr_h / 316)
+#define NAVY RGB(42, 50, 104)
+static bool light_wallpaper;
+
+uint32_t lock_ink(void)
+{
+    return light_wallpaper ? NAVY : RGB(255, 255, 255);
+}
+
+/* the font nearest to a size in pixels */
+static const struct ui_font *font_px(int px)
+{
+    static const struct ui_font *const fonts[5] = {&font_small, &font_sans, &font_title, &font_large,
+                                                   &font_hero};
+    const struct ui_font *best = fonts[0];
+    for (int i = 1; i < 5; i++)
+        if (ABS(fonts[i]->height - px) < ABS(best->height - px))
+            best = fonts[i];
+    return best;
+}
 static char lock_message[96];
 static char lock_allow[192] =
     "control,widgets,layout,power,network,connect,dark,night,focus,display,sound,media";
@@ -181,6 +206,16 @@ static void label(struct canvas *c, struct rect r, const struct ui_font *f, cons
     gfx_text_box(c, r, f, s, WHITE(a), al);
 }
 
+/* text in the ink of the wallpaper: navy on a light one */
+static void inked(struct canvas *c, struct rect r, const struct ui_font *f, const char *s, int a,
+                  enum text_align al)
+{
+    if (!light_wallpaper)
+        label(c, r, f, s, a, al);
+    else
+        gfx_text_box(c, r, f, s, ALPHA(NAVY, MIN(a, 255)), al);
+}
+
 /* ---- the clock: its digits as glass. The text is drawn large into a mask whose distance field (two passes
    of a 3-4 chamfer, the edge pixels from their coverage) gives the lens its edge and the light its direction.
  */
@@ -230,23 +265,44 @@ static void chamfer(uint16_t *d, int w, int h)
         }
 }
 
-static void digits_build(struct digits *g, const char *hh, const char *mm, int height)
+/* the hours over the minutes, the minutes stepped right as in the concept, their digits `cap` pixels tall */
+static void digits_build(struct digits *g, const char *hh, const char *mm, int cap_px)
 {
     char key[16];
-    ksnprintf(key, sizeof(key), "%s%s%d", hh, mm, height);
+    ksnprintf(key, sizeof(key), "%s%s%d", hh, mm, cap_px);
     if (g->d && !strcmp(key, g->text))
         return;
     kfree(g->d);
     g->d = NULL;
     str_copy(g->text, key, sizeof(g->text));
     const struct ui_font *f = &font_clock;
-    int colon = gfx_text_width(f, ":"), line = f->height * 82 / 100;
     int w1 = gfx_text_width(f, hh), w2 = gfx_text_width(f, mm);
-    int mw = MAX(colon + w1, w2) + 16, mh = line + f->height + 16;
     struct canvas m = {0}, s = {0};
-    int k = MAX(256, height * 256 / mh); /* the scale, in 256ths */
+    /* where the ink of the digits is in a line: its top and height */
+    if (!canvas_alloc(&m, w1 + 16, f->height + 16))
+        return;
+    m.clip = (struct rect){0, 0, m.w, m.h};
+    gfx_clear(&m, m.clip, RGB(0, 0, 0));
+    gfx_text(&m, 8, 8, f, hh, RGB(255, 255, 255));
+    int top = -1, bottom = 0;
+    for (int y = 0; y < m.h; y++)
+        for (int x = 0; x < m.w; x++)
+            if ((m.px[y * m.stride + x] >> 16 & 0xff) >= 128) {
+                if (top < 0)
+                    top = y;
+                bottom = y;
+                break;
+            }
+    canvas_free(&m);
+    if (top < 0)
+        return;
+    int cap = bottom - top + 1, pad = 8;
+    int pitch = cap * 71 / 62,
+        step = cap * 25 / 62; /* the concept: lines 71 apart, the minutes 25 to the right */
+    int mw = pad * 2 + MAX(w1, step + w2), mh = pad * 2 + pitch + cap;
+    int k = MAX(64, cap_px * 256 / cap); /* the scale, in 256ths */
     int bold =
-        5 * k; /* the digits made heavier than the font: their field moved out by this, in 1/16 px * 16 */
+        8 * k; /* the digits made heavier than the font: their field moved out by this, in 1/16 px * 16 */
     int sw = mw * k / 256, sh = mh * k / 256;
     if (!canvas_alloc(&m, mw, mh) || !canvas_alloc(&s, sw, sh)) {
         canvas_free(&m);
@@ -255,8 +311,8 @@ static void digits_build(struct digits *g, const char *hh, const char *mm, int h
     m.clip = (struct rect){0, 0, mw, mh};
     s.clip = (struct rect){0, 0, sw, sh};
     gfx_clear(&m, m.clip, RGB(0, 0, 0));
-    gfx_text(&m, 8 + mw - 16 - w1, 8, f, hh, RGB(255, 255, 255));
-    gfx_text(&m, 8 + mw - 16 - w2, 8 + line, f, mm, RGB(255, 255, 255));
+    gfx_text(&m, pad, pad - (top - 8), f, hh, RGB(255, 255, 255));
+    gfx_text(&m, pad + step, pad - (top - 8) + pitch, f, mm, RGB(255, 255, 255));
     gfx_scale_smooth(&s, s.clip, &m, 255);
     canvas_free(&m);
     uint16_t *in = kmalloc(sizeof(uint16_t) * (size_t)sw * (size_t)sh * 2);
@@ -288,9 +344,44 @@ static void digits_build(struct digits *g, const char *hh, const char *mm, int h
     canvas_free(&s);
     g->w = sw;
     g->h = sh;
+    g->pad = pad * k / 256;
 }
 
-static void draw_clock(struct canvas *c, struct lockscreen *l, int cx, int top, int height, int a)
+/* the four-pointed sparkle by the clock: |x|^1/2 + |y|^1/2 under r^1/2, four samples a pixel */
+struct sparkle {
+    int cx, cy, r;
+};
+
+static int root(unsigned v)
+{
+    unsigned r = 0, bit = 1u << 30;
+    while (bit > v)
+        bit >>= 2;
+    for (; bit; bit >>= 2)
+        if (v >= r + bit) {
+            v -= r + bit;
+            r = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+    return (int)r;
+}
+
+static int sparkle_cover(int x, int y, const void *ctx)
+{
+    const struct sparkle *k = ctx;
+    int n = 0, rr = root((unsigned)k->r * 1024);
+    for (int sy = 0; sy < 2; sy++)
+        for (int sx = 0; sx < 2; sx++) {
+            int dx = ABS((x - k->cx) * 4 + sx * 2 + 1), dy = ABS((y - k->cy) * 4 + sy * 2 + 1);
+            if (root((unsigned)dx * 256) + root((unsigned)dy * 256) <= rr)
+                n++;
+        }
+    return n * 255 / 4;
+}
+
+/* the clock with the top left of its ink at x, top */
+static void draw_clock(struct canvas *c, struct lockscreen *l, int x, int top, int cap, int a)
 {
     struct rtc_time t;
     time_local(&t);
@@ -303,11 +394,18 @@ static void draw_clock(struct canvas *c, struct lockscreen *l, int cx, int top, 
     str_copy(mm, colon, sizeof(mm));
     mm[3] = 0; /* ":47" without an AM or PM */
     struct digits *g = &l->clock;
-    digits_build(g, hh, mm, height);
+    digits_build(g, hh, mm, cap);
     if (!g->d)
         return;
-    g->x = cx - g->w / 2;
-    g->y = top + (256 - a) * 30 / 256;
+    g->x = x - g->pad;
+    g->y = top - g->pad + (256 - a) * 30 / 256;
+    /* the sparkle, top right of the hours */
+    struct sparkle k = {x + U(141), top + U(3), U(17)};
+    struct rect kr = {k.cx - k.r - 1, k.cy - k.r - 1, k.r * 2 + 3, k.r * 2 + 3};
+    gfx_shape(c, (struct rect){kr.x + 2, kr.y + 3, kr.w, kr.h}, sparkle_cover, &k, ALPHA(0, a * 30 / 256));
+    gfx_shape(c, kr, sparkle_cover, &k, WHITE(a * 200 / 256));
+    k.r = k.r * 2 / 3;
+    gfx_shape(c, kr, sparkle_cover, &k, WHITE(a * 130 / 256));
     struct glass_look look;
     glass_look_for(&look, GLASS_DOCK, 0);
     look.pointer_light = 0;
@@ -450,49 +548,51 @@ static void status(struct ui *ui, struct lockscreen *l, int a)
     if (pct >= 0)
         ksnprintf(bat, sizeof(bat), "%d%%", pct);
     bool cc = lock_allows("control");
-    int bw = pct >= 0 ? 30 + gfx_text_width(&font_small, bat) + 10 : 0;
-    int lw = up[0] ? gfx_text_width(&font_bold, up) + 18 : 0;
-    struct rect r = {24, 16 - (256 - a) * 10 / 256, 14 + bw + 24 + lw + (cc ? 30 : 0) + 8, 32};
-    if (c) {
-        glass_piece(c, r, 16, 0);
-        int x = r.x + 14;
-        if (pct >= 0) {
-            struct rect b = {x, r.y + 11, 22, 11};
-            gfx_round_frame(c, b, 3, WHITE(a * 220 / 256));
+    const struct ui_font *fs = font_px(U(8));
+    int cy = V(22) - (256 - a) * 10 / 256, x = U(18), sym = MAX(14, U(11));
+    if (pct >= 0) { /* the battery and its percentage in a thin outline */
+        int tw = gfx_text_width(fs, bat), h = MAX(16, U(11));
+        struct rect p = {x, cy - h / 2, U(18) + tw + U(4), h};
+        if (c) {
+            gfx_round_frame(c, p, h / 2, WHITE(a * 170 / 256));
+            struct rect b = {p.x + U(4), cy - U(3), U(10), MAX(7, U(6))};
+            gfx_round_frame(c, b, 2, WHITE(a * 230 / 256));
             gfx_round(c, (struct rect){b.x + 2, b.y + 2, (b.w - 4) * CLAMP(pct, 0, 100) / 100, b.h - 4}, 1,
                       pct <= 15 && !charging ? RGB(255, 80, 70)
                       : charging             ? RGB(110, 220, 120)
                                              : WHITE(a));
-            gfx_fill(c, (struct rect){b.x + b.w, b.y + 3, 2, 5}, WHITE(a * 220 / 256));
-            label(c, (struct rect){x + 28, r.y, bw - 28, r.h}, &font_small, bat, a, ALIGN_LEFT);
-            x += bw;
+            gfx_fill(c, (struct rect){b.x + b.w, b.y + b.h / 4, 2, b.h / 2}, WHITE(a * 230 / 256));
+            label(c, (struct rect){p.x + U(17), p.y, tw + 4, h}, fs, bat, a, ALIGN_LEFT);
         }
-        gfx_symbol(c, x, r.y + 8, net_enabled() ? SYM_WIFI : SYM_WIFI_OFF, 16, WHITE(a));
+        x = p.x + p.w + U(10);
     }
-    int x = r.x + 14 + bw + 24;
-    if (up[0]) {
-        struct rect lr = {x, r.y + 5, lw, 22};
+    if (c)
+        gfx_symbol(c, x, cy - sym / 2, net_enabled() ? SYM_WIFI : SYM_WIFI_OFF, sym, WHITE(a));
+    x += sym + U(8);
+    if (cc) { /* the concept's dot: the Control Center */
+        struct rect cr = {x - 4, cy - sym / 2 - 4, sym + 8, sym + 8};
         if (c) {
-            gfx_round(c, lr, 8, WHITE(a * (l->hot == H_LAYOUT ? 70 : 36) / 256));
-            gfx_text_box(c, lr, &font_small, up, WHITE(a), ALIGN_CENTER);
+            if (l->hot == H_CONTROL)
+                gfx_circle(c, cr.x + cr.w / 2, cr.y + cr.h / 2, cr.w / 2, WHITE(a * 60 / 256));
+            gfx_symbol(c, x, cy - sym / 2, SYM_CONTROL, sym, WHITE(a));
+        }
+        if (button(ui, l, cr, H_CONTROL)) {
+            control_module_toggle(CONTROL_FULL, cr.x + 300, cy + U(14));
+            ui->win = NULL;
+            return;
+        }
+        x += sym + U(8);
+    }
+    if (up[0]) {
+        int lw = gfx_text_width(fs, up) + 14;
+        struct rect lr = {x, cy - U(6), lw, U(12)};
+        if (c) {
+            gfx_round(c, lr, lr.h / 2, WHITE(a * (l->hot == H_LAYOUT ? 70 : 36) / 256));
+            gfx_text_box(c, lr, fs, up, WHITE(a), ALIGN_CENTER);
         }
         if (button(ui, l, lr, H_LAYOUT) && keymap_multi() && lock_allows("layout")) {
             keymap_next();
             chrome_changed();
-        }
-        x += lw + 6;
-    }
-    if (cc) {
-        struct rect cr = {x, r.y + 4, 24, 24};
-        if (c) {
-            if (l->hot == H_CONTROL)
-                gfx_circle(c, cr.x + 12, cr.y + 12, 12, WHITE(a * 60 / 256));
-            gfx_symbol(c, cr.x + 4, cr.y + 4, SYM_CONTROL, 16, WHITE(a));
-        }
-        if (button(ui, l, cr, H_CONTROL)) {
-            control_module_toggle(CONTROL_FULL, cr.x + 300, r.y + r.h + 8);
-            ui->win = NULL;
-            return;
         }
     }
     /* the greeting */
@@ -504,11 +604,14 @@ static void status(struct ui *ui, struct lockscreen *l, int a)
                                                       : "Good night!";
     int a2 = intro(l, 80);
     if (c && a2 > 0) {
-        int gw = gfx_text_width(&font_sans, hello) + 52;
-        struct rect g = {24, 58 - (256 - a2) * 10 / 256, gw, 34};
-        glass_piece(c, g, 17, 0);
-        label(c, (struct rect){g.x + 14, g.y, gw - 40, g.h}, &font_sans, hello, a2, ALIGN_LEFT);
-        gfx_symbol(c, g.x + gw - 28, g.y + 10, SYM_STAR, 14, WHITE(a2 * 220 / 256));
+        const struct ui_font *fg = font_px(U(9));
+        int tw = gfx_text_width(fg, hello), st = MAX(14, U(10));
+        struct rect g = {U(49), V(41) - (256 - a2) * 10 / 256, U(10) + tw + U(6) + st + U(10), U(27)};
+        glass_piece(c, g, g.h / 2, 0);
+        label(c, (struct rect){g.x + U(10), g.y, tw + 4, g.h}, fg, hello, a2, ALIGN_LEFT);
+        struct sparkle k = {g.x + g.w - U(10) - st / 2, g.y + g.h / 2, st / 2};
+        gfx_shape(c, (struct rect){k.cx - k.r - 1, k.cy - k.r - 1, k.r * 2 + 3, k.r * 2 + 3}, sparkle_cover,
+                  &k, WHITE(a2 * 230 / 256));
     }
 }
 
@@ -517,11 +620,12 @@ static void status(struct ui *ui, struct lockscreen *l, int a)
 static void users_list(struct ui *ui, struct lockscreen *l, int H, int a)
 {
     struct canvas *c = a > 0 ? ui->c : NULL;
-    int n = users_count(), top = 112, bottom = H - 112, step = CARD_H + 10;
+    int n = users_count(), top = V(84), bottom = V(250), step = CARD_H + 10;
+    (void)H;
     int room = MAX(step, bottom - top), content = n * step - 10;
     int max_scroll = MAX(0, content - room);
     l->scroll_to = CLAMP(l->scroll_to, 0, max_scroll);
-    if (ui->e && ui->e->type == EV_WHEEL && ui->e->x < 24 + CARD_W + 20) {
+    if (ui->e && ui->e->type == EV_WHEEL && ui->e->x < U(18) + CARD_W + 20) {
         l->scroll_to = CLAMP(l->scroll_to + ui->e->wheel * step, 0, max_scroll);
         ui->consumed = true;
         wm_set_timer(ui->win, 16);
@@ -530,12 +634,12 @@ static void users_list(struct ui *ui, struct lockscreen *l, int H, int a)
     struct canvas clip = {0};
     if (c) {
         clip = *c;
-        clip.clip = rect_intersect(c->clip, (struct rect){0, top - 8, 24 + CARD_W + 30, room + 16});
+        clip.clip = rect_intersect(c->clip, (struct rect){0, top - 8, U(18) + CARD_W + 30, room + 16});
     }
     for (int i = 0; i < n; i++) {
         const struct user *u = users_get(i);
         int ai = a * intro(l, 140 + i * 50) / 256;
-        struct rect r = {24 - (256 - ai) * 40 / 256, y0 + i * step, CARD_W, CARD_H};
+        struct rect r = {U(18) - (256 - ai) * 40 / 256, y0 + i * step, CARD_W, CARD_H};
         if (r.y + r.h < top - 8 || r.y > top + room + 8)
             continue;
         if (c && ai > 0) {
@@ -543,9 +647,10 @@ static void users_list(struct ui *ui, struct lockscreen *l, int H, int a)
             glass_piece(&clip, r, CARD_H / 2, sel ? 26 : hot ? 12 : 0);
             if (sel)
                 gfx_round(&clip, r, CARD_H / 2, WHITE(ai * 40 / 256));
-            avatar(&clip, l, i, r.x + 8, r.y + 8, PIC, ai);
-            label(&clip, (struct rect){r.x + 58, r.y + 9, r.w - 70, 20}, &font_bold, u->full, ai, ALIGN_LEFT);
-            label(&clip, (struct rect){r.x + 58, r.y + 28, r.w - 70, 18}, &font_small,
+            avatar(&clip, l, i, r.x + 7, r.y + 7, PIC, ai);
+            int tx = r.x + PIC + 16, tw = r.w - PIC - 24;
+            inked(&clip, (struct rect){tx, r.y + r.h / 2 - 19, tw, 20}, &font_bold, u->full, ai, ALIGN_LEFT);
+            inked(&clip, (struct rect){tx, r.y + r.h / 2, tw, 18}, &font_small,
                   u->admin ? "Administrator" : "Standard", ai * 180 / 256, ALIGN_LEFT);
         }
         if (button(ui, l, r, H_USER + i) && i != l->user) {
@@ -557,9 +662,9 @@ static void users_list(struct ui *ui, struct lockscreen *l, int H, int a)
     }
     if (max_scroll && c) { /* more above or below */
         if (l->scroll > 0)
-            gfx_symbol(c, 24 + CARD_W / 2 - 8, top - 26, SYM_UP, 16, WHITE(a * 180 / 256));
+            gfx_symbol(c, U(18) + CARD_W / 2 - 8, top - 26, SYM_UP, 16, WHITE(a * 180 / 256));
         if (l->scroll < max_scroll)
-            gfx_symbol(c, 24 + CARD_W / 2 - 8, top + room + 8, SYM_DOWN, 16, WHITE(a * 180 / 256));
+            gfx_symbol(c, U(18) + CARD_W / 2 - 8, top + room + 8, SYM_DOWN, 16, WHITE(a * 180 / 256));
     }
 }
 
@@ -576,29 +681,34 @@ static void bar(struct ui *ui, struct lockscreen *l, int W, int H, int a)
         int left = (int)(l->shake_until - now);
         shake = (left / 40 & 1 ? 10 : -10) * left / 450;
     }
-    struct rect r = {(W - BAR_W) / 2 + shake, H - BAR_H - 28 + (256 - a) * 40 / 256, BAR_W, BAR_H};
+    (void)W;
+    struct rect r = {U(281) - BAR_W / 2 + shake, V(266) + (256 - a) * 40 / 256, BAR_W, BAR_H};
+    const struct ui_font *f1 = font_px(U(7)), *f2 = font_px(U(8));
+    int pic = BAR_H - U(10), tx = r.x + U(34) + pic + U(8), tw = r.x + r.w - U(40) - tx;
     if (c) {
         glass_piece(c, r, BAR_H / 2, l->hot == H_BAR ? 8 : 0);
-        gfx_circle(c, r.x + 32, r.y + BAR_H / 2, 20, WHITE(a * 40 / 256));
-        gfx_symbol(c, r.x + 24, r.y + BAR_H / 2 - 8, SYM_LOCK, 16, WHITE(a));
-        avatar(c, l, l->user, r.x + 60, r.y + 12, PIC, a);
-        int tx = r.x + 112, tw = r.w - 112 - 84;
-        label(c, (struct rect){tx, r.y + 9, tw, 18}, &font_bold, u ? u->full : "", a, ALIGN_LEFT);
+        int ls = MAX(16, U(11));
+        gfx_symbol(c, r.x + U(20) - ls / 2, r.y + BAR_H / 2 - ls / 2, SYM_LOCK, ls, WHITE(a));
+        avatar(c, l, l->user, r.x + U(34), r.y + (BAR_H - pic) / 2, pic, a);
+        int line = r.y + BAR_H / 2;
+        inked(c, (struct rect){tx, line - f1->height - 1, tw, f1->height}, f1, u ? u->full : "",
+              a * 150 / 256, ALIGN_LEFT);
         const char *hint = locked_out ? "Locked for now"
                            : !secret  ? (l->login ? "Press Enter to log in" : "Press Enter to unlock")
                                       : "Enter Password";
         bool blink = now / 530 % 2 == 0;
-        struct rect fr = {tx, r.y + 30, tw, 24};
+        struct rect fr = {tx, line + 1, tw - (secret && l->pass.len ? U(18) : 0), f2->height};
         if (secret && hal_caps_lock()) {
-            gfx_round(c, (struct rect){fr.x, fr.y + 3, 18, 18}, 5, WHITE(a * 60 / 256));
-            gfx_symbol(c, fr.x + 1, fr.y + 4, SYM_UP, 16, WHITE(a));
-            fr.x += 24;
-            fr.w -= 24;
+            gfx_round(c, (struct rect){fr.x, fr.y, 16, 16}, 5, ALPHA(lock_ink(), a * 60 / 256));
+            gfx_symbol(c, fr.x, fr.y, SYM_UP, 16, ALPHA(lock_ink(), MIN(a, 255)));
+            fr.x += 22;
+            fr.w -= 22;
         }
+        uint32_t caret = ALPHA(lock_ink(), a * 220 / 256);
         if (!l->pass.len) {
-            label(c, fr, &font_sans, hint, a * 170 / 256, ALIGN_LEFT);
+            inked(c, fr, f2, hint, a, ALIGN_LEFT);
             if (blink && secret && !locked_out)
-                gfx_fill(c, (struct rect){fr.x - 1, fr.y + 4, 2, fr.h - 8}, WHITE(a * 220 / 256));
+                gfx_fill(c, (struct rect){fr.x - 1, fr.y + 2, 2, fr.h - 4}, caret);
         } else {
             char shown[3 * 64 + 1];
             if (l->reveal) {
@@ -609,31 +719,34 @@ static void bar(struct ui *ui, struct lockscreen *l, int W, int H, int a)
                     memcpy(shown + i * 3, "•", 3);
                 shown[n * 3] = 0;
             }
-            const struct ui_font *f = l->reveal ? &font_sans : &font_bold;
-            label(c, fr, f, shown, a, ALIGN_LEFT);
+            inked(c, fr, f2, shown, a, ALIGN_LEFT);
             if (blink)
                 gfx_fill(c,
-                         (struct rect){MIN(fr.x + gfx_text_width(f, shown) + 2, fr.x + fr.w), fr.y + 4, 2,
-                                       fr.h - 8},
-                         WHITE(a * 220 / 256));
+                         (struct rect){MIN(fr.x + gfx_text_width(f2, shown) + 2, fr.x + fr.w), fr.y + 2, 2,
+                                       fr.h - 4},
+                         caret);
         }
     }
+    int cx = r.x + U(172);
     if (secret && l->pass.len) {
-        struct rect eye = {r.x + r.w - 80, r.y + 18, 28, 28};
+        struct rect eye = {cx - U(22) - 14, r.y + BAR_H / 2 - 14, 28, 28};
         if (c) {
-            int cx = eye.x + 14, cy = eye.y + 14;
-            gfx_ring(c, cx, cy, 8, WHITE(a * (l->reveal || l->hot == H_EYE ? 240 : 160) / 256));
-            gfx_circle(c, cx, cy, 3, WHITE(a * (l->reveal ? 255 : 160) / 256));
+            int ex = eye.x + 14, ey = eye.y + 14;
+            uint32_t ink = lock_ink();
+            gfx_ring(c, ex, ey, 8, ALPHA(ink, a * (l->reveal || l->hot == H_EYE ? 240 : 160) / 256));
+            gfx_circle(c, ex, ey, 3, ALPHA(ink, a * (l->reveal ? 255 : 160) / 256));
             if (!l->reveal)
-                gfx_line(c, cx - 8, cy + 8, cx + 8, cy - 8, WHITE(a * 160 / 256));
+                gfx_line(c, ex - 8, ey + 8, ex + 8, ey - 8, ALPHA(ink, a * 160 / 256));
         }
         if (button(ui, l, eye, H_EYE))
             l->reveal = !l->reveal;
     }
-    struct rect go = {r.x + r.w - 48, r.y + 14, 36, 36};
+    struct rect go = {cx - 16, r.y + BAR_H / 2 - 16, 32, 32};
     if (c && !locked_out) {
-        gfx_circle(c, go.x + 18, go.y + 18, 17, WHITE(a * (l->hot == H_SUBMIT ? 110 : 60) / 256));
-        gfx_symbol(c, go.x + 10, go.y + 10, SYM_RIGHT, 16, WHITE(a));
+        if (l->hot == H_SUBMIT)
+            gfx_circle(c, cx, r.y + BAR_H / 2, 16, ALPHA(lock_ink(), a * 40 / 256));
+        int cs = MAX(16, U(10));
+        gfx_symbol(c, cx - cs / 2, r.y + BAR_H / 2 - cs / 2, SYM_RIGHT, cs, ALPHA(lock_ink(), a * 230 / 256));
     }
     if (button(ui, l, go, H_SUBMIT) && unlock(ui->win, l)) {
         ui->win = NULL;
@@ -651,7 +764,7 @@ static void bar(struct ui *ui, struct lockscreen *l, int W, int H, int a)
         str_copy(msg, "Caps Lock is on", sizeof(msg));
     if (c && msg[0]) {
         int mw = gfx_text_width(&font_sans, msg) + 32;
-        struct rect m = {(W - mw) / 2, r.y - 42, mw, 30};
+        struct rect m = {r.x + r.w / 2 - mw / 2, r.y - 42, mw, 30};
         glass_piece(c, m, 15, 0);
         label(c, m, &font_sans, msg, a, ALIGN_CENTER);
     }
@@ -664,10 +777,13 @@ static void power_row(struct ui *ui, struct lockscreen *l, int W, int H, int a)
     static const enum symbol_id syms[3] = {SYM_MOON, SYM_RESTART, SYM_POWER};
     int first = l->login ? 1 : 0;
     for (int i = 2, k = 0; i >= first; i--, k++) {
-        struct rect b = {W - 24 - 40 - k * 48, H - 28 - 40 - (BAR_H - 40) / 2 + (256 - a) * 30 / 256, 40, 40};
+        int d = MAX(36, U(22));
+        (void)H;
+        struct rect b = {W - U(20) - d - k * (d + U(6)), V(266) + BAR_H / 2 - d / 2 + (256 - a) * 30 / 256, d,
+                         d};
         if (ui->c && a > 0) {
-            glass_piece(ui->c, b, 20, l->hot == H_SLEEP + i ? 24 : 0);
-            gfx_symbol(ui->c, b.x + 12, b.y + 12, syms[i], 16, WHITE(a));
+            glass_piece(ui->c, b, d / 2, l->hot == H_SLEEP + i ? 24 : 0);
+            gfx_symbol(ui->c, b.x + d / 2 - 8, b.y + d / 2 - 8, syms[i], 16, WHITE(a));
         }
         if (button(ui, l, b, H_SLEEP + i)) {
             if (i == 0)
@@ -721,12 +837,11 @@ static void key(struct ui *ui, struct lockscreen *l, int key)
 
 static void middle(struct canvas *c, struct lockscreen *l, int W, int H)
 {
-    int widgets_x = W - 28 - (4 * 78 + 3 * 14);
-    int left = 24 + CARD_W + 24, cx = (left + widgets_x - 24) / 2;
-    int ch = MIN(H * 46 / 100, (widgets_x - 24 - left) * 9 / 10);
-    int top = MAX(96, H / 2 - ch / 2 - 70);
-    draw_clock(c, l, cx, top, ch, intro(l, 60));
-    int ad = intro(l, 160), y = top + (l->clock.d ? l->clock.h : ch) + 6;
+    (void)W;
+    int cap = U(62), top = V(72);
+    draw_clock(c, l, U(187), top, cap, intro(l, 60));
+    int ad = intro(l, 160),
+        y = top + cap * 136 / 62 + U(10); /* the clock is 136 tall, the date 12 under it */
     if (ad <= 0)
         return;
     struct rtc_time t;
@@ -735,24 +850,28 @@ static void middle(struct canvas *c, struct lockscreen *l, int W, int H)
     char date[64];
     ksnprintf(date, sizeof(date), "%s, %u %s", day_names[weekday((int)t.year, m, (int)t.day)], t.day,
               month_names[m - 1]);
-    label(c, (struct rect){cx - 200, y + (256 - ad) * 12 / 256, 400, 30}, &font_title, date, ad,
+    const struct ui_font *fd = font_px(U(10));
+    inked(c, (struct rect){U(272) - 250, y + (256 - ad) * 12 / 256, 500, fd->height + 4}, fd, date, ad,
           ALIGN_CENTER);
-    if (lock_message[0])
-        label(c, (struct rect){cx - 220, y + 34, 440, 22}, &font_sans, lock_message, ad * 220 / 256,
+    y += fd->height + U(4);
+    if (lock_message[0]) {
+        inked(c, (struct rect){U(272) - 250, y, 500, 22}, &font_sans, lock_message, ad * 220 / 256,
               ALIGN_CENTER);
+        y += 26;
+    }
     const char *nt, *nx; /* the latest notifications, briefly, under the date */
     uint64_t when;
-    int ny = y + (lock_message[0] ? 66 : 44);
-    for (int i = 0; i < 2 && notify_history(i, &nt, &nx, &when) && ny + 52 < H - BAR_H - 90; i++) {
-        int nw = MIN(380, widgets_x - left - 24);
-        struct rect r = {cx - nw / 2, ny, nw, 48};
-        glass_piece(c, r, 18, 0);
-        gfx_icon(c, r.x + 10, r.y + 10, (enum icon_id)notify_history_icon(i), 28);
-        label(c, (struct rect){r.x + 46, r.y + 5, r.w - 56, 18}, &font_bold, nt, ad, ALIGN_LEFT);
-        label(c, (struct rect){r.x + 46, r.y + 24, r.w - 56, 18}, &font_small, nx, ad * 210 / 256,
+    int ny = y + U(4), nw = BAR_W;
+    for (int i = 0; i < 2 && notify_history(i, &nt, &nx, &when) && ny + 48 < V(266) - 50; i++) {
+        struct rect r = {U(281) - nw / 2, ny, nw, 44};
+        glass_piece(c, r, 16, 0);
+        gfx_icon(c, r.x + 10, r.y + 8, (enum icon_id)notify_history_icon(i), 28);
+        inked(c, (struct rect){r.x + 46, r.y + 4, r.w - 56, 18}, &font_bold, nt, ad, ALIGN_LEFT);
+        inked(c, (struct rect){r.x + 46, r.y + 22, r.w - 56, 18}, &font_small, nx, ad * 200 / 256,
               ALIGN_LEFT);
-        ny += 56;
+        ny += 50;
     }
+    (void)H;
 }
 
 static void frame(struct ui *ui, void *data)
@@ -761,6 +880,8 @@ static void frame(struct ui *ui, void *data)
     struct window *w = ui->win;
     int W = w->surface.w, H = w->surface.h;
     struct canvas *c = ui->c;
+    scr_w = W;
+    scr_h = H;
     struct gui_event *e = ui->e;
     uint64_t now = hal_ticks_ms();
     if (e && e->type != EV_TIMER) {
@@ -800,11 +921,20 @@ static void frame(struct ui *ui, void *data)
     l->hot_seen = H_NONE;
     if (c) {
         const struct canvas *wp = desktop_wallpaper(0);
-        if (wp && wp->px)
+        if (wp && wp->px) {
             gfx_scale(c, (struct rect){0, 0, W, H}, wp, 255);
-        else
+            if (!l->luma_known) { /* how light the wallpaper is, where the text goes */
+                unsigned sum = 0, n = 0;
+                for (int y = H / 4; y < H; y += 7)
+                    for (int x = W / 4; x < W; x += 11, n++) {
+                        uint32_t p = c->px[y * c->stride + x];
+                        sum += ((p >> 16 & 0xff) * 77 + (p >> 8 & 0xff) * 151 + (p & 0xff) * 28) >> 8;
+                    }
+                light_wallpaper = n && sum / n > 130;
+                l->luma_known = true;
+            }
+        } else
             gfx_clear(c, (struct rect){0, 0, W, H}, RGB(40, 44, 70));
-        gfx_gradient(c, (struct rect){0, H * 3 / 4, W, H / 4}, ALPHA(0, 0), ALPHA(0, 60));
         middle(c, l, W, H);
     }
     int a = intro(l, 0);

@@ -1208,18 +1208,15 @@ def netutil_art():
 
 
 def diskutil_art():
-    """A drive with a usage gauge on its face."""
-    art = Art(hexc("e9ecf1"), hexc("9aa1ad"))
-    art.put(rr4((40, 70, 216, 196), 24), (hexc("c8ced8"), hexc("6e7682")), 60, 3)
-    art.put(rr4((50, 80, 206, 186), 18), (hexc("eef1f5"), hexc("b2b9c4")))
-    art.put(ellipse4((76, 98, 150, 172), True, 14), (hexc("cfd5de"), hexc("cfd5de")))
-
-    def arc(d):
-        d.arc([76, 98, 150, 172], 140, 400, fill=255, width=14)
-    art.put(arc, (hexc("4c9bff"), hexc("1e5fd6")))
-    art.put(rr4((166, 112, 194, 120), 4), (hexc("6e7682"), hexc("4e5560")))
-    art.put(rr4((166, 132, 186, 140), 4), (hexc("6e7682"), hexc("4e5560")))
-    art.put(ellipse4((182, 158, 194, 170)), hexc("37d06a"))
+    """A silver drive on deep blue, a pulse across its face and a green check over its corner: disks looked after."""
+    art = Art(hexc("4d8cff"), hexc("173fae"))
+    art.put(rr4((40, 78, 216, 178), 24), (hexc("f6f7fa"), hexc("a3abb8")), 70, 4)
+    art.put(rr4((52, 90, 204, 116), 12), (hexc("ffffff"), hexc("e4e8ee")))
+    art.put(ellipse4((182, 97, 194, 109)), hexc("35d06b"))
+    art.put(line4([(58, 148), (92, 148), (106, 124), (122, 168), (138, 136), (150, 148), (176, 148)], 9),
+            (hexc("3f86ff"), hexc("1a4fc6")))
+    art.put(ellipse4((150, 146, 214, 210)), (hexc("4fe08a"), hexc("1d9e4f")), 60, 3)
+    art.put(line4([(167, 179), (178, 190), (198, 166)], 10), (hexc("ffffff"), hexc("e6ffef")))
     return art.done()
 
 
