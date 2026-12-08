@@ -985,6 +985,27 @@ static struct glass *control_for(struct rect r, int radius)
     return &control_glass[control_turn++ % CONTROL_GLASSES];
 }
 
+#ifdef __x86_64__
+/* Any look of glass, its lens bending what a window drew under it on its own canvas: the lock screen, which
+   must not show the desktop behind it */
+void glass_canvas(struct canvas *c, struct rect r, const struct glass_look *look)
+{
+    if (r.w < 4 || r.h < 4 || rect_empty(rect_intersect(r, c->clip)))
+        return;
+    struct glass *g = control_for(r, look->radius);
+    if (!g)
+        return;
+    g->frame = r;
+    g->valid = false;
+    if (!look->solid &&
+        !capture_in(c, g, look->blur, look->scale ? look->scale : 4, look->liquid, c->clip, 6)) {
+        gfx_round(c, r, look->radius, ALPHA(look->tint, 255));
+        return;
+    }
+    glass_draw_alpha(c, g, look, 255);
+}
+#endif
+
 /* A control made of the system's glass: the look of the widgets and panels for the chosen glass level and effect
    (and its frost and edge settings), its lens bending what the window drew under it. tint, when not 0, colours the
    glass (the accent of a primary button or a switch that is on); lift brightens (hovered) or darkens (pressed). */

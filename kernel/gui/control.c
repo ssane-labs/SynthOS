@@ -89,6 +89,10 @@ static void separator(struct ui *ui, int y, int w)
 
 static void open_settings(struct ui *ui, const char *pane)
 {
+#ifdef __x86_64__
+    if (gui_locked()) /* from the lock screen nothing opens */
+        return;
+#endif
     ui->win = NULL;
     wm_close_popups();
     gui_app_launch(gui_app_find("System Settings"), pane);
@@ -298,6 +302,16 @@ static void save_items(void)
     gui_setting("ccitems", buf);
 }
 
+#ifdef __x86_64__
+/* on the lock screen only the tiles its settings allow (lockallow) */
+static bool hidden_on_lock(int kind)
+{
+    return gui_locked() && !lock_allows(kinds[kind].key);
+}
+#else
+#define hidden_on_lock(kind) false
+#endif
+
 /* Each tile takes the first free place, row by row, like icons on a phone's home screen. */
 static int layout(struct rect *out)
 {
@@ -308,6 +322,8 @@ static int layout(struct rect *out)
         int w = items[i].w, h = items[i].h;
         unsigned mask = (1u << w) - 1;
         out[i] = (struct rect){0, 0, 0, 0};
+        if (hidden_on_lock(items[i].kind))
+            continue;
         for (int r = 0; r + h <= GRID_ROWS && !out[i].w; r++)
             for (int c = 0; c + w <= 4 && !out[i].w; c++) {
                 bool free = true;
@@ -345,6 +361,10 @@ static int full_height(bool editing)
 {
     struct rect r[MAX_ITEMS];
     int h = 12 + layout(r) * (CELL_H + GAP) + 30 + 12;
+#ifdef __x86_64__
+    if (gui_locked()) /* no Edit Controls or Settings buttons there */
+        h -= 30;
+#endif
     int missing = missing_kinds();
     if (editing && missing)
         h += 26 + (missing + 1) / 2 * 38;
@@ -678,6 +698,10 @@ static void full_frame(struct ui *ui, struct control *cc)
         }
     }
     int bw = (W - 36) / 2;
+#ifdef __x86_64__
+    if (gui_locked())
+        return;
+#endif
     if (cc->editing) {
         if (ui_button(ui, (struct rect){12, y, bw, 30}, "Reset")) {
             gui_setting("ccitems", "default");
