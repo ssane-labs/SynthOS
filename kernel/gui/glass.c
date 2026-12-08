@@ -473,7 +473,7 @@ static void render_rows(void *ctx, int from, int to)
                     continue;
                 }
                 int inner = MIN(MIN(cp[-2], cp[2]), MIN(cp[-2 * cw], cp[2 * cw]));
-                shape_rim = (256 - inner) * (y < f.y + f.h / 2 ? 50 : 28) >> 8;
+                shape_rim = look->soft || !look->rim ? 0 : (256 - inner) * (y < f.y + f.h / 2 ? 50 : 28) >> 8;
             } else if (look->shape) {
                 row[x] = 0;
                 continue;

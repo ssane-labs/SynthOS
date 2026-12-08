@@ -43,6 +43,12 @@ static const char shift_map[0x3a] = {
 
 static void push(int key)
 {
+    /* Ctrl+Alt+Del is seen here, in the interrupt, so it can still end a frozen desktop (guard.c) */
+#ifdef __x86_64__
+    if (KEY_BASE(key) == KEY_DELETE &&
+        ((ctrl && alt) || (key & (KEY_MOD_CTRL | KEY_MOD_ALT)) == (KEY_MOD_CTRL | KEY_MOD_ALT)))
+        guard_sas_at = hal_ticks_ms();
+#endif
     if (tail - head < BUFFER_SIZE)
         buffer[tail++ % BUFFER_SIZE] = key;
 }
@@ -107,6 +113,13 @@ void keyboard_inject(int key)
     push(key);
     cpu_irq_restore(flags);
 }
+
+#ifdef __x86_64__
+bool hal_caps_lock(void)
+{
+    return caps;
+}
+#endif
 
 int keyboard_modifiers(void)
 {

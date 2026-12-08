@@ -130,6 +130,7 @@ bool hal_key_held(int dik);
 uint32_t hal_key_changes(uint32_t since, uint16_t *out, int max);
 /* Sticky Keys: bits 0-3 the modifiers held for the next key (KEY_MOD_ bits >> 12), 4-7 those locked, 8 on;
    set -1 only asks, 0 or 1 turns it off or on */
+bool hal_caps_lock(void);
 int hal_sticky_keys(int set);
 /* a key as if typed on the keyboard (the on-screen keyboard) */
 void hal_key_inject(int key);

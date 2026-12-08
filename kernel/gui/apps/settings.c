@@ -165,6 +165,10 @@ struct settings {
     int theme_count;
     struct ui_list theme_list;
     struct ui_text wallpaper_file, wallpaper_url, computer, lang_filter, vpn_file;
+#ifdef __x86_64__
+    struct ui_text lock_message;
+    bool lock_message_read;
+#endif
     char pending_user[USER_NAME_MAX];
     char popup_key[24];
     const char *const *popup_values;
@@ -1332,10 +1336,20 @@ static void pane_appearance(struct page *p)
         static const char *const effect_values[] = {"halo", "regular", "clear", "tinted", "smoky", "prism"};
         choice(p, "Effect", "Of every glass surface: menus, panels, widgets, the Dock", "glasseffect", effects,
                effect_values, 6, 420);
-        int e = (int)number("glassedge", 50);
-        picture(p, "glassedge", e >= 50 ? "0" : "100");
-        if (slider(p, "Edge brightness", "How bright the rim of light along the glass is", &e, 0, 100, "None", "Bright"))
-            apply_number("glassedge", e);
+        int e = (int)number("glassedge", 0);
+#ifdef __x86_64__
+        bool edge = e > 0;
+        if (toggle(p, "Edge highlight", "A rim of light along menus, panels and the Dock", &edge))
+            apply_number("glassedge", e = edge ? 50 : 0);
+        if (edge) {
+#endif
+            picture(p, "glassedge", e >= 50 ? "0" : "100");
+            if (slider(p, "Edge brightness", "How bright the rim of light along the glass is", &e, 0, 100,
+                       "None", "Bright"))
+                apply_number("glassedge", e);
+#ifdef __x86_64__
+        }
+#endif
         int f = (int)number("glassfrost", 50);
         picture(p, "glassfrost", f >= 50 ? "0" : "100");
         if (slider(p, "Frost", "How much the glass blurs what lies behind it", &f, 0, 100, "Sharp", "Frosted"))
@@ -1730,6 +1744,17 @@ static void pane_lock(struct page *p)
     static const char *const values[] = {"0", "1", "2", "5", "10", "15", "30", "60"};
     section(p, NULL);
     popup(p, "Lock the screen when idle", NULL, "locktime", labels, values, 8);
+#ifdef __x86_64__
+    if (!s->lock_message_read) {
+        char msg[96];
+        current("lockmessage", msg, sizeof(msg));
+        ui_text_set(&s->lock_message, msg);
+        s->lock_message_read = true;
+    }
+    if (field(p, "Message", "Shown under the clock; Enter saves it", &s->lock_message,
+              "If found, please call…", 260))
+        apply("lockmessage", s->lock_message.buf);
+#endif
     end(p, NULL);
     const struct user *me = user_current();
     char value[USER_NAME_MAX + 4], title[96];

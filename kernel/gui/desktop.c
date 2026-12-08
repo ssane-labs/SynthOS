@@ -2404,10 +2404,18 @@ static void serial_shell_poll(void)
 }
 #endif
 
-static void pump(int timeout_ms)
+static bool in_jobs;
+
+#ifdef __x86_64__
+bool gui_quitting(void)
 {
-    if (pumping)
-        return;
+    return quit_action >= 0 || !active;
+}
+#endif
+
+static void pump_turn(void *arg)
+{
+    int timeout_ms = *(int *)arg;
     pumping = true;
     input_pump_mark();
     serial_shell_poll();
@@ -2496,7 +2504,6 @@ static void pump(int timeout_ms)
         restore_pending = false;
         session_restore();
     }
-    static bool in_jobs;
     if (!in_jobs) {
         in_jobs = true;
         wallpaper_fetch_run();
@@ -2536,6 +2543,36 @@ static void pump(int timeout_ms)
 #else
     if (!busy && timeout_ms != 0 && nap > 0)
         hal_sleep_ms((uint32_t)nap);
+#endif
+}
+
+/* The whole turn runs guarded: a freeze or a CPU fault in the desktop's own code (not in one window's, which
+   only closes that window) unwinds back here and the desktop carries on; a third time within two minutes it
+   restarts. */
+static void pump(int timeout_ms)
+{
+    if (pumping)
+        return;
+#ifndef __x86_64__ /* the 32-bit kernel has no room below 3.5 MiB for this */
+    pump_turn(&timeout_ms);
+#else
+    int r = hal_guard(pump_turn, &timeout_ms);
+    if (!r)
+        return;
+    static uint64_t first;
+    static int count;
+    uint64_t now = hal_ticks_ms();
+    if (!count || now - first > 120000) {
+        first = now;
+        count = 0;
+    }
+    if (++count >= 3)
+        panic("the desktop stopped responding three times (%s)",
+              r == HAL_GUARD_HUNG ? "frozen" : "CPU fault");
+    pumping = in_jobs = false;
+    wm_recover();
+    gui_notify("SynthOS recovered", r == HAL_GUARD_HUNG ? "The desktop stopped responding and was restarted."
+                                                        : "A part of the desktop failed and was restarted.");
 #endif
 }
 
@@ -2845,7 +2882,8 @@ static const struct setting s_strength = {"glassstrength", "0..100",
 SETTING(s_strength);
 
 static const char *const glass_effects[] = {"regular", "clear", "tinted", "smoky", "prism", "halo"};
-static int glass_effect = GLASS_FX_REGULAR, glass_edge = 50, glass_frost = 50;
+/* no lit rim along the glass unless it is asked for (Settings > Appearance > Edge highlight) */
+static int glass_effect = GLASS_FX_REGULAR, glass_edge = 0, glass_frost = 50;
 
 int gui_glass_effect(void)
 {
@@ -2918,8 +2956,8 @@ static int set_edge(struct shell *sh, const char *value)
     return set_percent(value, &glass_edge);
 }
 
-static const struct setting s_edge = {"glassedge", "0..100", "brightness of the glass edges (50 normal)", get_edge,
-                                      set_edge};
+static const struct setting s_edge = {
+    "glassedge", "0..100", "brightness of the glass edges (0 none, 50 normal)", get_edge, set_edge};
 SETTING(s_edge);
 
 static void get_frost(char *buf, size_t cap)

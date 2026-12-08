@@ -1421,6 +1421,28 @@ struct window *wm_layer(struct rect r, const struct window_ops *ops, void *data,
     return w;
 }
 
+static struct backdrop {
+    struct window *w;
+    void (*fn)(struct canvas *c, struct window *w);
+} backdrops[8];
+
+void wm_set_backdrop(struct window *w, void (*fn)(struct canvas *c, struct window *w))
+{
+    for (int i = 0; i < (int)ARRAY_SIZE(backdrops); i++)
+        if (backdrops[i].w == w || (fn && !backdrops[i].w)) {
+            backdrops[i].w = fn ? w : NULL;
+            backdrops[i].fn = fn;
+            return;
+        }
+}
+
+static void draw_backdrop(struct canvas *c, struct window *w)
+{
+    for (int i = 0; i < (int)ARRAY_SIZE(backdrops); i++)
+        if (backdrops[i].w == w)
+            backdrops[i].fn(c, w);
+}
+
 /* The screen as it is under w, composed afresh rather than taken from the last frame, which may still show a
    menu that has just closed */
 bool wm_capture_below(struct window *w, struct rect r, struct canvas *out)
@@ -2305,6 +2327,10 @@ static void draw_window(struct canvas *c, struct window *w)
         src.h += TITLE_HEIGHT;
         body.clip = rect_intersect(c->clip, cr);
     }
+#ifdef __x86_64__
+    if (w->flags & WIN_BARE)
+        draw_backdrop(c, w);
+#endif
     gfx_blit_round(&body, f, &src, corner(w), w->glass != NULL || (w->flags & WIN_TRANSLUCENT));
     if (framed(w)) {
         if (!(w->flags & WIN_NOTITLE)) {
@@ -2404,6 +2430,16 @@ static void compose(int index, struct rect area)
         draw_ghosts(c, true);
     draw_fade(c, index);
 }
+
+/* after a frozen turn was cut short (desktop.c): drawing may have stopped halfway */
+#ifdef __x86_64__
+void wm_recover(void)
+{
+    rendering = false;
+    glass_defer(false);
+    wm_damage_all();
+}
+#endif
 
 void wm_render(void)
 {

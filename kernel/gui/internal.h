@@ -85,6 +85,7 @@ struct glass_look {
     bool liquid;
     bool solid;
     bool halo;
+    bool soft; /* a shape that fades out (a blur around a panel): no lit edge along it */
     gfx_cover_fn shape;
     const void *shape_ctx;
     bool (*shape_span)(int y, const void *ctx, int *x0, int *x1);
@@ -139,6 +140,8 @@ void wm_display_size(const struct framebuffer *fb, int index, int *w, int *h, in
 int gui_display_hal(int screen);
 void wm_stop(void);
 void wm_render(void);
+void wm_recover(void);
+bool gui_quitting(void);
 void wm_pointer(const struct pointer_event *ev);
 void wm_key(int key);
 void wm_cycle(void);
@@ -242,6 +245,8 @@ struct rect drawer_panel(const struct drawer *d);
 void *drawer_data(const struct drawer *d);
 struct window *drawer_window(const struct drawer *d);
 struct window *wm_layer(struct rect r, const struct window_ops *ops, void *data, unsigned flags);
+/* what is drawn under a layer before its own pixels: drawer.c's glass */
+void wm_set_backdrop(struct window *w, void (*fn)(struct canvas *c, struct window *w));
 bool wm_capture_below(struct window *w, struct rect r, struct canvas *out);
 /* the Windows key: the start menu (startmenu.c) or Launchpad, as the winmenu setting says */
 void start_menu_toggle(void);
