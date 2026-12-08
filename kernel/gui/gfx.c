@@ -952,10 +952,12 @@ static void paint_tile(uint32_t *px, int size, const struct icon_tile *t)
 {
     int64_t half = size * 39 * 8 / 96, mid = size * 4;
     int gx = size * 48 * 16 / 96, gy = size * 9 * 16 / 96, gr = size * 702 * 16 / 960;
+#ifdef __x86_64__
     /* as macOS tiles: a soft shadow under the tile, a light rim along its top and a darker one at the bottom
      */
     int64_t drop = MAX(8, size * 12 * 8 / 960), soft = MAX(8, size * 22 * 8 / 960),
             rim = MAX(8, size * 8 / 96);
+#endif
     for (int y = 0; y < size; y++) {
         uint32_t base = color_mix(t->top | 0xff000000u, t->bottom | 0xff000000u, (y * 2 + 1) * 255 / (size * 2));
         for (int x = 0; x < size; x++) {
@@ -969,6 +971,7 @@ static void paint_tile(uint32_t *px, int size, const struct icon_tile *t)
                 fg = (fg & 0xffffffu) | ((fg >> 24) * (uint32_t)cover / 16) << 24;
                 *dst = fg;
             }
+#ifdef __x86_64__
             int64_t cx = x * 8 + 4 - mid, cy = y * 8 + 4 - mid;
             if (cover < 16) { /* the shadow, under what the edge leaves */
                 int sh = 0;
@@ -981,15 +984,18 @@ static void paint_tile(uint32_t *px, int size, const struct icon_tile *t)
                     *dst = (m & 0xffffffu) | (uint32_t)oa << 24;
                 }
             }
+#endif
             if (!cover)
                 continue;
             uint32_t p = base;
+#ifdef __x86_64__
             if (cover == 16) {
                 if (!in_shape(cx, cy - rim, half))
                     p = color_mix(p | 0xff000000u, 0xffffffffu, 90);
                 else if (!in_shape(cx, cy + rim, half))
                     p = color_mix(p | 0xff000000u, 0xff000000u, 34);
             }
+#endif
             if (t->glow) {
                 int d = gfx_dist16(x * 16 + 8 - gx, y * 16 + 8 - gy);
                 if (d < gr)
