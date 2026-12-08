@@ -420,6 +420,7 @@ bool dock_hidden(void);
 void menubar_open_app_menu(void);
 
 void spotlight_toggle(void);
+void spotlight_search(const char *text);
 void settings_foreach_pane(void (*fn)(const char *name, const char *key, void *ctx), void *ctx);
 void launchpad_toggle(void);
 void control_center_toggle(int right);
