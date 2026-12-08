@@ -8,6 +8,34 @@
 
 #include "internal.h"
 
+void gui_blurred_wallpaper(struct canvas *out)
+{
+    const struct canvas *wp = desktop_wallpaper(0);
+    if (!wp || !wp->px)
+        return;
+    int w = MAX(8, wp->w / 12), h = MAX(8, wp->h / 12);
+    if (!canvas_alloc(out, w, h))
+        return;
+    out->clip = (struct rect){0, 0, w, h};
+    gfx_scale(out, (struct rect){0, 0, w, h}, wp, 255);
+    for (int pass = 0; pass < 3; pass++)
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                unsigned r = 0, g = 0, b = 0, n = 0;
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++) {
+                        int sx = CLAMP(x + dx, 0, w - 1), sy = CLAMP(y + dy, 0, h - 1);
+                        uint32_t p = out->px[sy * w + sx];
+                        r += p >> 16 & 0xff;
+                        g += p >> 8 & 0xff;
+                        b += p & 0xff;
+                        n++;
+                    }
+                out->px[y * w + x] = 0xff000000u | (r / n) << 16 | (g / n) << 8 | (b / n);
+            }
+}
+
+#ifndef __x86_64__ /* the 64-bit lock screen is in lockscreen.c */
 #define AVATAR 84
 #define FIELD_W 220
 #define FIELD_H 32
@@ -41,33 +69,6 @@ static int weekday(int y, int m, int d)
 bool gui_locked(void)
 {
     return lock_win != NULL || gui_setup_active();
-}
-
-void gui_blurred_wallpaper(struct canvas *out)
-{
-    const struct canvas *wp = desktop_wallpaper(0);
-    if (!wp || !wp->px)
-        return;
-    int w = MAX(8, wp->w / 12), h = MAX(8, wp->h / 12);
-    if (!canvas_alloc(out, w, h))
-        return;
-    out->clip = (struct rect){0, 0, w, h};
-    gfx_scale(out, (struct rect){0, 0, w, h}, wp, 255);
-    for (int pass = 0; pass < 3; pass++)
-        for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++) {
-                unsigned r = 0, g = 0, b = 0, n = 0;
-                for (int dy = -1; dy <= 1; dy++)
-                    for (int dx = -1; dx <= 1; dx++) {
-                        int sx = CLAMP(x + dx, 0, w - 1), sy = CLAMP(y + dy, 0, h - 1);
-                        uint32_t p = out->px[sy * w + sx];
-                        r += p >> 16 & 0xff;
-                        g += p >> 8 & 0xff;
-                        b += p & 0xff;
-                        n++;
-                    }
-                out->px[y * w + x] = 0xff000000u | (r / n) << 16 | (g / n) << 8 | (b / n);
-            }
 }
 
 static struct rect user_slot(int W, int i, int n)
@@ -492,3 +493,5 @@ void gui_login(void)
 {
     show(true);
 }
+
+#endif

@@ -1,5 +1,6 @@
 #include <synth/arch_win32.h>
 #include <synth/hal.h>
+#include <synth/input.h>
 #include <synth/log.h>
 
 #include "io.h"
@@ -43,24 +44,42 @@ void arch_guard_catch(int vector, uintptr_t pc, uintptr_t address)
     __builtin_longjmp(g->buf, 1);
 }
 
-/* An app that has not returned for HANG_MS and spent most of that time in its own code (not waiting for the disk
-   or inside the kernel's heap or files) is stuck in a loop: the timer interrupt resumes it at arch_guard_escape,
-   which unwinds to the guard like a fault does. */
+/* An app that has not returned for HANG_MS and spent most of that time in its own code (not waiting for the
+   disk or inside the kernel's heap or files) is stuck in a loop: the timer interrupt resumes it at
+   arch_guard_escape, which unwinds to the guard like a fault does. Any other code under a guard (the
+   desktop's own drawing, a driver waiting for hardware that never answers) is stuck when the desktop has not
+   had a turn for HANG_ANY_MS, or for HANG_SAS_MS once Ctrl+Alt+Del was pressed during the freeze. Long work
+   gives the desktop turns (input_yield). */
 #define HANG_MS 6000
+#define HANG_ANY_MS 15000
+#define HANG_SAS_MS 2000
 
 extern char __apps_text_start[], __apps_text_end[];
+volatile uint64_t guard_sas_at;
 
 bool arch_guard_tick(uintptr_t pc)
 {
+    uint64_t now = hal_ticks_ms();
+#ifdef __x86_64__
+    static uint64_t prev, fresh;
+    if (now - prev > 1000) /* the clock jumped: back from sleep */
+        fresh = now;
+    prev = now;
+#endif
     struct guard *g = current;
     if (!g || arch_irq_depth() != 1)
         return false;
+#ifdef __x86_64__ /* the 32-bit kernel has no room below 3.5 MiB for this */
+    uint64_t beat = MAX(MAX(input_pump_at, g->start), fresh);
+    if (now - beat > HANG_ANY_MS || (now - beat > HANG_SAS_MS && guard_sas_at > beat))
+        return true;
+#endif
     g->ticks++;
     if (pc >= (uintptr_t)__apps_text_start && pc < (uintptr_t)__apps_text_end)
         g->in_app++;
     else
         return false;
-    return hal_ticks_ms() - g->start > HANG_MS && g->in_app * 4 >= g->ticks * 3;
+    return now - g->start > HANG_MS && g->in_app * 4 >= g->ticks * 3;
 }
 
 void arch_guard_escape(void)
