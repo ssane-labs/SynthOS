@@ -123,9 +123,6 @@ static const struct menu_item edit_items[] = {
 };
 
 static const struct menu_item view_items[] = {
-    {"as Icons", KEY_COMMAND(CMD_ICONS), "⌘1"},
-    {"as List", KEY_COMMAND(CMD_LIST), "⌘2"},
-    {"", 0, NULL},
     {"Show Sidebar", KEY_COMMAND(CMD_SIDEBAR), NULL},
     {"Show Hidden Files", KEY_COMMAND(CMD_HIDDEN), NULL},
     {"", 0, NULL},
@@ -146,17 +143,8 @@ static const struct place win_pc[] = {
 };
 
 static const struct menu_item go_items[] = {
-    {"Back", KEY_COMMAND(CMD_BACK), "⌘["},
-    {"Forward", KEY_COMMAND(CMD_FORWARD), "⌘]"},
-    {"Enclosing Folder", KEY_COMMAND(CMD_UP), "⌫"},
-    {"", 0, NULL},
-    {"Computer", KEY_COMMAND(CMD_GO_COMPUTER), NULL},
-    {"Home", KEY_COMMAND(CMD_GO_HOME), NULL},
-    {"Desktop", KEY_COMMAND(CMD_GO_DESKTOP), NULL},
-    {"Documents", KEY_COMMAND(CMD_GO_DOCS), NULL},
-    {"Downloads", KEY_COMMAND(CMD_GO_DOWNLOADS), NULL},
-    {"Applications", KEY_COMMAND(CMD_GO_APPS), NULL},
-    {"", 0, NULL},
+    {"Back", KEY_COMMAND(CMD_BACK), "⌘["},           {"Forward", KEY_COMMAND(CMD_FORWARD), "⌘]"},
+    {"Enclosing Folder", KEY_COMMAND(CMD_UP), "⌫"},  {"", 0, NULL},
     {"Go to Folder…", KEY_COMMAND(CMD_GO_TO), "⌘L"},
 };
 
@@ -1036,12 +1024,12 @@ static void frame(struct ui *ui, void *data)
                          : !strcmp(f->path, TRASH) ? "Trash" : path_basename(f->path);
         int tw = gfx_text_width(&font_bold, name);
         gfx_text_box(ui->c, (struct rect){bx + 70, 0, tw + 4, NAV_H}, &font_bold, name, style.text, ALIGN_LEFT);
-        gfx_text_box(ui->c, (struct rect){bx + 84 + tw, 0, W - bx - 140 - tw, NAV_H}, &font_small, shown,
+        gfx_text_box(ui->c, (struct rect){bx + 84 + tw, 0, W - bx - 180 - tw, NAV_H}, &font_small, shown,
                      style.tertiary, ALIGN_LEFT);
     }
-    if (ui_symbol_button(ui, (struct rect){W - 76, by, 28, 28}, SYM_UP, false))
+    if (ui_symbol_button(ui, (struct rect){W - 112, by, 28, 28}, SYM_UP, false))
         navigate(w, f, "..", true);
-    if (ui_symbol_button(ui, (struct rect){W - 44, by, 28, 28}, f->icons ? SYM_LIST : SYM_GRID, false)) {
+    if (ui_symbol_button(ui, (struct rect){W - 80, by, 28, 28}, f->icons ? SYM_LIST : SYM_GRID, false)) {
         f->icons = !f->icons;
         app_state_set_on("files", "icons", f->icons);
     }
@@ -1199,16 +1187,16 @@ static void launch(const char *arg)
     f->sidebar = app_state_on("files", "sidebar", true);
     f->hidden = app_state_on("files", "hidden", false);
     f->list.selected = -1;
-    struct window *w =
-        wm_open("Files", ICON_FILES, 820, 500, &ops, f, WIN_RESIZABLE | WIN_FULLSIZE | WIN_GLASS | WIN_NOTITLE);
+    struct window *w = wm_open("Files", ICON_FILES, 820, 560, &ops, f,
+                               WIN_RESIZABLE | WIN_FULLSIZE | WIN_GLASS | WIN_NOTITLE);
     if (!w) {
         kfree(f);
         return;
     }
     w->toolbar_h = NAV_H;
     w->drop = files_drop;
-    w->min_w = 560;
-    w->min_h = 320;
+    w->min_w = 640;
+    w->min_h = 560;
     wm_set_menus(w, menus, ARRAY_SIZE(menus));
     navigate(w, f, arg && *arg ? arg : user_home(), false);
 }

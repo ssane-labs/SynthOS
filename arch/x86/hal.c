@@ -8,6 +8,7 @@
 #include <synth/string.h>
 #include <synth/vmm.h>
 
+#include "audio.h"
 #include "io.h"
 #include "usb.h"
 
@@ -399,6 +400,7 @@ const char *hal_machine(void)
 
 void hal_reboot(void)
 {
+    hda_quiet();
     ahci_flush_all();
     acpi_init();
     cpu_cli();
@@ -417,6 +419,7 @@ void hal_reboot(void)
 
 void hal_poweroff(void)
 {
+    hda_quiet();
     ahci_flush_all();
     acpi_init();
     cpu_cli();

@@ -890,6 +890,12 @@ bool acpi_backlight(int percent)
     struct aml_obj *arg = aml_int((uint64_t)best);
     bool ok = arg && aml_eval(video_out, "_BCM", &arg, 1, NULL);
     aml_put(arg);
+    /* a _BCM the interpreter cannot run (a desktop board's unused panel) fails the same way every time: stop
+       asking rather than log each step of a brightness fade */
+    if (!ok && arg) {
+        klog("acpi: backlight control off: _BCM failed");
+        video_out = NULL;
+    }
     __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
     return ok;
 }

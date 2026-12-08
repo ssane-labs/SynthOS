@@ -688,6 +688,28 @@ int hda_write(const int16_t *frames, int count)
     return n;
 }
 
+/* Before the power goes: mute the amplifiers, switch the pins off and put the codec to sleep, so the speakers
+   do not pop when the power rails drop. */
+void hda_quiet(void)
+{
+    if (!hd.ready)
+        return;
+    if (hd.running)
+        stop();
+    for (int i = 0; i < hd.nouts; i++) {
+        const struct output *o = &hd.outs[i];
+        for (int j = 0; j < o->len; j++)
+            if (hd.nodes[o->path[j]].caps & 4)
+                verb(o->path[j], 0x3, 0xb080u);
+    }
+    hal_delay_ms(20);
+    for (int i = 0; i < hd.nouts; i++)
+        set_pin(&hd.outs[i], false);
+    hal_delay_ms(30);
+    verb(hd.afg, 0x705, 3);
+    hal_delay_ms(60);
+}
+
 void hda_close(void)
 {
     if (hd.running)
