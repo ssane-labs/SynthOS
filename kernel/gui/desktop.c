@@ -1974,50 +1974,43 @@ static void cmd_key(int key)
 
 /* the power and sleep buttons and the lid (ACPI), as the "powerbutton" and "lidclose" settings say */
 #ifdef __x86_64__ /* the 32-bit kernel has no room below 3.5 MiB for these keys */
-/* the volume and brightness plate in the middle of the lower screen, gone after a second and a half, as on a
- * Mac */
-static struct window *hud;
+/* the volume and brightness plate: a small drop out of the middle of the menu bar, gone after a moment, the
+   bar frosting over around it */
+static struct drawer *hud;
 static enum symbol_id hud_symbol;
 static int hud_level;
 
-static void hud_paint(struct window *w, struct canvas *c)
+static void hud_paint(struct drawer *d, struct canvas *c, struct rect r)
 {
-    UNUSED(w);
-    gfx_fill(c, (struct rect){0, 0, c->w, c->h}, ALPHA(0xff1e1e1eu, 210));
-    gfx_symbol(c, (c->w - 72) / 2, 26, hud_symbol, 72, 0xffffffffu);
-    int lit = (hud_level * 16 + 50) / 100;
-    for (int i = 0; i < 16; i++)
-        gfx_fill(c, (struct rect){20 + i * 10, c->h - 30, 8, 8},
-                 i < lit ? 0xffffffffu : ALPHA(0xffffffffu, 60));
+    UNUSED(d);
+    uint32_t ink = style.dark ? 0xffffffffu : RGB(28, 28, 30) | 0xff000000u;
+    gfx_symbol(c, r.x + 18, r.y + (r.h - 22) / 2, hud_symbol, 22, ink);
+    struct rect track = {r.x + 52, r.y + r.h / 2 - 3, r.w - 72, 6};
+    gfx_round(c, track, 3, style.dark ? ALPHA(0xffffffffu, 50) : ALPHA(0, 34));
+    gfx_round(c, (struct rect){track.x, track.y, track.w * hud_level / 100, track.h}, 3, ink);
 }
 
-static void hud_event(struct window *w, struct gui_event *e)
+static void hud_closed(struct drawer *d)
 {
-    if (e->type == EV_TIMER)
-        wm_destroy(w);
-}
-
-static void hud_destroy(struct window *w)
-{
-    if (hud == w)
+    if (hud == d)
         hud = NULL;
 }
-
-static const struct window_ops hud_ops = {hud_paint, hud_event, NULL, hud_destroy};
 
 static void hud_show(enum symbol_id sym, int level)
 {
     hud_symbol = sym;
-    hud_level = level;
-    if (!hud || !wm_window_alive(hud)) {
-        struct rect s = wm_screen_rect(0);
-        hud = wm_popup(s.x + (s.w - 200) / 2, s.y + s.h - 200 - 140, 200, 200, &hud_ops, NULL, NULL);
-        if (!hud)
-            return;
-        hud->radius = 22;
+    hud_level = CLAMP(level, 0, 100);
+    if (hud && !drawer_closing(hud)) {
+        drawer_poke(hud);
+        return;
     }
-    wm_set_timer(hud, 1500);
-    wm_invalidate(hud);
+    struct drawer_spec spec = {.from = DRAWER_MENUBAR,
+                               .w = 250,
+                               .h = 50,
+                               .linger_ms = 1500,
+                               .paint = hud_paint,
+                               .closed = hud_closed};
+    hud = drawer_open(&spec);
 }
 
 static void volume_key(int key)
@@ -2037,11 +2030,69 @@ static void volume_key(int key)
     hud_show(silent ? SYM_MUTE : SYM_VOLUME, silent ? 0 : v);
 }
 
-/* Ctrl+Alt+Del: the Windows security screen, that still answers when an application hangs */
-static void security_pick(struct window *owner, int index)
+/* Ctrl+Alt+Del: the Windows security screen, that still answers when an application hangs. It flows out of
+   the menu bar over the blurred screen: the big actions as tiles on the left, the rest as lines on the right.
+ */
+static struct drawer *security;
+static int security_hover = -1;
+
+static const struct {
+    const char *label;
+    enum symbol_id sym;
+} security_items[] = {
+    {"Lock", SYM_LOCK},       {"Sign Out", SYM_USER},   {"Task Manager", SYM_CHIP}, {"Settings", SYM_GEAR},
+    {"Restart", SYM_RESTART}, {"Shut Down", SYM_POWER}, {"Cancel", SYM_CLOSE},
+};
+
+static struct rect security_item(struct rect r, int i)
 {
-    UNUSED(owner);
-    switch (index) {
+    if (i < 4) {
+        struct rect block = {r.x + 18, r.y + 18, 300, r.h - 36};
+        int tw = (block.w - 30) / 2, th = (block.h - 30) / 2;
+        return (struct rect){block.x + 10 + (i % 2) * (tw + 10), block.y + 10 + (i / 2) * (th + 10), tw, th};
+    }
+    int x = r.x + 336, lh = (r.h - 36) / 3;
+    return (struct rect){x, r.y + 18 + (i - 4) * lh, r.x + r.w - 18 - x, lh};
+}
+
+static void security_paint(struct drawer *d, struct canvas *c, struct rect r)
+{
+    UNUSED(d);
+    uint32_t ink = style.dark ? 0xffffffffu : RGB(28, 28, 30) | 0xff000000u;
+    uint32_t well = style.dark ? ALPHA(0xffffffffu, 16) : ALPHA(0, 12);
+    uint32_t hot = style.dark ? ALPHA(0xffffffffu, 40) : ALPHA(0, 26);
+    gfx_round(c, (struct rect){r.x + 18, r.y + 18, 300, r.h - 36}, 22, well);
+    for (int i = 0; i < (int)ARRAY_SIZE(security_items); i++) {
+        struct rect b = security_item(r, i);
+        if (i < 4) {
+            gfx_round(c, b, 16, i == security_hover ? hot : well);
+            gfx_symbol(c, b.x + (b.w - 30) / 2, b.y + b.h / 2 - 26, security_items[i].sym, 30, ink);
+            gfx_text_box(c, (struct rect){b.x, b.y + b.h / 2 + 12, b.w, 20}, &font_sans,
+                         security_items[i].label, ink, ALIGN_CENTER);
+        } else {
+            if (i == security_hover)
+                gfx_round(c, rect_inset(b, 4), 14, hot);
+            gfx_symbol(c, b.x + 16, b.y + (b.h - 20) / 2, security_items[i].sym, 20, ink);
+            gfx_text_box(c, (struct rect){b.x + 48, b.y, b.w - 52, b.h}, &font_bold, security_items[i].label,
+                         ink, ALIGN_LEFT);
+        }
+    }
+}
+
+static void security_event(struct drawer *d, struct gui_event *e, struct rect r)
+{
+    int at = -1;
+    for (int i = 0; i < (int)ARRAY_SIZE(security_items); i++)
+        if (rect_contains(security_item(r, i), e->x, e->y))
+            at = i;
+    if (e->type == EV_MOUSE_MOVE && at != security_hover) {
+        security_hover = at;
+        wm_invalidate(drawer_window(d));
+    }
+    if (e->type != EV_MOUSE_DOWN || at < 0)
+        return;
+    drawer_close(d);
+    switch (at) {
     case 0:
         gui_lock();
         break;
@@ -2050,6 +2101,9 @@ static void security_pick(struct window *owner, int index)
         break;
     case 2:
         gui_app_launch(gui_app_find("System Monitor"), "windows");
+        break;
+    case 3:
+        gui_app_launch(gui_app_find("System Settings"), NULL);
         break;
     case 4:
         gui_quit(QUIT_REBOOT);
@@ -2060,16 +2114,28 @@ static void security_pick(struct window *owner, int index)
     }
 }
 
+static void security_closed(struct drawer *d)
+{
+    if (security == d)
+        security = NULL;
+}
+
 static void security_screen(void)
 {
-    static const struct menu_item items[] = {
-        {"Lock", 0, "Win+L"}, {"Sign Out", 0, NULL}, {"Task Manager", 0, "Ctrl+Shift+Esc"},
-        {"", 0, NULL},        {"Restart", 0, NULL},  {"Shut Down", 0, NULL},
-        {"", 0, NULL},        {"Cancel", 0, "Esc"},
-    };
+    if (security) {
+        drawer_close(security);
+        return;
+    }
     wm_close_popups();
-    struct rect s = wm_screen_rect(0);
-    ui_menu_items(NULL, s.x + s.w / 2 - 110, s.y + s.h / 3, items, (int)ARRAY_SIZE(items), security_pick);
+    security_hover = -1;
+    struct drawer_spec spec = {.from = DRAWER_MENUBAR,
+                               .w = 600,
+                               .h = 260,
+                               .modal = true,
+                               .paint = security_paint,
+                               .event = security_event,
+                               .closed = security_closed};
+    security = drawer_open(&spec);
 }
 #endif
 
@@ -2185,7 +2251,11 @@ static void handle_key(int key)
         return;
     }
     if (key == KEY_SUPER || key == (KEY_ESC | KEY_MOD_CTRL)) {
+#ifdef __x86_64__
+        start_menu_toggle();
+#else
         launchpad_toggle();
+#endif
         return;
     }
     if (key == (' ' | KEY_MOD_CTRL) || key == KEY_CTRL(' ')) {

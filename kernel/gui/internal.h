@@ -215,6 +215,36 @@ void wm_window_menu(struct window *w, int x, int y);
 void wm_window_controls(struct window *w, int x, int y);
 int shell_left_reserved(void);
 struct rect dock_obstacle(void);
+struct rect dock_bounds(void);
+
+/* drawer.c: a panel that flows out of the menu bar or the Dock over the blurred screen (64-bit only) */
+enum drawer_from { DRAWER_MENUBAR, DRAWER_DOCK };
+struct drawer;
+struct drawer_spec {
+    enum drawer_from from;
+    int w, h;      /* the panel; w 0 from the Dock: as wide as the Dock */
+    int max_h;     /* the most it will grow to with drawer_resize (0: h) */
+    bool modal;    /* the whole screen blurred; a click outside or Esc closes it */
+    int linger_ms; /* closes by itself this long after it opened or was last poked (0: never) */
+    /* the content, in the panel's full-size rectangle, which moves with the panel as it flows out */
+    void (*paint)(struct drawer *d, struct canvas *c, struct rect r);
+    void (*event)(struct drawer *d, struct gui_event *e, struct rect r);
+    bool (*tick)(struct drawer *d); /* every frame while it is open, when set: true to draw it again */
+    void (*closed)(struct drawer *d);
+    void *data;
+};
+struct drawer *drawer_open(const struct drawer_spec *spec);
+void drawer_close(struct drawer *d);
+void drawer_poke(struct drawer *d);
+void drawer_resize(struct drawer *d, int h);
+bool drawer_closing(const struct drawer *d);
+struct rect drawer_panel(const struct drawer *d);
+void *drawer_data(const struct drawer *d);
+struct window *drawer_window(const struct drawer *d);
+struct window *wm_layer(struct rect r, const struct window_ops *ops, void *data, unsigned flags);
+bool wm_capture_below(struct window *w, struct rect r, struct canvas *out);
+/* the Windows key: the start menu (startmenu.c) or Launchpad, as the winmenu setting says */
+void start_menu_toggle(void);
 int dock_rail_reserved(void);
 
 #define PANEL_RADIUS 44

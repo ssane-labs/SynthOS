@@ -334,6 +334,12 @@ int dock_reserved(void)
     return autohide ? 0 : base_size + 2 * PAD + BOTTOM + 4;
 }
 
+/* where the Dock is drawn, empty when there is none to see (drawer.c hangs panels from it) */
+struct rect dock_bounds(void)
+{
+    return started && !dock_off && !dock_hidden() ? dock_rect : (struct rect){0, 0, 0, 0};
+}
+
 /* The corner Dock keeps no strip of the screen for itself, but new windows still try not to open under it. */
 struct rect dock_obstacle(void)
 {

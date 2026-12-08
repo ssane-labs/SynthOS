@@ -20,6 +20,9 @@ static struct chat {
     bool probing;                   /* smart input: listening for any sound at all */
     uint64_t probe_at;
     int probe_peak;
+#ifdef __x86_64__
+    struct drawer *panel; /* the glass it sits in, flowing out of the Dock */
+#endif
 } *chat;
 
 static struct agent gui_agent;
@@ -193,6 +196,12 @@ static void stop_answer(void)
 #define SUB_LINGER_MS 9000
 #define CHAT_LINGER_MS 30000
 #define ORB_DROP_MS 360
+#ifdef __x86_64__
+#define DOCKED                                                                                               \
+    1 /* it flows out of the Dock (drawer.c); the 32-bit kernel has no drawers: out of the menu bar */
+#else
+#define DOCKED 0
+#endif
 
 enum { ORB_IDLE, ORB_LISTEN, ORB_THINK, ORB_SPEAK };
 
@@ -435,8 +444,8 @@ static int orb_below(int W)
 
 static bool orb_wide(void)
 {
-    return chat->typing || voice.state == V_RECORD || voice.state == V_HEAR || busy() || voice.note[0] ||
-           chat->context_title[0] || !loaded;
+    return DOCKED || chat->typing || voice.state == V_RECORD || voice.state == V_HEAR || busy() ||
+           voice.note[0] || chat->context_title[0] || !loaded;
 }
 
 static void orb_target(int *w, int *h)
@@ -459,16 +468,23 @@ static void frame(struct ui *ui, void *data)
     UNUSED(data);
     int W = ui->win->surface.w, H = ui->win->surface.h;
     float t = (float)(hal_ticks_ms() % 3600000u) / 1000.0f;
+    /* from the Dock (64-bit): the row next to the Dock at the bottom with the drop at its right end, what is
+       shown above it; from the menu bar: the drop at the left of the row on top, what is shown below */
+    int base = DOCKED ? H - ORB : 0, orb_left = DOCKED ? W - ORB : 0;
     if (ui->c) { /* clear: the glass is the background; a little tint where there is text */
+        uint32_t clear = DOCKED ? 0 : W > ORB ? (style.dark ? 0x30000000u : 0x40ffffffu) : 0;
         for (int y = 0; y < H; y++)
             for (int x = 0; x < W; x++)
-                ui->c->px[y * ui->c->stride + x] = W > ORB ? (style.dark ? 0x30000000u : 0x40ffffffu) : 0;
+                ui->c->px[y * ui->c->stride + x] = clear;
+        if (DOCKED && base > 8) /* the line between what is shown and the row */
+            gfx_fill(ui->c, (struct rect){GAP, base - 1, W - 2 * GAP, 1},
+                     style.dark ? ALPHA(0xffffffffu, 30) : ALPHA(0, 24));
         int mode = orb_mode();
         float level = mode == ORB_LISTEN ? voice.level / 100.0f : mode == ORB_SPEAK ? 0.25f + 0.2f * tts_sinf(t * 7.0f)
                                                                                       : 0.0f;
-        orb_core(ui->c, 0, 0, ORB, t, CLAMP(level, 0.0f, 1.0f), mode);
+        orb_core(ui->c, orb_left, base, ORB, t, CLAMP(level, 0.0f, 1.0f), mode);
     }
-    struct rect drop = {0, 0, ORB, ORB};
+    struct rect drop = {orb_left, base, ORB, ORB};
     int key = ui_key(ui);
     if (key == KEY_ESC) {
         ui->consumed = true;
@@ -491,8 +507,8 @@ static void frame(struct ui *ui, void *data)
     }
     if (W <= ORB)
         return;
-    int x0 = ORB + 4, rw = W - x0 - 46;
-    struct rect row = {x0, (ORB - 34) / 2, rw, 34};
+    int x0 = DOCKED ? GAP + 4 : ORB + 4, rw = DOCKED ? W - ORB - x0 - 44 : W - x0 - 46;
+    struct rect row = {x0, base + (ORB - 34) / 2, rw, 34};
     if (chat->typing && !busy() && voice.state != V_RECORD && voice.state != V_HEAR && loaded) {
         int fid = ui->id + 1;
         if (chat->want_focus) {
@@ -525,8 +541,8 @@ static void frame(struct ui *ui, void *data)
     }
     /* the microphone, or the keyboard when listening */
     bool listening = voice.state == V_RECORD;
-    if (ui_symbol_button(ui, (struct rect){W - 42, (ORB - 30) / 2, 30, 30}, listening ? SYM_KEYBOARD : SYM_MIC,
-                         listening)) {
+    if (ui_symbol_button(ui, (struct rect){DOCKED ? W - ORB - 38 : W - 42, base + (ORB - 30) / 2, 30, 30},
+                         listening ? SYM_KEYBOARD : SYM_MIC, listening)) {
         if (listening) {
             voice_button();
             chat->typing = chat->want_focus = true;
@@ -534,7 +550,7 @@ static void frame(struct ui *ui, void *data)
             voice_button();
         }
     }
-    int y = ORB;
+    int y = DOCKED ? 6 : ORB;
     if (chat->context_title[0]) {
         struct rect r = {GAP, y, W - 2 * GAP, 24};
         if (ui->c)
@@ -548,7 +564,7 @@ static void frame(struct ui *ui, void *data)
         }
         y += 28;
     }
-    struct rect below = {GAP, y, W - 2 * GAP, H - y - 6};
+    struct rect below = {GAP, y, W - 2 * GAP, (DOCKED ? base - 4 : H - 6) - y};
     if (below.h < 20)
         return;
     if (!loaded) {
@@ -603,6 +619,10 @@ static void event(struct window *w, struct gui_event *e)
 static void destroy(struct window *w)
 {
     UNUSED(w);
+#ifdef __x86_64__
+    if (chat->panel)
+        drawer_close(chat->panel);
+#endif
     kfree(chat);
     chat = NULL;
 }
@@ -617,7 +637,18 @@ static int orb_x(int w)
     return (sw - w) / 2;
 }
 
-/* the drop comes out of the menu bar; ask: start asking the way Settings → AI says */
+#ifdef __x86_64__
+static void panel_closed(struct drawer *d)
+{
+    if (chat && chat->panel == d) {
+        chat->panel = NULL;
+        if (wm_window_alive(chat->win))
+            wm_close(chat->win);
+    }
+}
+#endif
+
+/* the drop comes out of the Dock (the menu bar on 32-bit); ask: start asking the way Settings → AI says */
 static void orb_show(bool ask)
 {
     if (!gui_ai.on)
@@ -627,6 +658,32 @@ static void orb_show(bool ask)
         if (!chat)
             return;
         chat->stick = true;
+#ifdef __x86_64__
+        int tw, th;
+        orb_target(&tw, &th);
+        struct drawer_spec spec = {
+            .from = DRAWER_DOCK, .h = th, .max_h = CHAT_MAX_H + ORB + 60, .closed = panel_closed};
+        chat->panel = drawer_open(&spec);
+        if (!chat->panel) {
+            kfree(chat);
+            chat = NULL;
+            return;
+        }
+        struct rect p = drawer_panel(chat->panel);
+        chat->w = p.w;
+        chat->h = MAX(p.h, 1);
+        chat->win = wm_open("Assistant", ICON_ASSISTANT, chat->w, chat->h, &ops, NULL,
+                            WIN_OVERLAY | WIN_TRANSLUCENT | WIN_NOTITLE | WIN_NOSHADOW);
+        if (!chat->win) {
+            drawer_close(chat->panel);
+            kfree(chat);
+            chat = NULL;
+            return;
+        }
+        chat->win->radius = 0;
+        chat->opened = hal_ticks_ms();
+        wm_move(chat->win, p.x, p.y);
+#else
         chat->win = wm_open("Assistant", ICON_ASSISTANT, ORB, ORB, &ops, NULL, WIN_OVERLAY | WIN_GLASS | WIN_NOTITLE);
         if (!chat->win) {
             kfree(chat);
@@ -637,6 +694,7 @@ static void orb_show(bool ask)
         chat->w = chat->h = ORB;
         chat->opened = hal_ticks_ms();
         wm_move(chat->win, orb_x(ORB), MENUBAR_HEIGHT - ORB);
+#endif
         if (orb_gone_at && chat->opened - orb_gone_at > 5 * 60000)
             new_chat(); /* a while later: a new conversation */
         read_start();
@@ -672,6 +730,10 @@ static void orb_hide(void)
     if (voice.state == V_RECORD)
         voice_button();
     chat->leaving = orb_gone_at = hal_ticks_ms();
+#ifdef __x86_64__
+    if (chat->panel)
+        drawer_close(chat->panel);
+#endif
 }
 
 /* every tick while the drop is out: the probe, the size, coming and going */
@@ -705,6 +767,25 @@ static void orb_tick(void)
         orb_hide();
     int tw, th;
     orb_target(&tw, &th);
+#ifdef __x86_64__
+    if (!chat->panel) {
+        wm_close(chat->win);
+        return;
+    }
+    if (!chat->leaving)
+        drawer_resize(chat->panel, th);
+    struct rect p = drawer_panel(chat->panel);
+    p.h = MAX(p.h, 1);
+    if (p.w != chat->w || p.h != chat->h) {
+        chat->w = p.w;
+        chat->h = p.h;
+        wm_resize_client(chat->win, p.w, p.h);
+        chat->win->radius = 0;
+    }
+    wm_move(chat->win, p.x, p.y);
+    wm_invalidate(chat->win);
+    return;
+#endif
     int nw = chat->w + (tw - chat->w) * 2 / 5, nh = chat->h + (th - chat->h) * 2 / 5;
     if (ABS(tw - nw) < 3)
         nw = tw;

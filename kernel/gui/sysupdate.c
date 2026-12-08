@@ -77,7 +77,13 @@ static void run_install(void)
     kfree(data);
     progress_close();
     state = err ? SYSUPDATE_FAILED : SYSUPDATE_INSTALLED;
-    gui_notify(err ? "Update failed" : "Update installed", err ? note : "Restart the computer to use the new SynthOS.");
+    /* the note says what to do before restarting when Secure Boot needs this PC's new key */
+    gui_notify(err ? "Update failed" : "Update installed",
+               note[0] ? note : "Restart the computer to use the new SynthOS.");
+#ifdef __x86_64__ /* the 32-bit kernel has no room left */
+    if (!err && strstr(note, "Secure Boot"))
+        ui_confirm(NULL, "Secure Boot", note, NULL);
+#endif
 }
 
 void sysupdate_request(bool install)
