@@ -148,6 +148,7 @@ bool widgets_on_lock(void);
 void widgets_paint_lock(struct canvas *c);
 void lock_widgets_damaged(void);
 bool lock_allows(const char *what);
+uint32_t lock_ink(void);
 void wm_pointer(const struct pointer_event *ev);
 void wm_key(int key);
 void wm_cycle(void);

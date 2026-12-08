@@ -320,13 +320,35 @@ void widgets_changed(void)
 
 /* ---- the grid */
 
+#ifdef __x86_64__
+/* On the lock screen the grid is the concept's (drawn 560 by 316): four columns 147 wide in all at 20 from
+   the right edge, from 61 down; two rows make a card 65 tall, 3 apart */
+static int lock_u(int v)
+{
+    return v * wm_screen_rect(0).w / 560;
+}
+
+static int lock_v(int v)
+{
+    return v * wm_screen_rect(0).h / 316;
+}
+
+#define GAP (lock_board ? MAX(4, lock_u(3)) : CELL_GAP)
+#define CW (lock_board ? (lock_u(147) - 3 * GAP) / 4 : CELL)
+#define CH (lock_board ? (lock_u(65) - GAP) / 2 : CELL)
+#else
+#define GAP CELL_GAP
+#define CW CELL
+#define CH CELL
+#endif
+
 static struct rect grid_area(void)
 {
 #ifdef __x86_64__
-    if (lock_board) { /* four cells wide on the right of the lock screen */
+    if (lock_board) {
         struct rect s = wm_screen_rect(0);
-        int w = 4 * CELL + 3 * CELL_GAP;
-        return (struct rect){s.x + s.w - 28 - w, s.y + 64, w, s.h - 64 - 112};
+        int w = 4 * CW + 3 * GAP;
+        return (struct rect){s.x + s.w - lock_u(20) - w, s.y + lock_v(61), w, lock_v(250) - lock_v(61)};
     }
 #endif
     struct rect a = wm_work_area(0);
@@ -335,19 +357,19 @@ static struct rect grid_area(void)
 
 static int grid_cols(void)
 {
-    return MAX(1, (grid_area().w + CELL_GAP) / (CELL + CELL_GAP));
+    return MAX(1, (grid_area().w + GAP) / (CW + GAP));
 }
 
 static int grid_rows(void)
 {
-    return MAX(1, (grid_area().h + CELL_GAP) / (CELL + CELL_GAP));
+    return MAX(1, (grid_area().h + GAP) / (CH + GAP));
 }
 
 static struct rect cell_rect(int col, int row, int cw, int ch)
 {
     struct rect a = grid_area();
-    return (struct rect){a.x + col * (CELL + CELL_GAP), a.y + row * (CELL + CELL_GAP), cw * CELL + (cw - 1) * CELL_GAP,
-                         ch * CELL + (ch - 1) * CELL_GAP};
+    return (struct rect){a.x + col * (CW + GAP), a.y + row * (CH + GAP), cw * CW + (cw - 1) * GAP,
+                         ch * CH + (ch - 1) * GAP};
 }
 
 static bool fits(int col, int row, int cw, int ch, const struct widget *except)
@@ -505,8 +527,8 @@ void widgets_layout(void)
 uint32_t widget_ink(const struct widget *w)
 {
 #ifdef __x86_64__
-    if (lock_board) /* on the lock screen's wallpaper */
-        return RGB(255, 255, 255);
+    if (lock_board) /* on the lock screen's wallpaper: one ink for every widget */
+        return lock_ink();
 #endif
     if (w->style == ST_SOLID)
         return style.text;
@@ -521,7 +543,7 @@ uint32_t widget_soft(const struct widget *w)
 {
 #ifdef __x86_64__
     if (lock_board)
-        return ALPHA(0xffffffffu, 190);
+        return ALPHA(lock_ink(), 170);
 #endif
     return ALPHA(widget_ink(w), 165);
 }
@@ -537,6 +559,10 @@ void widget_text(struct canvas *c, const struct widget *w, struct rect r, const 
 static int radius_of(const struct widget *w)
 {
     int m = MIN(w->r.w, w->r.h);
+#ifdef __x86_64__
+    if (lock_board && w->shape != SH_ROUND) /* the concept's cards */
+        return MIN(lock_u(13), m / 3);
+#endif
     switch (w->shape) {
     case SH_ROUND: return m / 2;
     case SH_SQUARE: return 10;
@@ -558,6 +584,15 @@ static void card(struct canvas *c, struct widget *w, bool lifted)
     int rad = radius_of(w);
     if (lifted)
         gfx_drop_shadow(c, w->r, rad, 18, style.dark ? 90 : 50, 8);
+#ifdef __x86_64__
+    if (lock_board) { /* every card the same glass as the rest of the lock screen */
+        struct glass_look look;
+        glass_look_for(&look, GLASS_DOCK, rad);
+        look.pointer_light = 0;
+        glass_canvas(c, w->r, &look);
+        return;
+    }
+#endif
     switch (w->style) {
     case ST_CLEAR:
         if (lifted || editing)
@@ -570,14 +605,7 @@ static void card(struct canvas *c, struct widget *w, bool lifted)
     default: {
         struct glass_look look;
         glass_look_for(&look, GLASS_PANEL, rad);
-#ifdef __x86_64__
-        if (lock_board) {
-            glass_look_for(&look, GLASS_DOCK, rad);
-            look.pointer_light = 0;
-            glass_canvas(c, w->r, &look);
-        } else
-#endif
-            glass_draw(c, &w->glass, &look);
+        glass_draw(c, &w->glass, &look);
         if (w->style == ST_TINTED)
             gfx_round(c, w->r, rad, ALPHA(style.accent, 150));
         if (style.glass != GLASS_LIQUID)
@@ -719,12 +747,12 @@ static void resize_to(struct widget *w, int x, int y)
     struct rect r = cell_rect(w->col, w->row, w->cw, w->ch);
     int cw = w->cw, ch = w->ch;
     if (resize_edges & EDGE_RIGHT)
-        cw = (x - r.x + CELL_GAP + CELL / 2) / (CELL + CELL_GAP);
+        cw = (x - r.x + GAP + CW / 2) / (CW + GAP);
     if (resize_edges & EDGE_BOTTOM)
-        ch = (y - r.y + CELL_GAP + CELL / 2) / (CELL + CELL_GAP);
+        ch = (y - r.y + GAP + CH / 2) / (CH + GAP);
     const struct widget_kind_info *k = &widget_kinds[w->kind];
-    cw = CLAMP(cw, k->min_w, MIN(k->max_w, (a.x + a.w - r.x + CELL_GAP) / (CELL + CELL_GAP)));
-    ch = CLAMP(ch, k->min_h, MIN(k->max_h, (a.y + a.h - r.y + CELL_GAP) / (CELL + CELL_GAP)));
+    cw = CLAMP(cw, k->min_w, MIN(k->max_w, (a.x + a.w - r.x + GAP) / (CW + GAP)));
+    ch = CLAMP(ch, k->min_h, MIN(k->max_h, (a.y + a.h - r.y + GAP) / (CH + GAP)));
     if ((cw == w->cw && ch == w->ch) || !fits(w->col, w->row, cw, ch, w))
         return;
     widget_damage(w);
@@ -845,8 +873,8 @@ void widgets_hover(int x, int y)
         int nx = x - grab_x, ny = y - grab_y;
         spring_set(&w->ax, nx);
         spring_set(&w->ay, ny);
-        int col = (nx - a.x + (CELL + CELL_GAP) / 2) / (CELL + CELL_GAP);
-        int row = (ny - a.y + (CELL + CELL_GAP) / 2) / (CELL + CELL_GAP);
+        int col = (nx - a.x + (CW + GAP) / 2) / (CW + GAP);
+        int row = (ny - a.y + (CH + GAP) / 2) / (CH + GAP);
         col = CLAMP(col, 0, grid_cols() - w->cw);
         row = CLAMP(row, 0, grid_rows() - w->ch);
         int c = col, r = row;

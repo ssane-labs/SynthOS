@@ -844,18 +844,37 @@ static void paint_calendar(struct canvas *c, struct widget *w, struct rect r)
     }
 }
 
+/* On the lock screen the list is the concept's: no heading and no adding, three rows filling the card */
+static bool on_lock(void)
+{
+#ifdef __x86_64__
+    return widgets_on_lock();
+#else
+    return false;
+#endif
+}
+
 static int task_rows(const struct widget *w, struct rect r)
 {
+    UNUSED(w);
+    if (on_lock())
+        return MIN(tasks.count, MAX(1, (r.h - r.h * 16 / 63) / MAX(1, r.h * 16 / 63)));
     return MIN(tasks.count, MAX(1, (r.h - 54) / 26));
 }
 
 static struct rect task_row(struct rect r, int i)
 {
+    if (on_lock()) {
+        int h = r.h * 16 / 63;
+        return (struct rect){r.x + r.w * 11 / 139 - 15, r.y + r.h * 8 / 63 + i * h, r.w - r.w * 11 / 139, h};
+    }
     return (struct rect){r.x + 10, r.y + 44 + i * 26, r.w - 20, 26};
 }
 
 static struct rect task_add(struct rect r)
 {
+    if (on_lock())
+        return (struct rect){0, 0, 0, 0};
     return (struct rect){r.x + r.w - 40, r.y + 10, 28, 28};
 }
 
@@ -869,10 +888,12 @@ static void paint_tasks(struct canvas *c, struct widget *w, struct rect r)
         left += !tasks.done[i];
     char head[32];
     ksnprintf(head, sizeof(head), left ? "%d to do" : "All done", left);
-    widget_text(c, w, (struct rect){r.x + 18, r.y + 14, r.w - 70, 20}, &font_bold, head, ink, ALIGN_LEFT);
-    struct rect add = task_add(r);
-    gfx_circle(c, add.x + 14, add.y + 14, 13, hot(w, 0) ? style.accent : ALPHA(ink, 28));
-    gfx_symbol(c, add.x + 6, add.y + 6, SYM_PLUS, 16, hot(w, 0) ? style.accent_text : ink);
+    if (!on_lock()) {
+        widget_text(c, w, (struct rect){r.x + 18, r.y + 14, r.w - 70, 20}, &font_bold, head, ink, ALIGN_LEFT);
+        struct rect add = task_add(r);
+        gfx_circle(c, add.x + 14, add.y + 14, 13, hot(w, 0) ? style.accent : ALPHA(ink, 28));
+        gfx_symbol(c, add.x + 6, add.y + 6, SYM_PLUS, 16, hot(w, 0) ? style.accent_text : ink);
+    }
     int n = task_rows(w, r);
     for (int i = 0; i < n; i++) {
         struct rect row = task_row(r, i);
