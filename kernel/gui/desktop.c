@@ -1973,9 +1973,138 @@ static void cmd_key(int key)
 }
 
 /* the power and sleep buttons and the lid (ACPI), as the "powerbutton" and "lidclose" settings say */
+#ifdef __x86_64__ /* the 32-bit kernel has no room below 3.5 MiB for these keys */
+/* the volume and brightness plate in the middle of the lower screen, gone after a second and a half, as on a
+ * Mac */
+static struct window *hud;
+static enum symbol_id hud_symbol;
+static int hud_level;
+
+static void hud_paint(struct window *w, struct canvas *c)
+{
+    UNUSED(w);
+    gfx_fill(c, (struct rect){0, 0, c->w, c->h}, ALPHA(0xff1e1e1eu, 210));
+    gfx_symbol(c, (c->w - 72) / 2, 26, hud_symbol, 72, 0xffffffffu);
+    int lit = (hud_level * 16 + 50) / 100;
+    for (int i = 0; i < 16; i++)
+        gfx_fill(c, (struct rect){20 + i * 10, c->h - 30, 8, 8},
+                 i < lit ? 0xffffffffu : ALPHA(0xffffffffu, 60));
+}
+
+static void hud_event(struct window *w, struct gui_event *e)
+{
+    if (e->type == EV_TIMER)
+        wm_destroy(w);
+}
+
+static void hud_destroy(struct window *w)
+{
+    if (hud == w)
+        hud = NULL;
+}
+
+static const struct window_ops hud_ops = {hud_paint, hud_event, NULL, hud_destroy};
+
+static void hud_show(enum symbol_id sym, int level)
+{
+    hud_symbol = sym;
+    hud_level = level;
+    if (!hud || !wm_window_alive(hud)) {
+        struct rect s = wm_screen_rect(0);
+        hud = wm_popup(s.x + (s.w - 200) / 2, s.y + s.h - 200 - 140, 200, 200, &hud_ops, NULL, NULL);
+        if (!hud)
+            return;
+        hud->radius = 22;
+    }
+    wm_set_timer(hud, 1500);
+    wm_invalidate(hud);
+}
+
+static void volume_key(int key)
+{
+    char level[8];
+    int v = (int)gui_setting_number("volume", 100);
+    if (key == KEY_MUTE) {
+        gui_setting("mute", gui_setting_on("mute") ? "off" : "on");
+    } else {
+        v = CLAMP(v + (key == KEY_VOLUME_UP ? 6 : -6), 0, 100);
+        ksnprintf(level, sizeof(level), "%d", v);
+        gui_setting("volume", level);
+        if (key == KEY_VOLUME_UP && gui_setting_on("mute"))
+            gui_setting("mute", "off");
+    }
+    bool silent = gui_setting_on("mute") || !v;
+    hud_show(silent ? SYM_MUTE : SYM_VOLUME, silent ? 0 : v);
+}
+
+/* Ctrl+Alt+Del: the Windows security screen, that still answers when an application hangs */
+static void security_pick(struct window *owner, int index)
+{
+    UNUSED(owner);
+    switch (index) {
+    case 0:
+        gui_lock();
+        break;
+    case 1:
+        gui_quit(QUIT_LOGOUT);
+        break;
+    case 2:
+        gui_app_launch(gui_app_find("System Monitor"), "windows");
+        break;
+    case 4:
+        gui_quit(QUIT_REBOOT);
+        break;
+    case 5:
+        gui_quit(QUIT_POWEROFF);
+        break;
+    }
+}
+
+static void security_screen(void)
+{
+    static const struct menu_item items[] = {
+        {"Lock", 0, "Win+L"}, {"Sign Out", 0, NULL}, {"Task Manager", 0, "Ctrl+Shift+Esc"},
+        {"", 0, NULL},        {"Restart", 0, NULL},  {"Shut Down", 0, NULL},
+        {"", 0, NULL},        {"Cancel", 0, "Esc"},
+    };
+    wm_close_popups();
+    struct rect s = wm_screen_rect(0);
+    ui_menu_items(NULL, s.x + s.w / 2 - 110, s.y + s.h / 3, items, (int)ARRAY_SIZE(items), security_pick);
+}
+#endif
+
 static bool power_key(int key)
 {
+#ifdef __x86_64__
+    if (KEY_BASE(key) == KEY_DELETE && (key & KEY_MOD_CTRL) && (key & KEY_MOD_ALT)) {
+        if (!gui_locked())
+            security_screen();
+        return true;
+    }
+#endif
     switch (key) {
+#ifdef __x86_64__
+    case KEY_LANG_SWITCH:
+        if (windows_keys() && keymap_multi()) {
+            keymap_next();
+            chrome_changed();
+        }
+        return true;
+    case KEY_VOLUME_UP:
+    case KEY_VOLUME_DOWN:
+    case KEY_MUTE:
+        volume_key(key);
+        return true;
+    case KEY_PLAY_PAUSE:
+        media_toggle();
+        return true;
+    case KEY_NEXT_TRACK:
+        media_next();
+        return true;
+    case KEY_PREV_TRACK:
+        media_prev();
+        return true;
+#endif
     case KEY_POWER:
         if (power_button_action() == POWER_SHUTDOWN)
             gui_quit(QUIT_POWEROFF);
@@ -2019,6 +2148,9 @@ static bool power_key(int key)
         int v = display_brightness() + (key == KEY_BRIGHTNESS_UP ? 6 : -6);
         ksnprintf(level, sizeof(level), "%d", CLAMP(v, 10, 100));
         gui_setting("brightness", level);
+#ifdef __x86_64__
+        hud_show(SYM_SUN, CLAMP(v, 10, 100));
+#endif
         return true;
     }
     default:

@@ -31,6 +31,11 @@ struct hid {
     bool absolute;
     struct field x, y, wheel, buttons;
     uint8_t button_count;
+    /* the volume, mute and media keys (the consumer page): an array of usages, or one bit for each */
+    struct field cons;
+    uint8_t cons_id, cons_count, cons_down;
+    bool cons_array;
+    uint16_t cons_usage[8];
 #ifdef __x86_64__
     struct hidmt *mt; /* a touchpad or touch screen */
 #endif
@@ -150,6 +155,50 @@ static void pointer_report(struct hid *h, const uint8_t *data, int length)
     }
 }
 
+#ifdef __x86_64__
+/* consumer usages as the extended PS/2 scancodes of the same keys */
+static uint8_t consumer_code(uint32_t usage)
+{
+    switch (usage) {
+    case 0xe9:
+        return 0x30;
+    case 0xea:
+        return 0x2e;
+    case 0xe2:
+        return 0x20;
+    case 0xcd:
+        return 0x22;
+    case 0xb5:
+        return 0x19;
+    case 0xb6:
+        return 0x10;
+    }
+    return 0;
+}
+
+static void consumer_report(struct hid *h, const uint8_t *data, int length)
+{
+    if (h->cons_id) {
+        data++;
+        length--;
+    }
+    uint8_t code = 0;
+    for (int i = 0; i < h->cons_count && !code; i++) {
+        struct field f = h->cons;
+        f.offset = (uint16_t)(f.offset + i * f.size);
+        uint32_t v = (uint32_t)extract(data, length, &f);
+        code = h->cons_array ? consumer_code(v) : v ? consumer_code(h->cons_usage[i]) : 0;
+    }
+    if (code == h->cons_down)
+        return;
+    if (h->cons_down)
+        send(EXT | h->cons_down, true);
+    if (code)
+        send(EXT | code, false);
+    h->cons_down = code;
+}
+#endif
+
 static void hid_complete(struct usb_device *dev, void *ctx, const uint8_t *data, int length)
 {
     UNUSED(dev);
@@ -163,7 +212,11 @@ static void hid_complete(struct usb_device *dev, void *ctx, const uint8_t *data,
     if (h->keyboard) {
         if (length >= 8)
             keyboard_report(h, data);
-    } else {
+#ifdef __x86_64__
+    } else if (h->cons.present && (!h->cons_id || (length > 0 && data[0] == h->cons_id))) {
+        consumer_report(h, data, length);
+#endif
+    } else if (h->x.present) {
         pointer_report(h, data, length);
     }
 }
@@ -211,6 +264,18 @@ static void set_field(struct hid *h, struct field *f, const struct parser *ps, u
 
 static void input_item(struct hid *h, struct parser *ps, uint32_t flags)
 {
+#ifdef __x86_64__
+    if (ps->page == 0x0c && !(flags & 1) && !h->cons.present && ps->size && ps->size <= 16) {
+        h->cons = (struct field){.offset = (uint16_t)ps->bits, .size = (uint8_t)ps->size, .present = true};
+        h->cons_id = ps->id;
+        h->cons_array = !(flags & 2);
+        h->cons_count = (uint8_t)MIN(ps->count, 8u);
+        for (int i = 0; i < h->cons_count; i++)
+            h->cons_usage[i] = (uint16_t)(i < ps->usage_count ? ps->usages[i] : ps->usage_min + (uint32_t)i);
+        ps->bits += ps->size * ps->count;
+        return;
+    }
+#endif
     if (h->x.present && ps->id != h->report_id) {
         ps->bits += ps->size * ps->count;
         return;
@@ -286,7 +351,7 @@ static bool parse_report(struct hid *h, const uint8_t *p, int length)
         }
         at += 1 + size;
     }
-    return h->x.present && h->y.present;
+    return (h->x.present && h->y.present) || h->cons.present;
 }
 
 static void boot_mouse(struct hid *h)

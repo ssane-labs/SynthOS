@@ -50,6 +50,14 @@ enum key_code {
     /* the brightness keys of a laptop (ACPI video Notify 0x86 and 0x87) */
     KEY_BRIGHTNESS_UP,
     KEY_BRIGHTNESS_DOWN,
+    /* the media keys and volume knob of a keyboard (PS/2 e0 codes, USB consumer page) */
+    KEY_VOLUME_UP,
+    KEY_VOLUME_DOWN,
+    KEY_MUTE,
+    KEY_PLAY_PAUSE,
+    KEY_NEXT_TRACK,
+    KEY_PREV_TRACK,
+    KEY_LANG_SWITCH, /* Alt+Shift on its own, the Windows way to change the keyboard language */
 };
 
 #define KEY_MOD_SHIFT 0x1000
