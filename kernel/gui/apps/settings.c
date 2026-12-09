@@ -1602,7 +1602,7 @@ static struct menu_item menu_items[24];
 
 /* a new resolution stays only when confirmed: after 20 seconds without an answer the old one comes back, so a mode
    the screen cannot show undoes itself */
-static char kept_key[16], kept_value[24];
+static char kept_key[16], kept_value[96];
 
 static void keep_pick(struct window *owner, int index)
 {
@@ -1625,6 +1625,44 @@ static void pick_mode(struct window *owner, int index)
     char text[96];
     ksnprintf(text, sizeof(text), "The display now shows %s. Keep it?", value);
     ui_alert_timed(NULL, "Keep this resolution?", text, ICON_WARNING, buttons, 2, keep_pick, 20, 0);
+}
+
+/* one display's part of a setting that lists every display ("uiscale" 2,auto; "rotation" 0,90) */
+static void display_choice(struct page *p, const char *label, const char *key, int index,
+                           const char *const *labels, const char *const *values, int n, int width)
+{
+    struct rect r = row(p, label, NULL, 0, width);
+    if (p->measure)
+        return;
+    char list[96], parts[8][12] = {{0}};
+    current(key, list, sizeof(list));
+    int count = 0;
+    for (const char *c = list; *c && count < 8; count++) {
+        const char *comma = strchr(c, ',');
+        size_t len = comma ? (size_t)(comma - c) : strlen(c);
+        memcpy(parts[count], c, MIN(len, sizeof(parts[0]) - 1));
+        c += len + (comma ? 1 : 0);
+    }
+    int sel = -1;
+    for (int k = 0; k < n && index < count; k++)
+        if (!strcmp(parts[index], values[k]))
+            sel = k;
+    if (!ui_segmented(p->ui, ctl(r, width, 24), labels, n, &sel) || index >= 8)
+        return;
+    str_copy(kept_key, key, sizeof(kept_key));
+    str_copy(kept_value, list, sizeof(kept_value));
+    str_copy(parts[index], values[sel], sizeof(parts[0]));
+    list[0] = 0;
+    for (int k = 0; k < MAX(count, index + 1); k++) {
+        if (k)
+            str_append(list, ",", sizeof(list));
+        str_append(list, parts[k][0] ? parts[k] : values[0], sizeof(list));
+    }
+    apply(key, list);
+    static const char *const buttons[] = {"Revert", "Confirm"};
+    ui_alert_timed(NULL, "Keep this display setting?",
+                   "Without an answer the display goes back in 20 seconds.", ICON_WARNING, buttons, 2,
+                   keep_pick, 20, 0);
 }
 
 static void pane_displays(struct page *p)
@@ -1727,7 +1765,12 @@ static void pane_displays(struct page *p)
                     ui_menu_items(p->ui->win, b.x, b.y + b.h + 2, menu_items, count, pick_mode);
             }
         }
-        info(p, "Scale", factor == 2 ? "200%" : "100%");
+        static const char *const scales[] = {"Auto", "100%", "200%", "300%"};
+        static const char *const scale_values[] = {"auto", "1", "2", "3"};
+        display_choice(p, "Scale", "uiscale", i, scales, scale_values, 4, 280);
+        static const char *const turns[] = {"Standard", "90°", "180°", "270°"};
+        static const char *const turn_values[] = {"0", "90", "180", "270"};
+        display_choice(p, "Rotation", "rotation", i, turns, turn_values, 4, 280);
         end(p, NULL);
     }
 }
