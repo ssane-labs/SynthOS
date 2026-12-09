@@ -23,8 +23,10 @@
 struct screen {
     struct framebuffer fb;
     struct rect area;
-    int scale, turn; /* turn: quarter turns clockwise */
+    int scale, turn; /* scale in percent (100, 125...); turn: quarter turns clockwise */
     uint32_t *mem;
+    uint32_t
+        *stage; /* a scale that is not whole: the finished rows, smoothed onto the screen when presented */
     struct canvas back;
     struct rect dirty[MAX_DIRTY];
     int dirty_count;
@@ -170,8 +172,14 @@ static void fb_put(struct screen *s, int x, int y, const uint32_t *src, int w)
     const struct framebuffer *fb = &s->fb;
     bool native = fb->bpp == 32 && fb->red_shift == 16 && fb->green_shift == 8 && fb->blue_shift == 0;
     uint32_t bytes = fb->bpp / 8;
-    int lx = x - s->area.x, ly = y - s->area.y, scale = s->scale;
+    int lx = x - s->area.x, ly = y - s->area.y, scale = s->scale / 100;
     int pw = (int)fb->width - 1, ph = (int)fb->height - 1;
+#ifdef __x86_64__
+    if (s->stage) {
+        memcpy(s->stage + (size_t)ly * (size_t)s->area.w + lx, src, (size_t)w * 4);
+        return;
+    }
+#endif
     for (int sy = 0; sy < scale; sy++) {
         int Y = ly * scale + sy;
         uint8_t *line = fb->base + (size_t)Y * fb->pitch + (size_t)lx * scale * bytes;
@@ -194,15 +202,25 @@ static void fb_put(struct screen *s, int x, int y, const uint32_t *src, int w)
     }
 }
 
-/* Each display's scale (0: 2 from 2400 pixels wide) and rotation in quarter turns, settings uiscale and rotation */
+#ifdef __x86_64__
+#define IS_64 1
+#else
+#define IS_64 0
+#endif
+
+/* Each display's scale in percent (0: auto) and rotation in quarter turns, settings uiscale and rotation.
+   Auto is 200% from 3800 pixels wide and, on the 64-bit system, 150% from 2400 (a 2560x1600 laptop screen).
+ */
 static int want_scale[MAX_SCREENS], want_turn[MAX_SCREENS];
 
 void wm_display_size(const struct framebuffer *fb, int index, int *w, int *h, int *scale, int *turn)
 {
-    int sc = index < MAX_SCREENS && want_scale[index] ? want_scale[index] : fb->width >= 2400 ? 2 : 1;
+    int sc = fb->width >= 3800 ? 200 : fb->width >= 2400 ? (IS_64 ? 150 : 200) : 100;
+    if (index < MAX_SCREENS && want_scale[index])
+        sc = want_scale[index] * (want_scale[index] <= 3 ? 100 : 1); /* 1, 2, 3 on the 32-bit system */
     int t = index < MAX_SCREENS ? want_turn[index] : 0;
-    *w = (int)(t & 1 ? fb->height : fb->width) / sc;
-    *h = (int)(t & 1 ? fb->width : fb->height) / sc;
+    *w = (int)(t & 1 ? fb->height : fb->width) * 100 / sc;
+    *h = (int)(t & 1 ? fb->width : fb->height) * 100 / sc;
     if (scale)
         *scale = sc;
     if (turn)
@@ -256,20 +274,50 @@ static int set_turn(struct shell *sh, const char *value)
 
 static void get_uiscale(char *buf, size_t cap)
 {
-    get_view(want_scale, 0, buf, cap);
+    buf[0] = 0;
+    for (int i = 0; i < MAX_SCREENS; i++) {
+        char one[12];
+        ksnprintf(one, sizeof(one), want_scale[i] ? "%s%d" : "%sauto", i ? "," : "", want_scale[i]);
+        str_append(buf, one, cap);
+    }
 }
 
+/* percent per display, or the old 1, 2, 3; a scale that is not whole is smoothed (64-bit) */
 static int set_uiscale(struct shell *sh, const char *value)
 {
     UNUSED(sh);
-    return set_view(want_scale, value, 0, 3);
+#ifndef __x86_64__
+    return set_view(want_scale, value, 0, 3); /* 1, 2 or 3: the 32-bit kernel has no room for more */
+#else
+    int got[MAX_SCREENS] = {0};
+    const char *p = value;
+    for (int i = 0; i < MAX_SCREENS && *p; i++) {
+        long n = 0;
+        const char *end = p;
+        if (!strncmp(p, "auto", 4))
+            end = p + 4;
+        else
+            n = str_to_long(p, &end, 10);
+        if (n > 0 && n <= 3)
+            n *= 100;
+        if (end == p || (*end && *end != ',') || (n && (n < 100 || n > 300 || n % 25)))
+            return E_INVAL;
+        got[i] = (int)n;
+        p = *end ? end + 1 : end;
+    }
+    memcpy(want_scale, got, sizeof(got));
+    if (screen_count)
+        gui_displays_changed();
+    return 0;
+#endif
 }
 
 static const struct setting s_turn = {"rotation", "0|90|180|270[,…]", "turn each display (main first)", get_turn,
                                       set_turn};
 SETTING(s_turn);
-static const struct setting s_uiscale = {"uiscale", "auto|1|2|3[,…]", "how big everything is on each display",
-                                         get_uiscale, set_uiscale};
+static const struct setting s_uiscale = {"uiscale", "auto|100|125|150|175|200|250|300[,…]",
+                                         "how big everything is on each display (percent)", get_uiscale,
+                                         set_uiscale};
 SETTING(s_uiscale);
 
 /* The pointer is not part of the composed picture: it is drawn on the screen itself, and the interrupt that brings
@@ -317,9 +365,81 @@ int wm_zoom(void)
 }
 
 /* tells a display that has to be told (virtio-gpu) which part of its framebuffer changed */
+#ifdef __x86_64__
+struct smooth_job {
+    struct screen *s;
+    int x0, x1, y0;
+};
+
+/* each screen pixel of the rows takes the four finished pixels around its centre, weighted by distance */
+static void smooth_rows(void *ctx, int from, int to)
+{
+    const struct smooth_job *j = ctx;
+    struct screen *s = j->s;
+    const struct framebuffer *fb = &s->fb;
+    bool native = fb->bpp == 32 && fb->red_shift == 16 && fb->green_shift == 8 && fb->blue_shift == 0;
+    uint32_t bytes = fb->bpp / 8;
+    int sc = s->scale, lw = s->area.w, lh = s->area.h, pw = (int)fb->width - 1, ph = (int)fb->height - 1;
+    for (int Y = j->y0 + from; Y < j->y0 + to; Y++) {
+        int v = (2 * Y + 1) * 12800 / sc - 128, ty = CLAMP(v >> 8, 0, lh - 1), fy = v < 0 ? 0 : v & 255;
+        const uint32_t *r0 = s->stage + (size_t)ty * (size_t)lw, *r1 = r0 + (ty < lh - 1 ? lw : 0);
+        for (int X = j->x0; X < j->x1; X++) {
+            int u = (2 * X + 1) * 12800 / sc - 128, tx = CLAMP(u >> 8, 0, lw - 1), fx = u < 0 ? 0 : u & 255;
+            int nx = tx < lw - 1 ? 1 : 0;
+            uint32_t a = r0[tx], b = r0[tx + nx], c = r1[tx], d = r1[tx + nx], p = 0;
+            for (int sh = 0; sh < 24; sh += 8) {
+                int top = (int)(a >> sh & 255) * (256 - fx) + (int)(b >> sh & 255) * fx;
+                int bot = (int)(c >> sh & 255) * (256 - fx) + (int)(d >> sh & 255) * fx;
+                p |= (uint32_t)((top * (256 - fy) + bot * fy) >> 16) << sh;
+            }
+            if (!native)
+                p = pack(fb, p);
+            switch (s->turn) {
+            case 1:
+                fb_dot(fb, pw - Y, X, p, bytes);
+                break;
+            case 2:
+                fb_dot(fb, pw - X, ph - Y, p, bytes);
+                break;
+            case 3:
+                fb_dot(fb, Y, ph - X, p, bytes);
+                break;
+            default:
+                fb_dot(fb, X, Y, p, bytes);
+            }
+        }
+    }
+}
+
+/* the screen rectangle a finished one covers, one pixel wider for the smoothing, drawn from the finished rows
+ */
+static void smooth_present(struct screen *s, struct rect r)
+{
+    int sc = s->scale, lx = r.x - s->area.x, ly = r.y - s->area.y;
+    bool across = s->turn & 1;
+    int W = (int)(across ? s->fb.height : s->fb.width), H = (int)(across ? s->fb.width : s->fb.height);
+    int x0 = MAX((lx - 1) * sc / 100, 0), x1 = MIN((lx + r.w + 1) * sc / 100 + 1, W);
+    int y0 = MAX((ly - 1) * sc / 100, 0), y1 = MIN((ly + r.h + 1) * sc / 100 + 1, H);
+    if (x1 <= x0 || y1 <= y0)
+        return;
+    struct smooth_job j = {s, x0, x1, y0};
+    hal_parallel(smooth_rows, &j, y1 - y0, MAX(2, 8192 / (x1 - x0)));
+    if (!s->turn)
+        hal_screen_present(&s->fb, x0, y0, x1 - x0, y1 - y0);
+    else
+        hal_screen_present(&s->fb, 0, 0, (int)s->fb.width, (int)s->fb.height);
+}
+#endif
+
 static void fb_present(struct screen *s, struct rect r)
 {
-    if (s->scale == 1 && !s->turn)
+#ifdef __x86_64__
+    if (s->stage) {
+        smooth_present(s, r);
+        return;
+    }
+#endif
+    if (s->scale == 100 && !s->turn)
         hal_screen_present(&s->fb, r.x - s->area.x, r.y - s->area.y, r.w, r.h);
     else
         hal_screen_present(&s->fb, 0, 0, (int)s->fb.width, (int)s->fb.height);
@@ -351,7 +471,7 @@ static bool hw_none;
 
 static bool hw_hardware(void)
 {
-    if (hw_none || screen_count != 1 || screens[0].scale != 1 || screens[0].turn)
+    if (hw_none || screen_count != 1 || screens[0].scale != 100 || screens[0].turn)
         return false;
     struct screen *s = &screens[0];
     bool show = hw_live && cursor_visible && !cursor_app_hidden && cursor_px[cursor_kind];
@@ -3438,9 +3558,19 @@ static bool setup_screens(const struct framebuffer *fbs, const struct rect *orig
         s->fb = fbs[i];
         int w, h;
         wm_display_size(&fbs[i], i, &w, &h, &s->scale, &s->turn);
+        s->stage = NULL;
+#ifdef __x86_64__
+        if (s->scale % 100 && !(s->stage = kzalloc((size_t)w * (size_t)h * 4))) {
+            s->scale = MAX(s->scale / 100 * 100, 100); /* no memory for smoothing: the whole scale below */
+            w = (int)(s->turn & 1 ? fbs[i].height : fbs[i].width) * 100 / s->scale;
+            h = (int)(s->turn & 1 ? fbs[i].width : fbs[i].height) * 100 / s->scale;
+        }
+#endif
         s->mem = kmalloc((size_t)w * (size_t)h * 4);
-        if (!s->mem)
+        if (!s->mem) {
+            kfree(s->stage);
             break;
+        }
         int x = origins ? origins[i].x : 0, y = origins ? origins[i].y : 0;
         s->area = (struct rect){x, y, w, h};
         s->back.stride = w;
@@ -3459,6 +3589,8 @@ static void free_screens(void)
     for (int i = 0; i < screen_count; i++) {
         kfree(screens[i].mem);
         screens[i].mem = NULL;
+        kfree(screens[i].stage);
+        screens[i].stage = NULL;
     }
     screen_count = 0;
 }

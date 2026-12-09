@@ -1634,7 +1634,7 @@ static void pick_mode(struct window *owner, int index)
     ui_alert_timed(NULL, "Keep this resolution?", text, ICON_WARNING, buttons, 2, keep_pick, 20, 0);
 }
 
-/* one display's part of a setting that lists every display ("uiscale" 2,auto; "rotation" 0,90) */
+/* one display's part of a setting that lists every display ("uiscale" 150,auto; "rotation" 0,90) */
 static void display_choice(struct page *p, const char *label, const char *key, int index,
                            const char *const *labels, const char *const *values, int n, int width)
 {
@@ -1772,9 +1772,15 @@ static void pane_displays(struct page *p)
                     ui_menu_items(p->ui->win, b.x, b.y + b.h + 2, menu_items, count, pick_mode);
             }
         }
+#ifdef __x86_64__
+        static const char *const scales[] = {"Auto", "100%", "125%", "150%", "175%", "200%"};
+        static const char *const scale_values[] = {"auto", "100", "125", "150", "175", "200"};
+        display_choice(p, "Scale", "uiscale", i, scales, scale_values, 6, 380);
+#else
         static const char *const scales[] = {"Auto", "100%", "200%", "300%"};
         static const char *const scale_values[] = {"auto", "1", "2", "3"};
         display_choice(p, "Scale", "uiscale", i, scales, scale_values, 4, 280);
+#endif
         static const char *const turns[] = {"Standard", "90°", "180°", "270°"};
         static const char *const turn_values[] = {"0", "90", "180", "270"};
         display_choice(p, "Rotation", "rotation", i, turns, turn_values, 4, 280);
