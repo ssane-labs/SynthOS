@@ -656,6 +656,23 @@ static bool omaha_cancelled(void *ctx)
     return ui->cancelled && ui->cancelled();
 }
 
+#ifdef __x86_64__
+void store_restore_point(const char *what)
+{
+    static struct shell *sh;
+    if (!command_find("restore") || (!sh && !(sh = shell_create())))
+        return;
+    char line[160], *out = NULL;
+    ksnprintf(line, sizeof(line), "restore point Before installing %s", what);
+    for (char *c = line; *c; c++) /* the name goes in as words */
+        if (*c == '"' || *c == '\'' || *c == ';' || *c == '|' || *c == '>' || *c == '<' || *c == '&' ||
+            *c == '$')
+            *c = ' ';
+    shell_capture(sh, line, &out);
+    kfree(out);
+}
+#endif
+
 int store_install(const struct store_app *a, const struct store_ui *ui, char *msg, size_t cap)
 {
     msg[0] = 0;
@@ -681,6 +698,7 @@ int store_install(const struct store_app *a, const struct store_ui *ui, char *ms
         ksnprintf(msg, cap, "%s is installed", a->name);
         return 0;
     }
+    store_restore_point(a->name);
     if (a->kind == STORE_CHROME) {
         static const struct store_ui none;
         struct omaha_ui o = {.say = omaha_say, .progress = omaha_progress, .cancelled = omaha_cancelled,

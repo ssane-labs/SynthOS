@@ -443,7 +443,7 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
       «invoices» находит «bill», «vacation photo» — «holiday pictures». Поиск по содержимому фото — нет.
     - [x] И13. Мастер переноса с Windows (`foreign.c`, `installed.c`). Сделано: модуль «Migration Assistant» и команда `migrate` находят `/mnt/*/Users/<имя>`, по частям копируют Desktop/Documents/Downloads/Pictures/Music/Videos (существующие файлы не трогают, desktop.ini и Thumbs.db пропускают), закладки Chrome/Edge превращают в `Documents/Bookmarks from Windows.html` для импорта в Obscura, обои Windows ставят обоями.
     - [x] И15. Проверка совместимости с USB до установки (`sysinfo`, `devices`). Сделано: страница Compatibility в Device Manager, `lsdev compat` и кнопка «Check This Computer…» на первой странице установщика: память, диски (контроллер без драйвера, диск от 2 ГБ), экран, сеть (Wi-Fi пока нет — кабель/USB/телефон), звук, USB и итог, можно ли ставить.
-    - [ ] И18. Снимок перед установкой программы (`restore.c`, `pkg.c`).
+    - [x] И18. Снимок перед установкой программы (`restore.c`, `pkg.c`). Сделано: `store_restore_point` делает точку System Restore «Before installing …» перед установкой из App Store (zip, установщики, Chrome) и перед `msiexec /i` (проверено: точка появляется в `restore list`).
     - [ ] И5. Таймлайн дня (`timeline.c`).
     - [ ] И12. Передача файлов по локальной сети (`netutil`, `tls.c`).
     - [ ] И8. Отчёт совместимости для программ Windows (`tools/w32missing.py`).
