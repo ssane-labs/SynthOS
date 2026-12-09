@@ -216,7 +216,40 @@ static struct browser {
     int ai_cmd;   /* what the Assistant is to do with the page text being fetched */
 } *br;
 
+/* Each window is a browser of its own, with its own engine (and so its own cookies): br is the one being
+   worked on. Every way in from the desktop (the window's ops, menus and dialogs it owns) points br at its
+   window's browser and puts the one before back on the way out, as a page load can let the desktop run
+   another window's events meanwhile. */
+#define MAX_BROWSERS 4
+static struct browser *browsers[MAX_BROWSERS];
+
+static struct browser *browser_of(const struct window *w)
+{
+    for (int i = 0; w && i < MAX_BROWSERS; i++)
+        if (browsers[i] && browsers[i]->win == w)
+            return browsers[i];
+    return br;
+}
+
+static void browser_leave(struct browser **was)
+{
+    struct browser *b = *was;
+    br = NULL;
+    for (int i = 0; i < MAX_BROWSERS; i++) /* the one before if it is still open, else a usual window */
+        if (browsers[i] && (browsers[i] == b || (!br && !browsers[i]->private_mode)))
+            br = browsers[i];
+}
+
+#define ENTER_BROWSER(b)                                                                                     \
+    struct browser *was_br __attribute__((cleanup(browser_leave))) = br;                                     \
+    br = (b)
+#define ENTER(w) ENTER_BROWSER(browser_of(w))
+
+/* the browser a file picker was opened from */
+static struct browser *picker_br;
+
 static void launch(const char *arg);
+static void browser_new(bool private, const char *arg);
 static const struct gui_app obscura_app = {"Obscura", "The web browser", ICON_BROWSER, launch,
                                            ".html;.htm;.xhtml;.url", NULL};
 GUI_APP(obscura_app);
@@ -710,7 +743,11 @@ static void fetch_icon(struct tab *t, const char *href)
         ksnprintf(url, sizeof(url), "%.*s/favicon.ico", (int)n, t->url);
     }
     icon_deadline = hal_ticks_ms() + 1500;
-    struct http_request req = {.method = "GET", .url = url, .max_size = 128 * 1024, .cancelled = icon_cancelled};
+    struct http_request req = {.method = "GET",
+                               .url = url,
+                               .max_size = 128 * 1024,
+                               .cancelled = icon_cancelled,
+                               .flags = br->private_mode ? HTTP_NO_COOKIES : 0};
     struct http_response resp = {0};
     if (http_fetch(&req, &resp) == 0 && resp.status == 200 && resp.length)
         icon_decode((const uint8_t *)resp.body, resp.length, &t->icon);
@@ -1788,8 +1825,13 @@ static void download(const char *url)
         return;
     }
     progress_open("Downloading", path_basename(path));
-    struct http_request req = {.method = "GET", .url = url, .max_size = (size_t)1 << 31, .progress = progress_update,
-                               .sink = download_sink, .ctx = f};
+    struct http_request req = {.method = "GET",
+                               .url = url,
+                               .max_size = (size_t)1 << 31,
+                               .progress = progress_update,
+                               .sink = download_sink,
+                               .ctx = f,
+                               .flags = br->private_mode ? HTTP_NO_COOKIES : 0};
     struct http_response resp = {0};
     err = http_fetch(&req, &resp);
     progress_close();
@@ -1898,6 +1940,7 @@ static const char *find_nocase(const char *s, const char *word)
 /* a Netscape bookmark file, the format every browser exports */
 static void import_done(void *ctx, const char *path)
 {
+    ENTER_BROWSER(picker_br);
     UNUSED(ctx);
     char *data = NULL;
     size_t len = 0;
@@ -1938,6 +1981,7 @@ static void import_done(void *ctx, const char *path)
 
 static void export_done(void *ctx, const char *path)
 {
+    ENTER_BROWSER(picker_br);
     UNUSED(ctx);
     if (!br || !path)
         return;
@@ -1959,6 +2003,7 @@ static void export_done(void *ctx, const char *path)
 
 static void open_file_done(void *ctx, const char *path)
 {
+    ENTER_BROWSER(picker_br);
     UNUSED(ctx);
     if (!br || !path)
         return;
@@ -1979,6 +2024,7 @@ static void open_file_done(void *ctx, const char *path)
 static void pick_file(bool as_chip)
 {
     struct gui_picker o = {.title = "Open in Obscura", .button = "Open", .exts = NULL};
+    picker_br = br;
     gui_file_picker(br->win, &o, open_file_done, as_chip ? (void *)1 : NULL);
 }
 
@@ -1988,7 +2034,7 @@ static void command(int cmd);
 
 static void downloads_pick(struct window *owner, int index)
 {
-    UNUSED(owner);
+    ENTER(owner);
     br->new_download = false;
     if (index < br->ndownloads) {
         gui_open_file(br->downloads[index]);
@@ -2034,7 +2080,7 @@ static const struct menu_item link_menu[] = {
 
 static void context_pick(struct window *owner, int index)
 {
-    UNUSED(owner);
+    ENTER(owner);
     char url[URL_MAX];
     str_copy(url, br->menu_link, sizeof(url));
     switch (index + (br->menu_link[0] ? 0 : 6)) {
@@ -2078,7 +2124,7 @@ static const struct menu_item more_menu[] = {
 
 static void more_pick(struct window *owner, int index)
 {
-    UNUSED(owner);
+    ENTER(owner);
     static const int cmds[] = {CMD_NEW_TAB,   CMD_PRIVATE,  CMD_REOPEN,    -1,          CMD_HISTORY,   CMD_BOOKMARKS,
                                CMD_DOWNLOADS, -1,           CMD_FIND,      CMD_ZOOM_IN, CMD_ZOOM_OUT,  CMD_ZOOM_RESET,
                                CMD_FULLSCREEN, -1,          CMD_SIDEBAR,   CMD_BAR,     CMD_FOCUS_MODE, -1,
@@ -2091,7 +2137,7 @@ static char tab_names[MAX_TABS][64];
 
 static void rename_done(struct window *owner, const char *value)
 {
-    UNUSED(owner);
+    ENTER(owner);
     if (!br || !value || br->menu_tab < 0 || br->menu_tab >= br->ntabs)
         return;
     str_copy(br->tabs[br->menu_tab].label, value, sizeof(br->tabs[0].label));
@@ -2100,7 +2146,7 @@ static void rename_done(struct window *owner, const char *value)
 
 static void group_name_done(struct window *owner, const char *value)
 {
-    UNUSED(owner);
+    ENTER(owner);
     if (!br || !value || br->menu_tab < 0 || br->menu_tab >= br->ntabs)
         return;
     new_group(br->menu_tab, value);
@@ -2109,7 +2155,7 @@ static void group_name_done(struct window *owner, const char *value)
 
 static void group_rename_done(struct window *owner, const char *value)
 {
-    UNUSED(owner);
+    ENTER(owner);
     if (!br || !value || !*value || br->menu_group < 1 || br->menu_group > MAX_GROUPS)
         return;
     str_copy(br->groups[br->menu_group - 1].name, value, sizeof(br->groups[0].name));
@@ -2139,7 +2185,7 @@ static char group_labels[MAX_GROUPS][40];
 
 static void tab_menu_pick(struct window *owner, int index)
 {
-    UNUSED(owner);
+    ENTER(owner);
     int i = br->menu_tab;
     if (i < 0 || i >= br->ntabs || index < 0)
         return;
@@ -2230,7 +2276,7 @@ static const struct menu_item group_menu_items[] = {
 
 static void group_menu_pick(struct window *owner, int index)
 {
-    UNUSED(owner);
+    ENTER(owner);
     int g = br->menu_group;
     if (g < 1 || g > MAX_GROUPS || !br->groups[g - 1].name[0])
         return;
@@ -2254,7 +2300,7 @@ static char engine_labels[ARRAY_SIZE(engines)][32];
 
 static void engine_pick(struct window *owner, int index)
 {
-    UNUSED(owner);
+    ENTER(owner);
     if (index >= 0 && index < (int)ARRAY_SIZE(engines))
         set_engine(index);
     wm_invalidate(br->win);
@@ -2275,7 +2321,7 @@ static int add_tab_ids[MAX_TABS];
 
 static void add_pick(struct window *owner, int index)
 {
-    UNUSED(owner);
+    ENTER(owner);
     index -= 1;
     if (index < 0 || br->nchips >= MAX_CHIPS || !add_tab_ids[index])
         return;
@@ -2470,45 +2516,9 @@ static void profile_use(const char *name)
         navigate(tab()->url);
 }
 
-/* Private browsing is a window of its own: the tabs open so far are kept aside (in the saved session) and a
-   fresh violet window with one empty tab takes their place; leaving it forgets its tabs, cookies and closed
-   tabs, and the tabs kept aside come back. */
-static void private_switch(void)
-{
-    bool on = !br->private_mode;
-    session_save();
-    br->split_a = br->split_b = 0;
-    for (int i = 0; i < br->ntabs; i++) {
-        picture_free(&br->tabs[i].shot);
-        picture_free(&br->tabs[i].icon);
-    }
-    memset(br->tabs, 0, sizeof(br->tabs));
-    memset(br->groups, 0, sizeof(br->groups));
-    br->ntabs = 1;
-    br->cur = 0;
-    br->nmru = br->nclosed = 0;
-    br->tabs[0].id = ++br->tab_ids;
-    br->private_mode = on;
-#ifdef __x86_64__
-    http_cookies_private(on);
-#endif
-    if (!on)
-        session_load();
-    mru_touch(tab()->id);
-    br->cards_key = 0;
-    br->focus = tab()->url[0] ? F_NONE : F_ASK;
-    str_copy(br->status,
-             on ? "Private window: pages are not kept in history, cookies, pictures or the saved tabs."
-                : "The private window is closed and everything in it forgotten.",
-             sizeof(br->status));
-    wm_set_title(br->win, on ? "Obscura — Private" : tab()->title[0] ? tab()->title : "Obscura");
-    if (!on && tab()->url[0] && !internal(tab()->url) && vfs_exists(ENGINE))
-        navigate(tab()->url);
-}
-
 static void profile_new_done(struct window *owner, const char *value)
 {
-    UNUSED(owner);
+    ENTER(owner);
     if (!br || !value)
         return;
     char name[28];
@@ -2536,7 +2546,7 @@ static void profile_new_done(struct window *owner, const char *value)
 
 static void profile_delete_done(struct window *owner, const char *value)
 {
-    UNUSED(owner);
+    ENTER(owner);
     UNUSED(value);
     if (!br || default_profile())
         return;
@@ -2559,7 +2569,7 @@ static int profile_count;
 
 static void profile_pick(struct window *owner, int index)
 {
-    UNUSED(owner);
+    ENTER(owner);
     char names[MAX_PROFILES][28];
     int n = profiles(names, MAX_PROFILES);
     if (index >= 0 && index < n)
@@ -2770,11 +2780,13 @@ static void command(int cmd)
     case CMD_BOOKMARK: bookmark_toggle(); break;
     case CMD_IMPORT: {
         struct gui_picker o = {.title = "Import Bookmarks", .exts = ".html;.htm", .button = "Import"};
+        picker_br = br;
         gui_file_picker(br->win, &o, import_done, NULL);
         break;
     }
     case CMD_EXPORT: {
         struct gui_picker o = {.save = true, .title = "Export Bookmarks", .name = "bookmarks.html", .button = "Export"};
+        picker_br = br;
         gui_file_picker(br->win, &o, export_done, NULL);
         break;
     }
@@ -2840,7 +2852,7 @@ static void command(int cmd)
         }
         break;
     case CMD_PRIVATE:
-        private_switch();
+        browser_new(true, NULL);
         break;
     case CMD_BAR:
         br->bar = !br->bar;
@@ -3605,7 +3617,9 @@ static void nav_row(struct ui *ui, struct rect p)
     if (br->private_mode) {
         struct rect pv = {bx, p.y + 6, 62, 20};
         if (pill_button(ui, pv, "Private", RGB(88, 54, 150), RGB(255, 255, 255), false))
-            command(CMD_PRIVATE);
+            str_copy(br->status,
+                     "A private window: no history, cookies or pictures are kept once it is closed.",
+                     sizeof(br->status));
         bx += 68;
     }
     if (!default_profile()) {
@@ -4084,7 +4098,7 @@ static void files_refresh(void)
 
 static void clear_history_done(struct window *owner, const char *value)
 {
-    UNUSED(owner);
+    ENTER(owner);
     if (!br || !value)
         return;
     br->nhistory = 0;
@@ -4795,7 +4809,7 @@ static char bar_names[MAX_BOOKMARKS][64];
 
 static void bar_pick(struct window *owner, int index)
 {
-    UNUSED(owner);
+    ENTER(owner);
     if (index >= 0 && index < MAX_BOOKMARKS && bar_ids[index] >= 0 && bar_ids[index] < br->nbookmarks) {
         char url[URL_MAX];
         str_copy(url, br->bookmarks[bar_ids[index]].url, sizeof(url));
@@ -4810,7 +4824,7 @@ static const struct menu_item mark_menu[] = {
 
 static void mark_pick(struct window *owner, int index)
 {
-    UNUSED(owner);
+    ENTER(owner);
     int b = bar_menu_mark;
     if (b < 0 || b >= br->nbookmarks)
         return;
@@ -5084,6 +5098,7 @@ static void frame(struct ui *ui, void *data)
 
 static void paint(struct window *w, struct canvas *c)
 {
+    ENTER(w);
     ui_run(w, &br->st, c, NULL, frame, NULL);
 }
 
@@ -5290,6 +5305,7 @@ static bool escape_key(void)
 
 static void event(struct window *w, struct gui_event *e)
 {
+    ENTER(w);
     if (e->type == EV_TIMER) {
         pump();
         if (!br)
@@ -5368,11 +5384,9 @@ static void event(struct window *w, struct gui_event *e)
 
 static void destroy(struct window *w)
 {
-#ifdef __x86_64__
-    http_cookies_private(false); /* closing a private window forgets its cookies */
-#endif
+    ENTER(w);
     session_save();
-    if (!(w->flags & (WIN_MAXIMIZED | WIN_FULLSCREEN))) {
+    if (!br->private_mode && !(w->flags & (WIN_MAXIMIZED | WIN_FULLSCREEN))) {
         app_state_set_number("obscura", "x", w->frame.x);
         app_state_set_number("obscura", "y", w->frame.y);
         app_state_set_number("obscura", "w", w->surface.w);
@@ -5388,6 +5402,9 @@ static void destroy(struct window *w)
     picture_free(&br->tip_pic);
     kfree(br->files);
     kfree(br->rx);
+    for (int i = 0; i < MAX_BROWSERS; i++)
+        if (browsers[i] == br)
+            browsers[i] = NULL;
     kfree(br);
     br = NULL;
 }
@@ -5447,18 +5464,21 @@ int obscura_page(const char *address, const char *js, bool changes, char **out, 
     return agent_failed ? E_IO : 0;
 }
 
-static void launch(const char *arg)
+/* a new window: the usual one comes back with its saved tabs; a private one starts empty and keeps nothing */
+static void browser_new(bool private, const char *arg)
 {
-    if (br) {
-        if (arg && *arg)
-            open_arg(arg, true);
-        wm_show(br->win);
-        wm_focus(br->win);
-        wm_invalidate(br->win);
+    int slot = 0;
+    while (slot < MAX_BROWSERS && browsers[slot])
+        slot++;
+    if (slot == MAX_BROWSERS) {
+        gui_notify("Obscura", "Close an Obscura window first: four are open.");
         return;
     }
-    if (!(br = kzalloc(sizeof(*br))))
+    struct browser *b = kzalloc(sizeof(*b));
+    if (!b)
         return;
+    ENTER_BROWSER(b);
+    browsers[slot] = b;
     struct rect a = wm_screen_rect(0);
     int w = CLAMP(a.w - 100, 640, 1360), h = CLAMP(a.h - 90, 420, 860);
     int sw = (int)app_state_number("obscura", "w", 0), sh = (int)app_state_number("obscura", "h", 0);
@@ -5466,18 +5486,24 @@ static void launch(const char *arg)
         w = sw;
         h = sh;
     }
-    br->win = wm_open("Obscura", ICON_BROWSER, w, h, &ops, NULL,
+    br->private_mode = private;
+    wm_set_app(&obscura_app); /* a window opened from the menu, not by a launch, is Obscura's too */
+    br->win = wm_open(private ? "Private Browsing" : "Obscura", ICON_BROWSER, w, h, &ops, br,
                       WIN_RESIZABLE | WIN_FULLSIZE | WIN_NOTITLE | WIN_OWNCONTROLS);
+    wm_set_app(NULL);
     if (!br->win) {
-        kfree(br);
-        br = NULL;
+        browsers[slot] = NULL;
+        kfree(b);
         return;
     }
     br->sidebar = app_state_on("obscura", "sidebar", false);
     br->win->toolbar_h = br->sidebar ? 1 : TAB_ROW;
     br->bar = app_state_on("obscura", "bar", false);
     int sx = (int)app_state_number("obscura", "x", -100000), sy = (int)app_state_number("obscura", "y", -100000);
-    if (sw && sx > -100000 && sx >= a.x - w / 2 && sx < a.x + a.w - 80 && sy >= a.y && sy < a.y + a.h - 60)
+    if (private)
+        wm_move(br->win, br->win->frame.x + 40 * (slot + 1), br->win->frame.y + 30 * (slot + 1));
+    else if (sw && sx > -100000 && sx >= a.x - w / 2 && sx < a.x + a.w - 80 && sy >= a.y &&
+             sy < a.y + a.h - 60)
         wm_move(br->win, sx, sy);
     br->win->min_w = 560;
     br->win->min_h = 360;
@@ -5486,21 +5512,46 @@ static void launch(const char *arg)
     br->ntabs = 1;
     br->tabs[0].id = ++br->tab_ids;
     str_copy(br->profile, app_state("obscura", "profile", "Default"), sizeof(br->profile));
-    session_load();
+    if (!private)
+        session_load();
     mru_touch(tab()->id);
     br->drag_tab = br->tip_tab = br->shown_cur = -1;
     br->focus = F_ASK;
     br->engine = CLAMP((int)app_state_number("obscura", "engine", 0), 0, (int)ARRAY_SIZE(engines) - 1);
-    visits_load();
+    if (!private)
+        visits_load();
     br->nbookmarks = list_load("bookmarks", br->bookmarks, MAX_BOOKMARKS);
     if (tab()->url[0]) {
         br->focus = F_NONE;
         wm_set_title(br->win, tab()->title[0] ? tab()->title : "Obscura");
     }
+    if (private)
+        str_copy(br->status,
+                 "Private window: pages are not kept in history, cookies, pictures or the saved tabs.",
+                 sizeof(br->status));
     if (arg && *arg)
         open_arg(arg, true);
     else if (tab()->url[0] && !internal(tab()->url) && vfs_exists(ENGINE))
         navigate(tab()->url);
+}
+
+/* Opening Obscura (from the Dock, a link or a file) goes to the usual window, made if there is none */
+static void launch(const char *arg)
+{
+    struct browser *b = NULL;
+    for (int i = 0; i < MAX_BROWSERS; i++)
+        if (browsers[i] && !browsers[i]->private_mode && (!b || browsers[i]->win == wm_focused()))
+            b = browsers[i];
+    if (!b) {
+        browser_new(false, arg);
+        return;
+    }
+    ENTER_BROWSER(b);
+    if (arg && *arg)
+        open_arg(arg, true);
+    wm_show(br->win);
+    wm_focus(br->win);
+    wm_invalidate(br->win);
 }
 
 #endif

@@ -52,6 +52,5 @@ bool http_header(const char *headers, const char *name, char *out, size_t cap);
 void http_free(struct http_response *resp);
 void http_cookies_clear(void);
 int http_cookie_count(void);
-void http_cookies_private(bool on); /* 64-bit: a separate jar while on, emptied when turned off */
 
 #endif
