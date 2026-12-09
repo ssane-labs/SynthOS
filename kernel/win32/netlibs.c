@@ -100,8 +100,10 @@ static const struct w32_export crypt32_extra_exports[] = {
     W32_AS("CryptVerifyCertificateSignatureEx", w32_fail8),
     W32_AS("CertFindExtension", w32_zero3),
     W32_AS("CertFreeCertificateChainEngine", w32_zero1),
+#ifndef SYNTH_X32 /* sysdlls.c has them on the 64-bit kernel */
     W32_AS("CertGetNameStringA", w32_one6),
     W32_AS("CertGetNameStringW", w32_one6),
+#endif
     W32_AS("CryptDecodeObjectEx", w32_fail8),
     W32_AS("CryptQueryObject", w32_fail11),
     W32_AS("PFXImportCertStore", w32_fail3),
