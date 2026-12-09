@@ -175,8 +175,36 @@ static bool phrase_command(const char *q, char *cmd, size_t cap)
     return false;
 }
 
+static void workspace_hit(const char *name, void *ctx)
+{
+    struct spot *s = ctx;
+    if (s->count >= MAX_RESULTS - 2 ||
+        (!contains_ci(name, s->query.buf) && !contains_ci("workspace", s->query.buf)))
+        return;
+    struct result *r = &s->res[s->count++];
+    *r = (struct result){.kind = R_COMMAND, .icon = ICON_FOLDER};
+    ksnprintf(r->label, sizeof(r->label), "Workspace \"%s\"", name);
+    ksnprintf(r->path, sizeof(r->path), "workspace open %s", name);
+    str_copy(r->detail, "Opens its windows", sizeof(r->detail));
+}
+
 static void match_phrase(struct spot *s)
 {
+    if (s->query.len >= 3)
+        session_workspaces(workspace_hit, s);
+    const char *save = NULL;
+    static const char *const saves[] = {"save workspace ", "сохрани проект ", "сохранить проект "};
+    for (size_t i = 0; i < ARRAY_SIZE(saves) && !save; i++)
+        if (!str_ncasecmp(s->query.buf, saves[i], strlen(saves[i])) && s->query.buf[strlen(saves[i])])
+            save = s->query.buf + strlen(saves[i]);
+    if (save && s->count < MAX_RESULTS - 2) {
+        struct result *r = &s->res[s->count++];
+        *r = (struct result){.kind = R_COMMAND, .icon = ICON_FOLDER};
+        ksnprintf(r->label, sizeof(r->label), "workspace save %s", save);
+        str_copy(r->path, r->label, sizeof(r->path));
+        str_copy(r->detail, "Keeps the open windows under this name", sizeof(r->detail));
+        return;
+    }
     char cmd[96];
     if (s->query.len < 4 || s->count >= MAX_RESULTS - 2 || !phrase_command(s->query.buf, cmd, sizeof(cmd)))
         return;

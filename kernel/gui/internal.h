@@ -334,6 +334,9 @@ bool media_tick(void);
 void session_launched(const struct gui_app *app, const char *arg);
 void session_tick(void);
 int session_restore(void);
+#ifdef __x86_64__
+void session_workspaces(void (*fn)(const char *name, void *ctx), void *ctx);
+#endif
 
 void widgets_paint(struct canvas *c, struct rect area);
 bool widgets_mouse(int x, int y, unsigned button, bool down, int clicks);
