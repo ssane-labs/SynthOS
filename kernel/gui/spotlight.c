@@ -28,6 +28,7 @@ enum result_kind {
     R_WEB,
     R_ACTION,
     R_STORE,
+    R_COMMAND,
 };
 
 struct result {
@@ -97,6 +98,93 @@ static void match_store(struct spot *s)
         str_copy(r->path, a->id, sizeof(r->path));
         str_copy(r->detail, "Get in App Store", sizeof(r->detail));
     }
+}
+/* A phrase that asks for a setting ("volume 30", "сделай яркость 70", "turn wifi off", "accent green")
+   becomes the command it means; the result shows the command, and Return runs it. */
+static bool any_of(const char *q, const char *words)
+{
+    char w[32];
+    for (const char *p = words; *p;) {
+        const char *bar = strchr(p, '|');
+        size_t n = bar ? (size_t)(bar - p) : strlen(p);
+        str_copy(w, p, MIN(n + 1, sizeof(w)));
+        if (contains_ci(q, w))
+            return true;
+        p += n + (bar ? 1 : 0);
+    }
+    return false;
+}
+
+/* 1 for on, 0 for off, -1 when the phrase does not say */
+static int on_off(const char *q)
+{
+    if (any_of(q, " off|выкл|отключ|disable|turn off|hide|скрой|убери"))
+        return 0;
+    if (any_of(q, " on|вкл|enable|turn on|show|покажи"))
+        return 1;
+    return -1;
+}
+
+static bool phrase_command(const char *q, char *cmd, size_t cap)
+{
+    long n = -1;
+    for (const char *p = q; *p; p++)
+        if (*p >= '0' && *p <= '9') {
+            n = str_to_long(p, NULL, 10);
+            break;
+        }
+    int sw = on_off(q);
+    if (any_of(q, "unmute|включи звук|верни звук"))
+        return ksnprintf(cmd, cap, "config mute off"), true;
+    if (any_of(q, "mute|без звука|выключи звук|отключи звук"))
+        return ksnprintf(cmd, cap, "config mute on"), true;
+    if (n >= 0 && any_of(q, "volume|громкост|звук"))
+        return ksnprintf(cmd, cap, "config volume %ld", MIN(n, 100)), true;
+    if (n >= 0 && any_of(q, "brightness|яркост"))
+        return ksnprintf(cmd, cap, "config brightness %ld", CLAMP(n, 10, 100)), true;
+    if (sw >= 0 && any_of(q, "wifi|wi-fi|вайфай|вай-фай"))
+        return ksnprintf(cmd, cap, "config wifi %s", sw ? "on" : "off"), true;
+    if (sw >= 0 && any_of(q, "night shift|ночн"))
+        return ksnprintf(cmd, cap, "config nightshift %s", sw ? "on" : "off"), true;
+    if (sw >= 0 && any_of(q, "dock|док"))
+        return ksnprintf(cmd, cap, "config dockhide %s", sw ? "off" : "on"), true;
+    if (sw >= 0 && any_of(q, "seconds|секунд"))
+        return ksnprintf(cmd, cap, "config clockseconds %s", sw ? "on" : "off"), true;
+    if (sw >= 0 && any_of(q, "animation|анимац"))
+        return ksnprintf(cmd, cap, "config animations %s", sw ? "on" : "off"), true;
+    static const char *const colors[][2] = {
+        {"blue|син|голуб", "blue"},     {"purple|фиолет", "purple"},
+        {"pink|розов", "pink"},         {"red|красн", "red"},
+        {"orange|оранж", "orange"},     {"yellow|жёлт|желт", "yellow"},
+        {"green|зелён|зелен", "green"}, {"graphite|gray|grey|сер", "graphite"}};
+    if (any_of(q, "accent|акцент|цвет"))
+        for (size_t i = 0; i < ARRAY_SIZE(colors); i++)
+            if (any_of(q, colors[i][0]))
+                return ksnprintf(cmd, cap, "config accent %s", colors[i][1]), true;
+    static const char *const walls[] = {"aurora",  "dunes",    "glacier", "saturn", "milkyway",
+                                        "sunrise", "earthset", "halo",    "mono"};
+    if (any_of(q, "wallpaper|обои"))
+        for (size_t i = 0; i < ARRAY_SIZE(walls); i++)
+            if (contains_ci(q, walls[i]))
+                return ksnprintf(cmd, cap, "config wallpaper %s", walls[i]), true;
+    int w, h;
+    const char *x = strchr(q, 'x');
+    if (any_of(q, "resolution|разрешение") && n > 0 && x && (h = (int)str_to_long(x + 1, NULL, 10)) > 0 &&
+        (w = (int)n) > 0)
+        return ksnprintf(cmd, cap, "config resolution %dx%d", w, h), true;
+    return false;
+}
+
+static void match_phrase(struct spot *s)
+{
+    char cmd[96];
+    if (s->query.len < 4 || s->count >= MAX_RESULTS - 2 || !phrase_command(s->query.buf, cmd, sizeof(cmd)))
+        return;
+    struct result *r = &s->res[s->count++];
+    *r = (struct result){.kind = R_COMMAND, .icon = ICON_TERMINAL};
+    str_copy(r->label, cmd, sizeof(r->label));
+    str_copy(r->path, cmd, sizeof(r->path));
+    str_copy(r->detail, "Command: Return runs it", sizeof(r->detail));
 }
 #endif
 
@@ -345,6 +433,9 @@ static void update(struct spot *s)
     bool url = looks_like_url(s->query.buf);
     if (url)
         match_web(s, true);
+#ifdef __x86_64__
+    match_phrase(s);
+#endif
     if (s->query.len >= 3)
         match_actions(s);
     gui_app_foreach(match_app, s);
@@ -397,7 +488,12 @@ static void open_result(struct spot *s, int i)
         gui_app_launch(gui_default_browser(), r.path);
     else if (r.kind == R_STORE)
         gui_app_launch(gui_app_find("App Store"), r.path);
-    else if (r.kind == R_ACTION)
+    else if (r.kind == R_COMMAND) {
+        char *out = NULL;
+        int err = shell_capture(shell_current(), r.path, &out);
+        gui_notify(err ? "The command failed" : "Done", out && *out ? out : r.path);
+        kfree(out);
+    } else if (r.kind == R_ACTION)
         run_action((int)str_to_long(r.path, NULL, 10));
     else
         gui_terminal_run(query);
