@@ -2780,6 +2780,9 @@ static void command(int cmd)
         break;
     case CMD_PRIVATE:
         br->private_mode = !br->private_mode;
+#ifdef __x86_64__
+        http_cookies_private(br->private_mode);
+#endif
         str_copy(br->status,
                  br->private_mode ? "Private browsing: pages are not kept in history, pictures or the saved tabs."
                                   : "Private browsing is off.",
@@ -5301,6 +5304,9 @@ static void event(struct window *w, struct gui_event *e)
 
 static void destroy(struct window *w)
 {
+#ifdef __x86_64__
+    http_cookies_private(false); /* closing a private window forgets its cookies */
+#endif
     session_save();
     if (!(w->flags & (WIN_MAXIMIZED | WIN_FULLSCREEN))) {
         app_state_set_number("obscura", "x", w->frame.x);
