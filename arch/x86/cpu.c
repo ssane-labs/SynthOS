@@ -426,6 +426,156 @@ uint32_t arch_fault_address_high(void)
     return arch_long_active() ? long_cr2_high : 0;
 }
 
+#ifndef __x86_64__
+/* A 486 has no CMOVcc and no long NOP (0F 1F), which compilers for the Pentium Pro and later put in Windows
+   programs: an invalid-opcode fault on one does what the instruction would have done. */
+static uint32_t *gpr(struct regs *r, int n)
+{
+    uint32_t *const map[8] = {&r->eax, &r->ecx, &r->edx, &r->ebx, &r->esp, &r->ebp, &r->esi, &r->edi};
+    return map[n & 7];
+}
+
+/* the operand of the ModRM byte at p: a register number (*is_reg) or an address; *len is its length */
+static bool modrm(struct regs *r, const uint8_t *p, uint32_t *out, int *len, bool *is_reg)
+{
+    int mod = p[0] >> 6, rm = p[0] & 7, n = 1;
+    uint32_t a = 0;
+    *is_reg = mod == 3;
+    if (mod == 3) {
+        *out = (uint32_t)rm;
+        *len = 1;
+        return true;
+    }
+    if (rm == 4) {
+        int base = p[1] & 7, index = (p[1] >> 3) & 7;
+        n++;
+        if (index != 4)
+            a += *gpr(r, index) << (p[1] >> 6);
+        if (base == 5 && mod == 0) {
+            memcpy(&base, p + n, 4);
+            a += (uint32_t)base;
+            n += 4;
+        } else if (base == 4) {
+            return false; /* the stack pointer of the fault frame is not the program's */
+        } else {
+            a += *gpr(r, base);
+        }
+    } else if (rm == 5 && mod == 0) {
+        memcpy(&a, p + 1, 4);
+        n += 4;
+    } else {
+        a = *gpr(r, rm);
+    }
+    if (mod == 1)
+        a += (uint32_t)(int8_t)p[n++];
+    else if (mod == 2) {
+        uint32_t d;
+        memcpy(&d, p + n, 4);
+        a += d;
+        n += 4;
+    }
+    *out = a;
+    *len = n;
+    return true;
+}
+
+static bool condition(uint32_t f, int cc)
+{
+    bool cf = f & 1, pf = f & 4, zf = f & 0x40, sf = f & 0x80, of = f & 0x800, v;
+    switch (cc >> 1) {
+    case 0:
+        v = of;
+        break;
+    case 1:
+        v = cf;
+        break;
+    case 2:
+        v = zf;
+        break;
+    case 3:
+        v = cf || zf;
+        break;
+    case 4:
+        v = sf;
+        break;
+    case 5:
+        v = pf;
+        break;
+    case 6:
+        v = sf != of;
+        break;
+    default:
+        v = zf || sf != of;
+        break;
+    }
+    return (cc & 1) ? !v : v;
+}
+
+/* FCOMI, FUCOMI (and their popping forms) through FUCOM and the status word; FCMOVcc through FLD and FSTP.
+   The program's x87 registers are the live ones while its fault is handled. */
+#define X87_CASES(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
+#define X87_CMP(n)                                                                                           \
+    case n:                                                                                                  \
+        __asm__ volatile("fucom %%st(" #n ")\n\tfnstsw %0" : "=a"(sw));                                      \
+        break;
+#define X87_COPY(n)                                                                                          \
+    case n:                                                                                                  \
+        __asm__ volatile("fld %st(" #n ")\n\tfstp %st(1)");                                                  \
+        break;
+
+static bool emulate_x87(struct regs *r, const uint8_t *p)
+{
+    int i = p[1] & 7, kind = p[1] & 0xf8;
+    if ((p[0] == 0xdb || p[0] == 0xdf) && (kind == 0xe8 || kind == 0xf0)) {
+        uint16_t sw = 0;
+        switch (i) {
+            X87_CASES(X87_CMP)
+        }
+        r->eflags = (r->eflags & ~0x8d5u) | (sw >> 8 & 1) | (sw >> 8 & 4) | (sw >> 8 & 0x40);
+        if (p[0] == 0xdf)
+            __asm__ volatile("fstp %st(0)");
+        return true;
+    }
+    if ((p[0] == 0xda || p[0] == 0xdb) && kind <= 0xd8) {
+        static const uint8_t cc[4] = {2, 4, 6, 10};
+        if (condition(r->eflags, cc[(kind >> 3) & 3] + (p[0] == 0xdb)))
+            switch (i) {
+                X87_CASES(X87_COPY)
+            }
+        return true;
+    }
+    return false;
+}
+
+static bool emulate_p6(struct regs *r)
+{
+    const uint8_t *p = (const uint8_t *)r->eip;
+    if (r->eip < VMM_USER_START || !vmm_mapped(r->eip) || !vmm_mapped(r->eip + 15))
+        return false;
+    if (p[1] >= 0xc0 && emulate_x87(r, p)) {
+        r->eip += 2;
+        return true;
+    }
+    if (p[0] != 0x0f)
+        return false;
+    uint8_t op = p[1];
+    uint32_t at;
+    int len, dst = (p[2] >> 3) & 7;
+    bool reg;
+    if (((op & 0xf0) != 0x40 && op != 0x1f) || !modrm(r, p + 2, &at, &len, &reg))
+        return false;
+    if (op != 0x1f) {
+        if (dst == 4 || (!reg && (!vmm_mapped(at) || !vmm_mapped(at + 3))))
+            return false;
+        uint32_t v = reg ? *gpr(r, (int)at) : *(const uint32_t *)at;
+        if (condition(r->eflags, op & 15))
+            *gpr(r, dst) = v;
+    }
+    r->eip += 2 + (uint32_t)len;
+    return true;
+}
+#endif
+
 void x86_interrupt(struct regs *r)
 {
     if (r->vector < 32) {
@@ -438,6 +588,10 @@ void x86_interrupt(struct regs *r)
             return;
         if (r->vector == 14 && !high && (r->error & 3) == 3 && vmm_cow_fault(cr2))
             return;
+#ifndef __x86_64__
+        if (r->vector == 6 && emulate_p6(r))
+            return;
+#endif
         if (r->vector == 7 && read_cr0() & 8) {
             __asm__ volatile("clts");
             return;

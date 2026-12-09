@@ -53,8 +53,12 @@ static void collect(const struct gui_app *app, void *ctx)
     struct menu *m = ctx;
     if (m->count >= (int)ARRAY_SIZE(m->apps) || !has_ci(app->name, m->filter.buf))
         return;
+    /* the tools come after the other apps, unless they are searched for */
+    bool tool = !m->filter.len && gui_app_is_utility(app);
     int i = m->count++;
-    while (i > 0 && str_casecmp(m->apps[i - 1]->name, app->name) > 0) {
+    while (i > 0 && (!m->filter.len && gui_app_is_utility(m->apps[i - 1]) != tool
+                         ? !tool
+                         : str_casecmp(m->apps[i - 1]->name, app->name) > 0)) {
         m->apps[i] = m->apps[i - 1];
         i--;
     }

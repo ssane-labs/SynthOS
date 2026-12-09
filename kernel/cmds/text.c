@@ -223,6 +223,15 @@ COMMAND(printf, NULL, "text", "printf format [args...]", "formatted output (%s %
 static int head_tail(struct shell *sh, int argc, char **argv, bool tail)
 {
     long count = 10;
+    char *args[16];
+    if (argc > 1 && argc <= 16 && argv[1][0] == '-' && argv[1][1] >= '0' && argv[1][1] <= '9' &&
+        str_parse_long(argv[1] + 1, &count)) { /* the old form: head -5; the shell owns argv */
+        args[0] = argv[0];
+        for (int i = 2; i < argc; i++)
+            args[i - 1] = argv[i];
+        argv = args;
+        argc--;
+    }
     struct getopt g;
     getopt_init(&g, argc, argv);
     int c;

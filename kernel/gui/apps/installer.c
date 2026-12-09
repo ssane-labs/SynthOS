@@ -1,4 +1,5 @@
 #include <synth/block.h>
+#include <synth/command.h>
 #include <synth/config.h>
 #include <synth/fmt.h>
 #include <synth/hal.h>
@@ -6,6 +7,7 @@
 #include <synth/install.h>
 #include <synth/keys.h>
 #include <synth/parttab.h>
+#include <synth/shell.h>
 #include <synth/string.h>
 
 #include <synth/module.h>
@@ -43,6 +45,7 @@ struct choice {
 
 struct installer {
     struct ui_state st;
+    char *check; /* the compatibility check while it is shown */
     enum page page;
     struct spring slide, bar;
     uint64_t tick;
@@ -320,6 +323,18 @@ static int draw_legend(struct ui *ui, struct installer *in, int x, int y, int w)
     return in->map.count ? y + 18 - y0 : 0;
 }
 
+#ifdef __x86_64__
+/* what works on this computer, from Device Manager's check, before anything is written; kfree it */
+static char *check_computer(void)
+{
+    static struct shell *sh;
+    char *out = NULL;
+    if (sh || (sh = shell_create()))
+        shell_capture(sh, "lsdev compat", &out);
+    return out;
+}
+#endif
+
 static void welcome(struct ui *ui, struct installer *in)
 {
     struct rect r = content(ui, in);
@@ -327,7 +342,8 @@ static void welcome(struct ui *ui, struct installer *in)
         "Install SynthOS on a disk of this computer: next to Windows or another system in free space, "
         "instead of a partition you no longer need, or on a whole disk. Nothing is written until you "
         "confirm the summary.";
-    int text_h = ui_wrap_text(NULL, (struct rect){0, 0, r.w - 80, 200}, &font_sans, about, 0);
+    int text_h =
+        ui_wrap_text(NULL, (struct rect){0, 0, r.w - 80, 400}, &font_sans, in->check ? in->check : about, 0);
     r.y += MAX(0, (r.h - 214 - text_h) / 2) - 20;
     if (ui->c) {
         struct rect logo = {r.x + (r.w - 96) / 2, r.y + 20, 96, 96};
@@ -335,8 +351,18 @@ static void welcome(struct ui *ui, struct installer *in)
     }
     ui_label(ui, (struct rect){r.x, r.y + 134, r.w, 34}, "SynthOS " SYNTH_VERSION, &font_large, style.text, ALIGN_CENTER);
     ui_label(ui, (struct rect){r.x, r.y + 172, r.w, 20}, "\"" SYNTH_CODENAME "\"", &font_title, style.accent, ALIGN_CENTER);
-    ui_wrap_text(ui->c, (struct rect){r.x + 40, r.y + 214, r.w - 80, text_h}, &font_sans, about, style.secondary);
+    ui_wrap_text(ui->c, (struct rect){r.x + 40, r.y + 214, r.w - 80, text_h}, &font_sans,
+                 in->check ? in->check : about, in->check ? style.text : style.secondary);
     bool back;
+#ifdef __x86_64__
+    struct rect p = panel(ui);
+    if (command_find("lsdev") && ui_button(ui, (struct rect){p.x + 40, p.y + p.h - 58, 200, 32},
+                                           in->check ? "Hide the Check" : "Check This Computer…")) {
+        char *was = in->check;
+        in->check = was ? NULL : check_computer();
+        kfree(was);
+    }
+#endif
     if (nav(ui, NULL, "Continue", true, &back)) {
         scan(in);
         go(in, PAGE_DISK);
@@ -722,6 +748,7 @@ static bool on_close(struct window *w)
 
 static void destroy(struct window *w)
 {
+    kfree(((struct installer *)w->data)->check);
     kfree(w->data);
     if (w == installer_win)
         installer_win = NULL;

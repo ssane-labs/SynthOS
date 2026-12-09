@@ -23,6 +23,22 @@ static bool ix_word_char(uint8_t c)
     return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 0x80;
 }
 
+/* Cyrillic capitals to small letters in place (UTF-8, same length): А-П, Р-Я, Ё */
+static void ix_fold(char *w)
+{
+    for (uint8_t *p = (uint8_t *)w; p[0] && p[1]; p++) {
+        if (p[0] == 0xd0 && p[1] >= 0x90 && p[1] <= 0x9f)
+            p[1] += 0x20;
+        else if (p[0] == 0xd0 && p[1] >= 0xa0 && p[1] <= 0xaf)
+            p[0] = 0xd1, p[1] -= 0x20;
+        else if ((p[0] == 0xd0 && p[1] == 0x81) || (p[0] == 0xd1 && p[1] == 0x91))
+            p[0] = 0xd0, p[1] = 0xb5; /* ё is searched as е */
+        else
+            continue;
+        p++;
+    }
+}
+
 /* the distinct words of a text, lower case, as " a b c " */
 static char *ix_words(const char *text, size_t len)
 {
@@ -48,6 +64,7 @@ static char *ix_words(const char *text, size_t len)
             continue;
         }
         w[n] = 0;
+        ix_fold(w);
         uint32_t h = 2166136261u;
         for (int k = 0; k < n; k++)
             h = (h ^ (uint8_t)w[k]) * 16777619u;
@@ -239,31 +256,119 @@ static int ix_update(bool rebuild, int *removed)
     return w.changed;
 }
 
+/* Search by meaning without a model: a word of the query also finds its other forms (endings off, Russian and
+   English) and the words of the same group below (an invoice is a bill, a photo a picture). */
+static const char *const ix_groups[] = {
+    "invoice bill receipt счет чек квитанция",
+    "contract agreement договор соглашение",
+    "photo picture image фото фотография снимок изображение картинка",
+    "video movie film видео фильм ролик",
+    "music song track audio музыка песня трек",
+    "money payment pay salary деньги оплата платеж зарплата",
+    "trip travel vacation holiday journey поездка путешествие отпуск",
+    "ticket booking flight билет бронь рейс",
+    "meeting appointment встреча совещание",
+    "resume cv резюме",
+    "car auto vehicle машина автомобиль авто",
+    "doctor medical health врач медицина здоровье",
+    "school study lesson homework школа учеба урок домашка",
+    "recipe cooking food рецепт еда готовка",
+    "tax taxes налог налоги",
+    "report отчет доклад",
+    "note notes заметка заметки",
+    "password login пароль логин",
+};
+
+/* the start every form of a word shares: plural and case endings off, three letters at least */
+static void ix_stem(char *w)
+{
+    static const char *const ends[] = {
+        "иями", "ями", "ами", "ого", "его", "ому", "ему", "ыми", "ими", "ов",  "ев", "ах", "ях", "ой", "ей",
+        "ий",   "ый",  "ая",  "яя",  "ое",  "ее",  "ые",  "ие",  "ом",  "ем",  "ам", "ям", "ую", "юю", "а",
+        "я",    "ы",   "и",   "о",   "е",   "у",   "ю",   "ь",   "ing", "ies", "es", "ed", "s"};
+    size_t n = strlen(w), letters = 0;
+    for (size_t i = 0; i < n; i++)
+        letters += ((uint8_t)w[i] & 0xc0) != 0x80;
+    for (size_t k = 0; k < ARRAY_SIZE(ends); k++) {
+        size_t e = strlen(ends[k]), el = (uint8_t)ends[k][0] >= 0x80 ? e / 2 : e;
+        if (n > e && letters - el >= 3 && !strcmp(w + n - e, ends[k])) {
+            if (!strcmp(ends[k], "es") && !strchr("sxzh", w[n - 3]))
+                continue; /* "notes", "invoices": only the s */
+            w[n - e] = 0;
+            return;
+        }
+    }
+}
+
+/* the forms one word of the query can take in a file, as " stem" (a word that starts with it) */
+static int ix_alternatives(const char *word, char alts[][42], int max)
+{
+    char stem[42];
+    str_copy(stem, word, sizeof(stem));
+    ix_stem(stem);
+    int n = 0;
+    ksnprintf(alts[n++], 42, " %s", stem);
+    for (size_t g = 0; g < ARRAY_SIZE(ix_groups) && n == 1; g++) {
+        bool in = false;
+        for (const char *p = ix_groups[g]; *p && !in;) {
+            char w[42];
+            int k = 0;
+            while (*p && *p != ' ' && k < 41)
+                w[k++] = *p++;
+            w[k] = 0;
+            while (*p == ' ')
+                p++;
+            ix_fold(w);
+            ix_stem(w);
+            in = !strcmp(w, stem);
+        }
+        for (const char *p = ix_groups[g]; in && *p && n < max;) {
+            char w[42];
+            int k = 0;
+            while (*p && *p != ' ' && k < 41)
+                w[k++] = *p++;
+            w[k] = 0;
+            while (*p == ' ')
+                p++;
+            ix_fold(w);
+            ix_stem(w);
+            if (strcmp(w, stem))
+                ksnprintf(alts[n++], 42, " %s", w);
+        }
+    }
+    return n;
+}
+
 static int ix_search(const char *query, void (*hit)(const char *path, void *ctx), void *ctx)
 {
     if (!ix_loaded || !ix_checked || hal_ticks_ms() - ix_checked > INDEX_EVERY_MS)
         ix_update(false, NULL);
-    char words[8][42];
-    int nw = 0;
+    static char alts[8][12][42];
+    int counts[8], nw = 0;
     for (const char *p = query; *p && nw < 8;) {
+        char word[42];
         int n = 0;
-        words[nw][n++] = ' ';
         while (*p && ix_word_char((uint8_t)to_lower((uint8_t)*p))) {
-            if (n < 41)
-                words[nw][n++] = (char)to_lower((uint8_t)*p);
+            if (n < 40)
+                word[n++] = (char)to_lower((uint8_t)*p);
             p++;
         }
-        words[nw][n] = 0;
-        if (n > 2)
-            nw++;
+        word[n] = 0;
+        ix_fold(word);
+        if (n > 1)
+            counts[nw] = ix_alternatives(word, alts[nw], 12), nw++;
         if (*p)
             p++;
     }
     int found = 0;
     for (int i = 0; nw && i < ix_count; i++) {
         bool all = true;
-        for (int k = 0; k < nw && all; k++)
-            all = strstr(ix[i].words, words[k]) != NULL;
+        for (int k = 0; k < nw && all; k++) {
+            bool any = false;
+            for (int a = 0; a < counts[k] && !any; a++)
+                any = strstr(ix[i].words, alts[k][a]) != NULL;
+            all = any;
+        }
         if (all) {
             hit(ix[i].path, ctx);
             found++;

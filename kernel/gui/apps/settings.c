@@ -1,3 +1,4 @@
+#include <synth/appperm.h>
 #include <synth/bundle.h>
 #include <synth/codepage.h>
 #include <synth/config.h>
@@ -935,6 +936,12 @@ static void pane_sound(struct page *p)
            "Hey Synth and the assistant record from the microphone chosen here.");
     section(p, "Focus");
     toggle_setting(p, "Do Not Disturb", "Banners stay hidden; they still land in Notification Center", "dnd");
+    static const char *const quiet_labels[] = {"Off", "22:00 to 7:00", "23:00 to 8:00", "21:00 to 6:30",
+                                               "9:00 to 17:00"};
+    static const char *const quiet_values[] = {"off", "22:00-07:00", "23:00-08:00", "21:00-06:30",
+                                               "09:00-17:00"};
+    popup(p, "Quiet hours", "Do Not Disturb by itself every day", "quiethours", quiet_labels, quiet_values,
+          5);
     end(p, "Control Center and the moon in the menu bar turn it on and off too.");
     section(p, "Notifications");
     info(p, "Banners", "Top right, for a few seconds");
@@ -1602,7 +1609,7 @@ static struct menu_item menu_items[24];
 
 /* a new resolution stays only when confirmed: after 20 seconds without an answer the old one comes back, so a mode
    the screen cannot show undoes itself */
-static char kept_key[16], kept_value[24];
+static char kept_key[16], kept_value[96];
 
 static void keep_pick(struct window *owner, int index)
 {
@@ -1625,6 +1632,44 @@ static void pick_mode(struct window *owner, int index)
     char text[96];
     ksnprintf(text, sizeof(text), "The display now shows %s. Keep it?", value);
     ui_alert_timed(NULL, "Keep this resolution?", text, ICON_WARNING, buttons, 2, keep_pick, 20, 0);
+}
+
+/* one display's part of a setting that lists every display ("uiscale" 150,auto; "rotation" 0,90) */
+static void display_choice(struct page *p, const char *label, const char *key, int index,
+                           const char *const *labels, const char *const *values, int n, int width)
+{
+    struct rect r = row(p, label, NULL, 0, width);
+    if (p->measure)
+        return;
+    char list[96], parts[8][12] = {{0}};
+    current(key, list, sizeof(list));
+    int count = 0;
+    for (const char *c = list; *c && count < 8; count++) {
+        const char *comma = strchr(c, ',');
+        size_t len = comma ? (size_t)(comma - c) : strlen(c);
+        memcpy(parts[count], c, MIN(len, sizeof(parts[0]) - 1));
+        c += len + (comma ? 1 : 0);
+    }
+    int sel = -1;
+    for (int k = 0; k < n && index < count; k++)
+        if (!strcmp(parts[index], values[k]))
+            sel = k;
+    if (!ui_segmented(p->ui, ctl(r, width, 24), labels, n, &sel) || index >= 8)
+        return;
+    str_copy(kept_key, key, sizeof(kept_key));
+    str_copy(kept_value, list, sizeof(kept_value));
+    str_copy(parts[index], values[sel], sizeof(parts[0]));
+    list[0] = 0;
+    for (int k = 0; k < MAX(count, index + 1); k++) {
+        if (k)
+            str_append(list, ",", sizeof(list));
+        str_append(list, parts[k][0] ? parts[k] : values[0], sizeof(list));
+    }
+    apply(key, list);
+    static const char *const buttons[] = {"Revert", "Confirm"};
+    ui_alert_timed(NULL, "Keep this display setting?",
+                   "Without an answer the display goes back in 20 seconds.", ICON_WARNING, buttons, 2,
+                   keep_pick, 20, 0);
 }
 
 static void pane_displays(struct page *p)
@@ -1682,6 +1727,12 @@ static void pane_displays(struct page *p)
         static const char *const labels[] = {"Right", "Left", "Above", "Below", "Off"};
         static const char *const values[] = {"right", "left", "above", "below", "off"};
         choice(p, "Second display", NULL, "arrange", labels, values, 5, 320);
+#ifdef __x86_64__
+        static const char *const mains[] = {"Display 1", "Display 2", "Display 3", "Display 4"};
+        static const char *const main_values[] = {"1", "2", "3", "4"};
+        choice(p, "Main display", "Dock and menu bar", "maindisplay", mains, main_values,
+               MIN(hal_screen_count(), 4), 320);
+#endif
     }
 #ifdef __x86_64__
     char how[200];
@@ -1702,8 +1753,8 @@ static void pane_displays(struct page *p)
         ksnprintf(title, sizeof(title), "Display %d - %s", i + 1, hal_screen_name(hal));
         section(p, title);
         struct rect a = wm_screen_rect(i);
-        int factor = a.w >= 2400 ? 2 : 1;
-        ksnprintf(res, sizeof(res), "%d x %d", a.w * factor, a.h * factor);
+        int factor = wm_screen_scale(i);
+        ksnprintf(res, sizeof(res), "%d x %d", (a.w * factor + 50) / 100, (a.h * factor + 50) / 100);
         struct rect r = row(p, "Resolution", NULL, 0, 160);
         if (!p->measure) {
             struct rect b = ctl(r, 160, 24);
@@ -1727,7 +1778,18 @@ static void pane_displays(struct page *p)
                     ui_menu_items(p->ui->win, b.x, b.y + b.h + 2, menu_items, count, pick_mode);
             }
         }
-        info(p, "Scale", factor == 2 ? "200%" : "100%");
+#ifdef __x86_64__
+        static const char *const scales[] = {"Auto", "100%", "125%", "150%", "175%", "200%"};
+        static const char *const scale_values[] = {"auto", "100", "125", "150", "175", "200"};
+        display_choice(p, "Scale", "uiscale", i, scales, scale_values, 6, 380);
+#else
+        static const char *const scales[] = {"Auto", "100%", "200%", "300%"};
+        static const char *const scale_values[] = {"auto", "1", "2", "3"};
+        display_choice(p, "Scale", "uiscale", i, scales, scale_values, 4, 280);
+#endif
+        static const char *const turns[] = {"Standard", "90°", "180°", "270°"};
+        static const char *const turn_values[] = {"0", "90", "180", "270"};
+        display_choice(p, "Rotation", "rotation", i, turns, turn_values, 4, 280);
         end(p, NULL);
     }
 }
@@ -2004,6 +2066,22 @@ static void pane_privacy(struct page *p)
     end(p, NULL);
 #ifdef __x86_64__
     vault_section(p);
+    static struct appperm list[64];
+    int n = appperm_list(list, 64);
+    section(p, "Network Access by Program");
+    for (int i = 0; i < n; i++) {
+        bool on = list[i].allow;
+        if (toggle(p, list[i].program, on ? "May use the network" : "Blocked", &on))
+            appperm_set(list[i].program, list[i].what, on);
+    }
+    if (!n)
+        row(p, "No Windows program has used the network yet", NULL, 0, 0);
+    end(p, "A program shows up here the first time it connects. Turn it off to block it.");
+    section(p, "Transparency");
+    if (button(p, "What the system did", "Settings it changed, rules it ran, programs that went online",
+               "Show"))
+        gui_terminal_run("activity");
+    end(p, NULL);
 #endif
 }
 
@@ -2260,6 +2338,34 @@ static void set_languages(const int *list, int n)
     chrome_changed();
 }
 
+#ifdef __x86_64__
+/* layouts of one language: the first is the usual one, the others are offered as its layouts, not as
+ * languages */
+static const char *const families[][5] = {{"us", "gb", "dvorak", "colemak", NULL}, {"ru", "ruphon", NULL}};
+static const char *const family_labels[][4] = {{"US", "British", "Dvorak", "Colemak"},
+                                               {"Standard", "Phonetic"}};
+
+static int family_of(int layout, int *pos)
+{
+    const char *name = keymap_layout_name(layout, NULL);
+    for (int f = 0; f < (int)ARRAY_SIZE(families); f++)
+        for (int k = 0; families[f][k]; k++)
+            if (!strcmp(families[f][k], name)) {
+                *pos = k;
+                return f;
+            }
+    return -1;
+}
+
+static int layout_index(const char *name)
+{
+    for (int i = 0; i < keymap_count(); i++)
+        if (!strcmp(keymap_layout_name(i, NULL), name))
+            return i;
+    return -1;
+}
+#endif
+
 static void pane_language(struct page *p)
 {
     struct settings *s = p->s;
@@ -2288,6 +2394,25 @@ static void pane_language(struct page *p)
         }
         struct rect up = ctl(r, 26, 26);
         up.x -= 64;
+#ifdef __x86_64__
+        int pos, fam = family_of(list[i], &pos);
+        if (fam >= 0) { /* the layout of this language: a click moves to the next one */
+            char label[48];
+            ksnprintf(label, sizeof(label), "Layout: %s", family_labels[fam][pos]);
+            struct rect lb = {up.x - 160, up.y, 150, 26};
+            if (ui_button(p->ui, lb, label)) {
+                int next = families[fam][pos + 1] ? pos + 1 : 0, idx = layout_index(families[fam][next]);
+                bool taken = false;
+                for (int k = 0; k < n; k++)
+                    taken |= list[k] == idx;
+                if (idx >= 0 && !taken) {
+                    list[i] = idx;
+                    set_languages(list, n);
+                    return;
+                }
+            }
+        }
+#endif
         if (i && ui_symbol_button(p->ui, up, SYM_UP, false)) {
             int t = list[i - 1];
             list[i - 1] = list[i];
@@ -2310,8 +2435,9 @@ static void pane_language(struct page *p)
             return;
         }
     }
-    end(p, "You type in the first language after you log in; Super+Space or the letters in the menu bar move to the "
-           "next one. The arrows change the order.");
+    end(p, "You type in the first language after you log in; Super+Space or the letters in the menu bar move "
+           "to the "
+           "next one. The arrows change the order; Layout picks another keyboard layout for the language.");
     section(p, "Add a Language");
     field(p, "Search", NULL, &s->lang_filter, "Language", 220);
     int shown = 0;
@@ -2321,6 +2447,14 @@ static void pane_language(struct page *p)
         if (keymap_enabled(i) || (s->lang_filter.len && !found(s->lang_filter.buf, title) &&
                                   !found(s->lang_filter.buf, native) && str_casecmp(s->lang_filter.buf, name)))
             continue;
+#ifdef __x86_64__
+        int pos, fam = family_of(i, &pos);
+        bool family_in = false;
+        for (int k = 0; fam >= 0 && families[fam][k]; k++)
+            family_in |= keymap_enabled(layout_index(families[fam][k]));
+        if (!s->lang_filter.len && fam >= 0 && (pos || family_in))
+            continue; /* another layout of a language: chosen in the list above, or found by searching */
+#endif
         shown++;
         char label[64];
         ksnprintf(label, sizeof(label), strcmp(title, native) ? "%s  (%s)" : "%s", title, native);

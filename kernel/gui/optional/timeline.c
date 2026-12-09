@@ -29,6 +29,7 @@ struct timeline {
     struct ui_text find;
     struct entry *list;
     int count, page, scroll;
+    int hour; /* -1, or the hour of the day the list keeps to */
     char versions_of[PATH_MAX_LEN];
     uint32_t vtimes[24], vsizes[24];
     int vcount;
@@ -84,6 +85,8 @@ static bool shown(struct timeline *t, const struct entry *e)
     case 7: if (e->kind != 'w') return false; break;
     default: break;
     }
+    if (t->page < 2 && t->hour >= 0 && (int)(at % 86400 / 3600) != t->hour)
+        return false;
     return tool_has(e->title, strlen(e->title), t->find.buf) || tool_has(e->target, strlen(e->target), t->find.buf);
 }
 
@@ -137,8 +140,88 @@ static void versions_view(struct ui *ui, struct timeline *t, struct rect r)
     }
 }
 
+/* Today and Yesterday start with the day at a glance: what happened in each hour by kind, and a summary; a
+   click on an hour keeps the list to it */
+static int day_view(struct ui *ui, struct timeline *t, struct rect r)
+{
+    static const char kinds[] = "afsw";
+    uint32_t zone = (uint32_t)(time_zone() * 60), now = time_now() + zone, day = now - now % 86400;
+    if (t->page == 1)
+        day -= 86400;
+    int per[24][4] = {{0}}, total[4] = {0}, most = 1;
+    for (int i = 0; i < t->count; i++) {
+        uint32_t at = t->list[i].time + zone;
+        const char *k = strchr(kinds, t->list[i].kind);
+        if (at < day || at >= day + 86400 || !k)
+            continue;
+        int h = (int)((at - day) / 3600), n = 0;
+        per[h][k - kinds]++;
+        total[k - kinds]++;
+        for (int j = 0; j < 4; j++)
+            n += per[h][j];
+        most = MAX(most, n);
+    }
+    int busiest = 0, best = 0;
+    for (int h = 0; h < 24; h++) {
+        int n = per[h][0] + per[h][1] + per[h][2] + per[h][3];
+        if (n > best)
+            best = n, busiest = h;
+    }
+    char sum[160];
+    if (best)
+        ksnprintf(sum, sizeof(sum), "%d apps, %d files opened, %d saved, %d web pages; busiest at %02d:00",
+                  total[0], total[1], total[2], total[3], busiest);
+    else
+        str_copy(sum, "Nothing yet on this day", sizeof(sum));
+    int x = r.x + 20, w = r.w - 40, top = r.y + 10, bar_h = 44, col = w / 24;
+    ui_label(ui, (struct rect){x, top, w, 18}, sum, &font_small, style.secondary, ALIGN_LEFT);
+    top += 22;
+    const uint32_t colors[4] = {style.accent, style.ok, style.warning, 0xff8e6bd8};
+    for (int h = 0; h < 24; h++) {
+        struct rect c = {x + h * col, top, col - 2, bar_h};
+        bool sel = t->hour == h, hot = ui_hover(ui, c);
+        if (ui->c) {
+            gfx_round(ui->c, c, 3, sel ? style.selection : hot ? style.hover : style.group);
+            gfx_fill(ui->c, (struct rect){c.x + 1, c.y + c.h - 1, c.w - 2, 1}, style.separator);
+            int y = c.y + c.h;
+            for (int k = 0; k < 4; k++) {
+                int hgt = per[h][k] * (bar_h - 4) / most;
+                if (per[h][k] && hgt < 2)
+                    hgt = 2;
+                y -= hgt;
+                if (hgt)
+                    gfx_fill(ui->c, (struct rect){c.x + 2, y, c.w - 4, hgt}, colors[k]);
+            }
+            if (h % 6 == 0) {
+                char label[4];
+                ksnprintf(label, sizeof(label), "%d", h);
+                gfx_text_box(ui->c, (struct rect){c.x, top + bar_h + 2, 30, 14}, &font_small, label,
+                             style.tertiary, ALIGN_LEFT);
+            }
+        }
+        if (hot && ui->e && ui->e->type == EV_MOUSE_DOWN) {
+            ui->consumed = true;
+            t->hour = sel ? -1 : h;
+            t->scroll = 0;
+        }
+    }
+    if (t->hour >= 0) {
+        char note[48];
+        ksnprintf(note, sizeof(note), "%02d:00 - %02d:59  (click it again for the whole day)", t->hour,
+                  t->hour);
+        ui_label(ui, (struct rect){x + 60, top + bar_h + 2, w - 60, 14}, note, &font_small, style.accent,
+                 ALIGN_RIGHT);
+    }
+    return 22 + bar_h + 26;
+}
+
 static void list_view(struct ui *ui, struct timeline *t, struct rect r)
 {
+    if (t->page < 2) {
+        int used = day_view(ui, t, r);
+        r.y += used;
+        r.h -= used;
+    }
     int shown_n = 0;
     for (int i = 0; i < t->count; i++)
         shown_n += shown(t, &t->list[i]);
@@ -198,8 +281,10 @@ static void frame(struct ui *ui, void *data)
 {
     struct timeline *t = data;
     int W = ui->win->surface.w, H = ui->win->surface.h;
-    if (tool_sidebar(ui, H, items, ITEMS, &t->page))
+    if (tool_sidebar(ui, H, items, ITEMS, &t->page)) {
         t->scroll = 0;
+        t->hour = -1;
+    }
     struct rect r = tool_page(ui, W, H, items[t->page].label, "Everything you opened, saved and visited");
     if (ui_search(ui, (struct rect){W - 230, (TOOLBAR_HEIGHT - 28) / 2, 210, 28}, &t->find, "Search"))
         t->scroll = 0;
@@ -247,6 +332,7 @@ static void launch(const char *arg)
     if (!t)
         return;
     t->list = kmalloc(sizeof(*t->list) * MAX_ENTRIES);
+    t->hour = -1;
     reload(t);
     if (arg && vfs_exists(arg))
         show_versions(t, arg);

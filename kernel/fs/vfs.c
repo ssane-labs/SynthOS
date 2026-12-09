@@ -312,6 +312,13 @@ long vfs_write(struct file *f, const void *buf, size_t n)
             f->pos = st.size;
     }
     touch_user(buf, n);
+#ifdef __x86_64__
+    if (f->written && !f->kept &&
+        !(f->flags & VFS_TRUNC)) { /* changed in place: the content before goes first */
+        f->kept = 1;
+        versions_keep(f->written, f->vn);
+    }
+#endif
     long put = f->vn->ops->write(f->vn, f->pos, buf, n);
     if (put > 0)
         f->pos += (uint32_t)put;
@@ -427,6 +434,9 @@ int vfs_unlink(const char *path)
         return E_BUSY;
     if (guard(path, true))
         return E_PERM;
+#ifdef __x86_64__
+    versions_keep_path(path);
+#endif
     struct vnode *dir;
     char name[NAME_MAX_LEN];
     int err = vfs_lookup_parent(path, &dir, name);
@@ -445,6 +455,11 @@ int vfs_rename(const char *from, const char *to)
         return E_INVAL;
     if (guard(from, true) || guard(to, true))
         return E_PERM;
+#ifdef __x86_64__
+    if (strcmp(from, to))
+        versions_keep_path(
+            to); /* saved by writing a copy and renaming it over: the old one stays in Rewind */
+#endif
     struct vnode *odir, *ndir;
     char oname[NAME_MAX_LEN], nname[NAME_MAX_LEN];
     int err = vfs_lookup_parent(from, &odir, oname);

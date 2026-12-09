@@ -499,11 +499,15 @@ COMMAND(format, "mkfs", "system", "format <device> fat32|synthos [label] --yes",
     if (!yes)
         return sh_error(sh, "format", "everything on %s is lost; add --yes to go on", dev->name);
     struct blockdev *disk = dev->parent ? dev->parent : dev;
+    char name[sizeof(dev->name)];
+    str_copy(name, dev->name, sizeof(name)); /* formatting looks at the disk again: dev may be gone */
     int err = format_device(disk, dev, argv[2], n > 3 ? argv[3] : "");
     if (err)
-        return sh_error(sh, "format", "%s: %s", dev->name,
-                        err == E_BUSY ? "holds the running system" : err == E_RANGE ? "too small for FAT32" : err_str(err));
-    sh_printf(sh, "%s: new %s file system\n", dev->name, argv[2]);
+        return sh_error(sh, "format", "%s: %s", name,
+                        err == E_BUSY    ? "holds the running system"
+                        : err == E_RANGE ? "too small for FAT32"
+                                         : err_str(err));
+    sh_printf(sh, "%s: new %s file system\n", name, argv[2]);
     return 0;
 }
 

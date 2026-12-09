@@ -23,6 +23,12 @@ struct module_ext {
     const void *service;
 };
 
+/* module_service("doctext"): the plain text of a document (PDF, Office, OpenDocument), kfree it; NULL when
+   the file is not one */
+struct doctext_service {
+    char *(*plain)(const char *path, size_t *len);
+};
+
 /* weak: absent from builds without modules */
 __attribute__((weak)) const struct command *module_command_find(const char *name);
 __attribute__((weak)) void module_command_foreach(void (*fn)(const struct command *cmd, void *ctx), void *ctx);

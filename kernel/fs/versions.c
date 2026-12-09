@@ -19,7 +19,11 @@
 
 #define VERSIONS_DIR "/home/.versions"
 #define KEEP 20
+#ifdef __x86_64__
+#define MAX_SIZE (32u << 20)
+#else
 #define MAX_SIZE (4u << 20)
+#endif
 #define GAP 60
 
 static bool enabled = true, busy;
@@ -84,7 +88,26 @@ void versions_saved(const char *path)
     rules_event("save", path);
 }
 
+static void keep(const char *path, struct vnode *vn, bool always);
+
 void versions_keep(const char *path, struct vnode *vn)
+{
+    keep(path, vn, false);
+}
+
+#ifdef __x86_64__
+void versions_keep_path(const char *path)
+{
+    struct vnode *vn;
+    if (!enabled || busy || !versions_tracked(path) || vfs_lookup(path, &vn))
+        return;
+    if (vn->type == VN_FILE)
+        keep(path, vn, true);
+    vnode_put(vn);
+}
+#endif
+
+static void keep(const char *path, struct vnode *vn, bool always)
 {
     struct vstat st;
     if (!enabled || busy || !versions_tracked(path) || !vn->ops->stat || !vn->ops->read || vn->ops->stat(vn, &st) || !st.size ||
@@ -95,7 +118,7 @@ void versions_keep(const char *path, struct vnode *vn)
     dir_of(path, dir, sizeof(dir));
     uint32_t now = time_now(), times[KEEP + 8];
     int n = list(dir, times, KEEP + 8);
-    char *buf = n && now - times[0] < GAP ? NULL : kmalloc(st.size);
+    char *buf = n && now - times[0] < GAP && !always ? NULL : kmalloc(st.size);
     long got = 0;
     while (buf && got < (long)st.size) {
         long r = vn->ops->read(vn, (uint32_t)got, buf + got, st.size - (size_t)got);
@@ -108,7 +131,7 @@ void versions_keep(const char *path, struct vnode *vn)
         ksnprintf(file, sizeof(file), "%s/path", dir);
         if (!vfs_exists(file))
             vfs_write_all(file, path, strlen(path));
-        ksnprintf(file, sizeof(file), "%s/v%010u", dir, now);
+        ksnprintf(file, sizeof(file), "%s/v%010u", dir, n && times[0] >= now ? times[0] + 1 : now);
         if (!vfs_write_all(file, buf, st.size))
             for (int i = KEEP - 1; i < n; i++) {
                 ksnprintf(file, sizeof(file), "%s/v%010u", dir, times[i]);
@@ -173,11 +196,54 @@ static const struct setting s_versions = {"versions", "on|off",
                                           get_versions, set_versions};
 SETTING(s_versions);
 
-COMMAND(versions, "rewind", "files", "versions <file> [show <n> | restore <n>]",
+#ifdef __x86_64__
+/* files deleted or renamed away whose earlier versions Rewind still has */
+static int list_deleted(struct shell *sh)
+{
+    struct vdir d;
+    if (vfs_opendir(VERSIONS_DIR, &d))
+        return 0;
+    struct vfs_dirent e;
+    int shown = 0;
+    while (vfs_readdir(&d, &e) == 0) {
+        char file[96], *path;
+        size_t size;
+        ksnprintf(file, sizeof(file), VERSIONS_DIR "/%s/path", e.name);
+        if (vfs_read_all(file, &path, &size))
+            continue;
+        char *p = krealloc(path, size + 1);
+        if (p) {
+            p[size] = 0;
+            if (!vfs_exists(p)) {
+                uint32_t times[1];
+                char when[24];
+                ksnprintf(file, sizeof(file), VERSIONS_DIR "/%s", e.name);
+                if (list(file, times, 1)) {
+                    time_format(times[0] + (uint32_t)(time_zone() * 60), when, sizeof(when));
+                    sh_printf(sh, "%s  %s\n", when, p);
+                    shown++;
+                }
+            }
+            path = p;
+        }
+        kfree(path);
+    }
+    vfs_closedir(&d);
+    if (!shown)
+        sh_printf(sh, "Rewind keeps no deleted files\n");
+    return 0;
+}
+#endif
+
+COMMAND(versions, "rewind", "files", "versions <file> [show <n> | restore <n>] | versions deleted",
         "earlier versions of a file, kept each time it is saved over; restore brings one back")
 {
     if (argc < 2)
         return command_usage(sh, command_find("versions"));
+#ifdef __x86_64__
+    if (argc == 2 && !strcmp(argv[1], "deleted"))
+        return list_deleted(sh);
+#endif
     char path[PATH_MAX_LEN];
     sh_resolve(sh, argv[1], path, sizeof(path));
     uint32_t times[32], sizes[32];

@@ -1,5 +1,9 @@
+#include <synth/command.h>
 #include <synth/config.h>
 #include <synth/hal.h>
+#include <synth/input.h>
+#include <synth/module.h>
+#include <synth/net.h>
 #include <synth/vfs.h>
 
 #include "systool.h"
@@ -14,6 +18,7 @@ struct page {
 
 static const struct page pages[] = {
     {SYM_LOGO, "Overview", "This Computer", NULL},
+    {SYM_CHIP, "Slowdowns", "Diagnostics", "diagnose"},
     {SYM_MEMORY, "Memory", "Hardware", "mem"},
     {SYM_DISPLAY, "Displays", NULL, "displays"},
     {SYM_VOLUME, "Sound", NULL, "sound"},
@@ -38,6 +43,7 @@ struct sysinfo {
 };
 
 static struct window *open_win;
+static int go_page = -1; /* set by a button on the overview */
 
 static void reload(struct sysinfo *s)
 {
@@ -126,13 +132,15 @@ static void overview(struct ui *ui, struct rect area)
     int windows = wm_window_list(list, 64);
     ksnprintf(value, sizeof(value), "%d window%s open", windows, windows == 1 ? "" : "s");
     card(ui, cell[5], SYM_WINDOW, "Desktop", value, "Console shows the kernel log", -1);
-    int by = y + 2 * (ch + gap) + 6;
+    int by = y + (6 / cols) * (ch + gap) + 6;
     if (ui_button(ui, (struct rect){x, by, 130, 28}, "Open Console"))
         tool_launch("Console", NULL);
     if (ui_button(ui, (struct rect){x + 140, by, 150, 28}, "Activity Monitor"))
         tool_launch("System Monitor", NULL);
     if (ui_button(ui, (struct rect){x + 300, by, 120, 28}, "Disk Utility"))
         tool_launch("Disk Utility", NULL);
+    if (ui_button(ui, (struct rect){x + 430, by, 140, 28}, "Why Is It Slow?"))
+        go_page = 1;
 }
 
 static void frame(struct ui *ui, void *data)
@@ -156,6 +164,12 @@ static void frame(struct ui *ui, void *data)
         ui->consumed = true;
     if (!p->command) {
         overview(ui, area);
+        if (go_page >= 0) {
+            s->page = go_page;
+            go_page = -1;
+            reload(s);
+            wm_invalidate(ui->win);
+        }
         return;
     }
     if (ui_symbol_button(ui, (struct rect){W - 76, 12, 28, 28}, SYM_RESTART, false))
@@ -210,7 +224,178 @@ static void launch(const char *arg)
     wm_set_timer(open_win, 1000);
 }
 
+/* diagnose: looks for the usual reasons the computer feels slow and says what to do about each */
+static int verdicts[3];
+
+static void finding(struct shell *sh, int level, const char *area, const char *fmt, ...)
+{
+    static const char *const tag[] = {"OK     ", "Check  ", "Problem"};
+    static const enum theme_role role[] = {ROLE_OK, ROLE_WARN, ROLE_ERROR};
+    char text[256];
+    va_list ap;
+    va_start(ap, fmt);
+    kvsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+    verdicts[level]++;
+    sh_role(sh, role[level]);
+    sh_puts(sh, tag[level]);
+    sh_reset(sh);
+    sh_printf(sh, "  %-11s %s\n", area, text);
+}
+
+static uint32_t cpu_speed(void)
+{
+    uint64_t end = hal_ticks_ms() + 200;
+    uint32_t x = 2463534242u, rounds = 0;
+    while (hal_ticks_ms() < end) {
+        for (int i = 0; i < 10000; i++) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+        }
+        rounds++;
+    }
+    return rounds * 5 * 10000 / 1000000 + (x & 0); /* million steps a second */
+}
+
+static bool setting_is(const char *name, const char *value)
+{
+    const struct setting *st = setting_find(name);
+    char buf[64] = "";
+    if (st && st->get)
+        st->get(buf, sizeof(buf));
+    return !strcmp(buf, value);
+}
+
+COMMAND(diagnose, "slow", "system", "diagnose",
+        "look for what makes the computer slow (memory, disk space, open windows, Windows programs, startup "
+        "items, "
+        "the processor, the display) and say what to do")
+{
+    UNUSED(argc);
+    UNUSED(argv);
+    memset(verdicts, 0, sizeof(verdicts));
+    struct heap_stats hs;
+    heap_get_stats(&hs);
+    unsigned pct = hs.total ? (unsigned)(hs.used * 100 / hs.total) : 0;
+    size_t free_mb = hs.free >> 20;
+    if (pct >= 90)
+        finding(sh, 2, "Memory", "%u%% in use, %u MB free. Close programs you do not need or add memory.",
+                pct, (unsigned)free_mb);
+    else if (pct >= 75)
+        finding(sh, 1, "Memory", "%u%% in use, %u MB free. Closing unused windows frees it.", pct,
+                (unsigned)free_mb);
+    else
+        finding(sh, 0, "Memory", "%u%% in use, %u MB free.", pct, (unsigned)free_mb);
+    if (hs.total && hs.largest_free < hs.free / 8 && hs.free > (32u << 20))
+        finding(sh, 1, "Memory", "free memory is in small pieces; restarting the computer joins it again.");
+
+    uint64_t disk = 0;
+    if (vfs_free_space("/home", &disk) == 0) {
+        unsigned mb = (unsigned)(disk >> 20);
+        if (mb < 200)
+            finding(sh, 2, "Disk", "only %u MB free. Empty the Trash and open Storage to remove large files.",
+                    mb);
+        else if (mb < 1024)
+            finding(sh, 1, "Disk", "%u MB free. Programs slow down when the disk is nearly full.", mb);
+        else
+            finding(sh, 0, "Disk", "%u.%u GB free.", mb / 1024, mb % 1024 * 10 / 1024);
+    }
+
+    struct window *list[64];
+    int windows = wm_window_list(list, 64);
+    if (windows > 15)
+        finding(sh, 1, "Windows", "%d windows open. Each one takes memory and time to draw; close some.",
+                windows);
+    else
+        finding(sh, 0, "Windows", "%d window%s open.", windows, windows == 1 ? "" : "s");
+
+    char *ps = NULL;
+    int programs = 0, threads = 0;
+    shell_capture(sh, "w32ps 2>&1", &ps);
+    for (const char *l = ps; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : "") {
+        if (str_starts(l, "pid "))
+            programs++;
+        else if (str_starts(l, "  tid "))
+            threads++;
+    }
+    kfree(ps);
+    if (programs > 4)
+        finding(sh, 1, "Programs",
+                "%d Windows programs are running (%d threads). Quit the ones you do not use "
+                "(the 'w32ps' command lists them).",
+                programs, threads);
+    else
+        finding(sh, 0, "Programs", "%d Windows program%s running.", programs, programs == 1 ? "" : "s");
+
+    char(*items)[AUTOSTART_LEN] = kmalloc(sizeof(*items) * AUTOSTART_MAX);
+    int starting = items ? autostart_items(items, AUTOSTART_MAX) : 0;
+    kfree(items);
+    if (starting > 5)
+        finding(sh, 1, "Startup",
+                "%d programs start at login. Remove some under Open at Login in Settings "
+                "('autostart list').",
+                starting);
+    else
+        finding(sh, 0, "Startup", "%d item%s start%s at login.", starting, starting == 1 ? "" : "s",
+                starting == 1 ? "s" : "");
+
+    struct net_socket_info *socks = kmalloc(sizeof(*socks) * NET_MAX_SOCKETS);
+    int open_socks = socks ? net_sockets(socks, NET_MAX_SOCKETS) : 0;
+    kfree(socks);
+    if (open_socks >= NET_MAX_SOCKETS * 3 / 4)
+        finding(sh, 2, "Network",
+                "%d of %d connections are taken; new ones fail. Quit the program holding them "
+                "('netstat' shows them).",
+                open_socks, NET_MAX_SOCKETS);
+    else
+        finding(sh, 0, "Network", "%d of %d connections in use.", open_socks, NET_MAX_SOCKETS);
+
+    uint32_t slow, lag = input_lag_take(&slow);
+    if (lag >= 500 || slow > 10)
+        finding(sh, 2, "Response",
+                "the desktop waited up to %u ms (%u waits over 100 ms). Something worked too long "
+                "without a break: 'prof -s start', then 'prof stop', shows what.",
+                lag, slow);
+    else if (lag >= 150)
+        finding(sh, 1, "Response", "the desktop waited up to %u ms once since the last check.", lag);
+    else
+        finding(sh, 0, "Response", "the desktop answers quickly (longest wait %u ms).", lag);
+
+    uint32_t speed = cpu_speed();
+    bool anim = setting_is("animations", "on");
+    if (speed < 60)
+        finding(sh, 1, "Processor", "slow (%u M steps/s)%s", speed,
+                anim ? ". Turn off animations: 'config animations off'." : "; animations are already off.");
+    else
+        finding(sh, 0, "Processor", "%u M steps/s, %d core%s.", speed, hal_cpu_count(),
+                hal_cpu_count() == 1 ? "" : "s");
+
+    int sw = 0, shh = 0;
+    wm_screen_size(&sw, &shh);
+    if ((long)sw * shh > 2560L * 1600 && speed < 400)
+        finding(sh, 1, "Display", "%dx%d is drawn by the processor; a lower resolution draws faster.", sw,
+                shh);
+    else if (sw)
+        finding(sh, 0, "Display", "%dx%d.", sw, shh);
+
+    sh_puts(sh, "\n");
+    if (verdicts[2])
+        sh_printf(sh, "%d problem%s found: start with the lines marked Problem.\n", verdicts[2],
+                  verdicts[2] == 1 ? "" : "s");
+    else if (verdicts[1])
+        sh_printf(sh, "Nothing serious; %d thing%s worth a look.\n", verdicts[1],
+                  verdicts[1] == 1 ? "" : "s");
+    else
+        sh_puts(sh, "Nothing found that would slow this computer down.\n");
+    return 0;
+}
+
+static const struct command *const commands[] = {&cmddef_diagnose};
+static const struct module_ext ext = {commands, ARRAY_SIZE(commands), NULL, NULL, NULL, NULL, NULL, NULL,
+                                      NULL};
+
 static const struct gui_app sysinfo_app = {
     .name = "System Information", .description = "Hardware, storage, network and software of this computer",
     .icon = ICON_SYSINFO, .launch = launch};
-GUI_APP(sysinfo_app);
+GUI_APP_FULL(&sysinfo_app, NULL, &ext);

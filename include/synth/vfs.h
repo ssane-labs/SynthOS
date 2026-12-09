@@ -87,6 +87,7 @@ struct file {
     uint32_t pos;
     unsigned flags;
     K64(char *written); /* a file of the user's opened for writing: its path, for Rewind and Timeline */
+    unsigned kept;      /* Rewind has its content from before the first write */
 };
 
 struct vdir {

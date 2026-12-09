@@ -545,7 +545,19 @@ COMMAND(pdfpage, NULL, "files", "pdfpage <file.pdf> delete <page>", "delete a pa
 #include "doc/index.h"
 
 static const struct command *const commands[] = {&cmddef_doctext, &cmddef_pdfpage, &cmddef_mdfind, &cmddef_index};
-static const struct module_ext ext = {commands, ARRAY_SIZE(commands), NULL, NULL, NULL, NULL, ix_search, NULL, NULL};
+static char *plain_of(const char *path, size_t *len)
+{
+    struct doc d;
+    if (!ix_is_document(path) || doc_load(&d, path) != 0)
+        return NULL;
+    char *t = doc_plain(&d, len);
+    doc_free(&d);
+    return t;
+}
+
+static const struct doctext_service doctext = {plain_of};
+static const struct module_ext ext = {
+    commands, ARRAY_SIZE(commands), NULL, NULL, NULL, NULL, ix_search, "doctext", &doctext};
 static const struct gui_app reader_app = {.name = "Reader",
                                           .description = "PDF, Word, Excel, PowerPoint and OpenDocument files",
                                           .icon = ICON_READER,

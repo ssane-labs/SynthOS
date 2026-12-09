@@ -98,6 +98,8 @@ enum icon_id {
     ICON_CALENDAR,
     ICON_BACKUP,
     ICON_NETDRIVE,
+    ICON_SHARE,
+    ICON_MIGRATE,
     ICON_COUNT,
 };
 
@@ -519,6 +521,7 @@ struct window *wm_popup(int x, int y, int w, int h, const struct window_ops *ops
 void wm_screen_size(int *w, int *h);
 int wm_screen_count(void);
 struct rect wm_screen_rect(int index);
+int wm_screen_scale(int index); /* percent */
 struct rect wm_work_area(int index);
 int wm_screen_at(int x, int y);
 void wm_damage(struct rect r);
@@ -688,6 +691,7 @@ void gui_module_tick(void);
 void gui_module_load_all(void);
 
 const struct gui_app *gui_app_find(const char *name);
+bool gui_app_is_utility(const struct gui_app *app);
 const struct gui_app *gui_app_for_program(const char *path);
 const struct gui_app *gui_builtin_app_for_program(const char *path);
 void installed_refresh(void);

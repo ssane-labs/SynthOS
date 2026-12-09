@@ -229,6 +229,23 @@ static const struct w64_export *find_export(const char *module, const char *name
     return strcmp(module, "*") ? find_export("*", name) : NULL;
 }
 
+/* for the compatibility report: whether a 64-bit program finds the function, and the DLL at all */
+bool w64_provides(const char *module, const char *symbol)
+{
+    const struct w64_export *e = find_export(module, symbol);
+    if (e && (e->fn || (e->flags & (W64F_NATIVE | W64F_DATA | W64F_INTDATA))))
+        return true;
+    return w32_builtin_lookup(module, e && e->target ? e->target : symbol) != NULL;
+}
+
+bool w64_module_known(const char *module)
+{
+    SYNTH_TABLE_FOREACH(synth_win64, struct w64_module, m)
+    if (!strcmp(m->name, module))
+        return true;
+    return false;
+}
+
 static uint32_t int_args(const void *fn)
 {
 #ifdef __x86_64__

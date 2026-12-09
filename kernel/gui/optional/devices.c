@@ -233,11 +233,100 @@ static int problems(void)
     return p;
 }
 
+/* ---- the compatibility check: before installing, what works on this computer ---- */
+
+enum verdict { V_GOOD, V_PARTLY, V_NO };
+
+struct check {
+    const char *area;
+    enum verdict v;
+    char text[120];
+};
+
+static bool group_has(enum dev_group g, enum dev_state st)
+{
+    for (int i = 0; i < dev_count; i++)
+        if (devs[i].group == g && devs[i].state == st && strcmp(devs[i].driver, "monitor"))
+            return true;
+    return false;
+}
+
+static void set(struct check *c, const char *area, enum verdict v, const char *text)
+{
+    c->area = area;
+    c->v = v;
+    str_copy(c->text, text, sizeof(c->text));
+}
+
+/* the checks and whether SynthOS can be installed (a disk it can write, big enough, and enough memory) */
+static int compat(struct check *out, bool *ready)
+{
+    int n = 0;
+    struct heap_stats hs;
+    heap_get_stats(&hs);
+    char size[16], text[120];
+    fmt_size(size, sizeof(size), hs.total);
+    ksnprintf(text, sizeof(text), "%s; %s", size,
+              hs.total >= 768u << 20 ? "enough for the desktop and apps" : "little: big apps may not open");
+    set(&out[n++], "Memory", hs.total >= 768u << 20 ? V_GOOD : V_PARTLY, text);
+    uint64_t biggest = 0;
+    for (struct blockdev *b = block_list(); b; b = b->next)
+        if (!b->parent && (uint64_t)b->sectors * BLOCK_SIZE > biggest)
+            biggest = (uint64_t)b->sectors * BLOCK_SIZE;
+    bool storage_bad = group_has(G_STORAGE, DEV_NONE), disk_ok = biggest >= (2ull << 30);
+    fmt_size(size, sizeof(size), biggest);
+    if (storage_bad)
+        set(&out[n], "Disks", disk_ok ? V_PARTLY : V_NO,
+            "A disk controller has no driver: its disks are not seen. Try AHCI mode in the firmware "
+            "settings.");
+    else if (!disk_ok)
+        set(&out[n], "Disks", V_NO, "No disk of 2 GB or more to install on");
+    else {
+        ksnprintf(text, sizeof(text), "Disks are seen; the biggest is %s", size);
+        set(&out[n], "Disks", V_GOOD, text);
+    }
+    *ready = disk_ok && hs.total >= 256u << 20;
+    n++;
+    if (group_has(G_DISPLAY, DEV_OK))
+        set(&out[n++], "Display", V_GOOD, "Full support, every resolution");
+    else
+        set(&out[n++], "Display", V_PARTLY, "The resolution the firmware set; no acceleration");
+    bool wired = false, wireless = false;
+    for (int i = 0; i < dev_count; i++)
+        if (devs[i].group == G_NETWORK) {
+            bool wifi = strstr(devs[i].name, "Wireless") != NULL;
+            wired |= devs[i].state == DEV_OK;
+            wireless |= wifi;
+        }
+    if (wired)
+        set(&out[n++], "Network", V_GOOD, "The wired adapter works");
+    else
+        set(&out[n++], "Network", wireless ? V_PARTLY : V_NO,
+            wireless ? "Wi-Fi is not supported yet: use a cable, a USB Ethernet adapter or phone tethering"
+                     : "No network adapter SynthOS knows: a USB Ethernet adapter or phone tethering works");
+    bool sound = group_has(G_SOUND, DEV_OK), sound_any = sound || group_has(G_SOUND, DEV_NONE);
+    set(&out[n++], "Sound", sound ? V_GOOD : V_PARTLY,
+        sound       ? "Speakers and headphones work"
+        : sound_any ? "The sound chip has no driver: USB headsets work"
+                    : "No sound device found: USB headsets work");
+    bool usb3 = group_has(G_USB, DEV_OK), usb_old = group_has(G_USB, DEV_NONE);
+    set(&out[n++], "USB", usb3 ? (usb_old ? V_PARTLY : V_GOOD) : V_NO,
+        usb3 ? (usb_old ? "USB 3 ports work; older USB 1/2 controllers do not" : "USB ports work")
+             : "No USB 3 controller: USB keyboards, mice and drives may not work");
+    return n;
+}
+
+static const char *verdict_text(enum verdict v)
+{
+    static const char *const t[] = {"Works", "Partly", "Does not work"};
+    return t[v];
+}
+
 /* ---- the window ---- */
 
 struct devwin {
     struct ui_state st;
-    int selected, scroll;
+    int selected, scroll, page;
     bool only_problems;
 };
 
@@ -262,16 +351,58 @@ static int rows(int *out, int max, bool only_problems)
     return n;
 }
 
+static void compat_page(struct ui *ui, int W, int H)
+{
+    struct check checks[8];
+    bool ready;
+    int n = compat(checks, &ready);
+    struct rect a = tool_page(ui, W, H, "Compatibility", "What works on this computer");
+    int x = a.x + 20, w = a.w - 40, y = a.y + 16;
+    if (ui->c) {
+        struct rect banner = {x, y, w, 56};
+        gfx_round(ui->c, banner, 12, style.group);
+        ui_settings_icon(ui->c, banner.x + 16, banner.y + 16, 24, ready ? SYM_CHECK : SYM_INFO,
+                         ready ? style.ok : style.error);
+        gfx_text_box(ui->c, (struct rect){banner.x + 54, banner.y + 8, w - 70, 22}, &font_bold,
+                     ready ? "SynthOS can be installed on this computer"
+                           : "SynthOS cannot be installed here yet",
+                     style.text, ALIGN_LEFT);
+        gfx_text_box(ui->c, (struct rect){banner.x + 54, banner.y + 30, w - 70, 18}, &font_small,
+                     "Checked while running from the USB drive, before anything is written", style.secondary,
+                     ALIGN_LEFT);
+    }
+    y += 72;
+    for (int i = 0; i < n; i++, y += 46) {
+        if (!ui->c)
+            continue;
+        uint32_t col = checks[i].v == V_GOOD     ? style.ok
+                       : checks[i].v == V_PARTLY ? style.warning
+                                                 : style.error;
+        gfx_circle(ui->c, x + 8, y + 10, 5, col);
+        gfx_text_box(ui->c, (struct rect){x + 24, y, 120, 20}, &font_bold, checks[i].area, style.text,
+                     ALIGN_LEFT);
+        gfx_text_box(ui->c, (struct rect){x + w - 140, y, 140, 20}, &font_small, verdict_text(checks[i].v),
+                     col, ALIGN_RIGHT);
+        gfx_text_box(ui->c, (struct rect){x + 24, y + 20, w - 24, 18}, &font_small, checks[i].text,
+                     style.secondary, ALIGN_LEFT);
+    }
+}
+
 static void frame(struct ui *ui, void *data)
 {
     struct devwin *w = data;
     int W = ui->win->surface.w, H = ui->win->surface.h;
-    static const struct tool_item items[] = {{SYM_LIST, "All Devices", "Devices"}, {SYM_INFO, "Problems", NULL}};
-    int page = w->only_problems;
-    if (tool_sidebar(ui, H, items, 2, &page)) {
-        w->only_problems = page;
+    static const struct tool_item items[] = {{SYM_LIST, "All Devices", "Devices"},
+                                             {SYM_INFO, "Problems", NULL},
+                                             {SYM_CHECK, "Compatibility", NULL}};
+    if (tool_sidebar(ui, H, items, 3, &w->page)) {
+        w->only_problems = w->page == 1;
         w->selected = -1;
         w->scroll = 0;
+    }
+    if (w->page == 2) {
+        compat_page(ui, W, H);
+        return;
     }
     char sub[48];
     int bad = problems();
@@ -358,8 +489,9 @@ static const struct window_ops ops = {paint, event, NULL, destroy};
 
 static void launch(const char *arg)
 {
-    UNUSED(arg);
     if (open_win && wm_window_alive(open_win)) {
+        if (arg && !strcmp(arg, "compat"))
+            ((struct devwin *)open_win->data)->page = 2;
         wm_show(open_win);
         return;
     }
@@ -367,6 +499,7 @@ static void launch(const char *arg)
     if (!w)
         return;
     w->selected = -1;
+    w->page = arg && !strcmp(arg, "compat") ? 2 : 0;
     collect();
     open_win = tool_open("Device Manager", ICON_SYSINFO, 860, 560, &ops, w);
     if (!open_win)
@@ -378,10 +511,21 @@ static const struct gui_app devices_app = {.name = "Device Manager",
                                            .icon = ICON_SYSINFO,
                                            .launch = launch};
 
-COMMAND(lsdev, "devmgmt", "system", "lsdev [problems]", "list the devices by kind with their drivers")
+COMMAND(lsdev, "devmgmt", "system", "lsdev [problems|compat]",
+        "list the devices by kind with their drivers, or check what works before installing")
 {
     bool only = argc > 1 && !strcmp(argv[1], "problems");
     collect();
+    if (argc > 1 && !strcmp(argv[1], "compat")) {
+        struct check checks[8];
+        bool ready;
+        int n = compat(checks, &ready);
+        for (int i = 0; i < n; i++)
+            sh_printf(sh, "%s: %s. %s\n", checks[i].area, verdict_text(checks[i].v), checks[i].text);
+        sh_puts(sh, ready ? "SynthOS can be installed on this computer\n"
+                          : "SynthOS cannot be installed here yet\n");
+        return 0;
+    }
     int order[MAX_DEVS + G_COUNT], n = rows(order, ARRAY_SIZE(order), only);
     for (int k = 0; k < n; k++) {
         if (order[k] < 0) {

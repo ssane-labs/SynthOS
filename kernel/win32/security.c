@@ -322,6 +322,27 @@ static HANDLE WINAPI CreateServiceW(HANDLE scm, const void *name, const void *di
 
 #endif
 
+#ifdef __x86_64__
+/* A service's security: a descriptor with no DACL, which lets everyone in; setting one is accepted and kept
+   by no one (installers such as Steam's give their service to users this way) */
+static BOOL WINAPI QueryServiceObjectSecurity(HANDLE h, DWORD info, uint8_t *sd, DWORD size, DWORD *needed)
+{
+    UNUSED(h);
+    UNUSED(info);
+    if (needed)
+        *needed = 20;
+    if (!sd || size < 20) {
+        w32_set_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memset(sd, 0, 20);
+    sd[0] = 1;    /* revision */
+    sd[2] = 0x04; /* DACL present (a null one) */
+    sd[3] = 0x80; /* self-relative */
+    return TRUE;
+}
+#endif
+
 /* A token object: value holds the type (1 primary, 2 impersonation) and the impersonation level, max the integrity
    RID, owner whether it was restricted. Nothing is enforced; a program sees what it set up. */
 static HANDLE token_new(uint32_t type, uint32_t level, uint32_t rid, uint32_t flags)
@@ -1170,8 +1191,13 @@ static const struct w32_export security_exports[] = {
 #if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("DeleteService", w32_fail1),
 #endif
+#ifdef __x86_64__
+    W32_FN(QueryServiceObjectSecurity),
+    W32_AS("SetServiceObjectSecurity", w32_one3),
+#else
     W32_AS("QueryServiceObjectSecurity", w32_fail5),
     W32_AS("SetServiceObjectSecurity", w32_fail3),
+#endif
     W32_FN(IsTextUnicode),
 #if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* services.c */
     W32_AS("ChangeServiceConfig2W", w32_fail3),

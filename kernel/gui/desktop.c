@@ -79,6 +79,9 @@ static bool icon_dragging;
 static int lock_minutes;
 static uint64_t last_input;
 static int want_w[MAX_SCREENS], want_h[MAX_SCREENS];
+#ifdef __x86_64__
+static int main_hal; /* which display is the main one, setting maindisplay */
+#endif
 static char arrange[8] = "right";
 static int display_hal[MAX_SCREENS];
 static int display_count;
@@ -98,12 +101,24 @@ int gui_display_hal(int screen)
 static int open_displays(struct framebuffer *fbs, struct rect *origins)
 {
     int available = MIN(hal_screen_count(), MAX_SCREENS);
+    int n = 0;
+#ifdef __x86_64__
+    /* the main display (Dock, menu bar) comes first; with one display in use only it is lit */
+    int first = main_hal < available ? main_hal : 0;
+    if (hal_screen_open(first, want_w[first], want_h[first], &fbs[n]))
+        display_hal[n++] = first;
+    for (int i = 0; i < available; i++)
+        if (i != first && strcmp(arrange, "off") && hal_screen_open(i, want_w[i], want_h[i], &fbs[n]))
+            display_hal[n++] = i;
+        else if (i != first)
+            hal_screen_close(i);
+#else
     if (!strcmp(arrange, "off"))
         available = MIN(available, 1);
-    int n = 0;
     for (int i = 0; i < available; i++)
         if (hal_screen_open(i, want_w[i], want_h[i], &fbs[n]))
             display_hal[n++] = i;
+#endif
     for (int i = available; i < hal_screen_count(); i++)
         hal_screen_close(i);
     display_count = n;
@@ -1209,6 +1224,31 @@ const struct gui_app *gui_app_find(const char *name)
         if (word_prefix(app->name, name))
             return app;
     return NULL;
+}
+
+/* Tools seldom opened: Launchpad keeps them in its Utilities folder (as macOS does) and the Start menu after
+   the other apps (as Windows keeps its Tools); search finds them as before */
+bool gui_app_is_utility(const struct gui_app *app)
+{
+#ifdef __x86_64__
+    static const char *const names[] = {
+        "Local Share",     "Migration Assistant",
+        "Disk Utility",    "System Information",
+        "Console",         "Device Manager",
+        "Network Utility", "Task Scheduler",
+        "System Restore",  "Backups",
+        "Keyboard",        "App Installer",
+        "Fonts",           "System Monitor",
+        "Screenshot",      "Network Drives",
+        "3D Test",
+    };
+    for (size_t i = 0; app && i < ARRAY_SIZE(names); i++)
+        if (!strcmp(app->name, names[i]))
+            return true;
+#else
+    UNUSED(app);
+#endif
+    return false;
 }
 
 const struct gui_app *gui_app_nth(int index)
@@ -3108,6 +3148,29 @@ static const struct setting s_arrange = {"arrange", "right|left|above|below|off"
                                          "where the second display is, or off to use one display", get_arrange,
                                          set_arrange};
 SETTING(s_arrange);
+
+#ifdef __x86_64__
+static void get_main(char *buf, size_t cap)
+{
+    ksnprintf(buf, cap, "%d", main_hal + 1);
+}
+
+static int set_main(struct shell *sh, const char *value)
+{
+    UNUSED(sh);
+    long n;
+    if (!str_parse_long(value, &n) || n < 1 || n > MAX_SCREENS)
+        return E_INVAL;
+    main_hal = (int)n - 1;
+    if (active)
+        gui_displays_changed();
+    return 0;
+}
+
+static const struct setting s_main = {"maindisplay", "1|2|…", "which monitor has the Dock and the menu bar",
+                                      get_main, set_main};
+SETTING(s_main);
+#endif
 
 #ifdef __x86_64__
 /* The Virtual Display: one more screen, of memory only, that a VNC viewer on another computer or a tablet

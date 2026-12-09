@@ -15,14 +15,16 @@ struct task {
     char when[64], cmd[192];
 };
 
-enum { T_DAILY, T_DAYS, T_EVERY, T_LOGIN, T_START, T_OPEN, T_KINDS };
+enum { T_DAILY, T_DAYS, T_EVERY, T_LOGIN, T_START, T_OPEN, T_SAVE, T_KINDS };
+/* what a task does: picked, not typed, except a command */
+enum { A_APP, A_NOTIFY, A_SETTING, A_BACKUP, A_TRASH, A_COMMAND, A_KINDS };
 
 struct sched {
     struct ui_state st;
     struct task tasks[MAX_TASKS];
-    int count, selected, kind;
+    int count, selected, kind, action;
     bool days[7];
-    struct ui_text time, minutes, app, cmd;
+    struct ui_text time, minutes, app, folder, cmd, arg1, arg2;
     char status[160];
 };
 
@@ -125,6 +127,9 @@ static void build_when(struct sched *s, char *out, size_t cap)
     case T_EVERY: ksnprintf(out, cap, "every %s", s->minutes.buf); break;
     case T_LOGIN: str_copy(out, "login", cap); break;
     case T_START: str_copy(out, "start", cap); break;
+    case T_SAVE:
+        ksnprintf(out, cap, "save %s", s->folder.buf);
+        break;
     default: ksnprintf(out, cap, "open %s", s->app.buf); break;
     }
 }
@@ -174,11 +179,12 @@ static void frame(struct ui *ui, void *data)
     if (!s->count)
         ui_label(ui, (struct rect){x, y + 40, w, 20}, "No tasks yet: make one below", &font_sans, style.tertiary,
                  ALIGN_CENTER);
-    int fy = H - 170;
+    int fy = H - 204;
     if (ui->c)
         gfx_fill(ui->c, (struct rect){a.x, fy - 12, a.w, 1}, style.separator);
-    static const char *const kinds[T_KINDS] = {"Daily", "On Days", "Every", "At Login", "At Start", "App Opens"};
-    ui_segmented(ui, (struct rect){x, fy, MIN(w, 520), 26}, kinds, T_KINDS, &s->kind);
+    static const char *const kinds[T_KINDS] = {"Daily",    "On Days",   "Every",     "At Login",
+                                               "At Start", "App Opens", "File Saved"};
+    ui_segmented(ui, (struct rect){x, fy, MIN(w, 620), 26}, kinds, T_KINDS, &s->kind);
     fy += 36;
     int fx = x;
     if (s->kind <= T_DAYS) {
@@ -199,14 +205,52 @@ static void frame(struct ui *ui, void *data)
     }
     if (s->kind == T_OPEN)
         ui_textbox_hint(ui, (struct rect){fx, fy, 220, 28}, &s->app, "App name, e.g. Notepad");
+    if (s->kind == T_SAVE)
+        ui_textbox_hint(ui, (struct rect){fx, fy, 300, 28}, &s->folder, "Folder, e.g. /home/Documents");
     fy += 38;
-    ui_label(ui, (struct rect){x, fy, 70, 28}, "Command", &font_sans, style.secondary, ALIGN_LEFT);
-    ui_textbox_hint(ui, (struct rect){x + 74, fy, w - 74, 28}, &s->cmd, "e.g. backup /home/Documents");
+    static const char *const actions[A_KINDS] = {"Open App", "Notify",      "Setting",
+                                                 "Back Up",  "Empty Trash", "Command"};
+    ui_label(ui, (struct rect){x, fy, 30, 26}, "Do", &font_sans, style.secondary, ALIGN_LEFT);
+    ui_segmented(ui, (struct rect){x + 34, fy, MIN(w - 34, 560), 26}, actions, A_KINDS, &s->action);
+    fy += 34;
+    char cmd[300] = "";
+    switch (s->action) {
+    case A_APP:
+        ui_textbox_hint(ui, (struct rect){x + 34, fy, 260, 28}, &s->arg1, "App, e.g. Mail");
+        if (s->arg1.buf[0])
+            ksnprintf(cmd, sizeof(cmd), "launch '%s'", s->arg1.buf);
+        break;
+    case A_NOTIFY:
+        ui_textbox_hint(ui, (struct rect){x + 34, fy, w - 34, 28}, &s->arg1,
+                        "What to say, e.g. Time for a break");
+        if (s->arg1.buf[0])
+            ksnprintf(cmd, sizeof(cmd), "notify Reminder '%s'", s->arg1.buf);
+        break;
+    case A_SETTING:
+        ui_textbox_hint(ui, (struct rect){x + 34, fy, 180, 28}, &s->arg1, "Setting, e.g. nightshift");
+        ui_textbox_hint(ui, (struct rect){x + 222, fy, 140, 28}, &s->arg2, "Value, e.g. on");
+        if (s->arg1.buf[0] && s->arg2.buf[0])
+            ksnprintf(cmd, sizeof(cmd), "config %s %s", s->arg1.buf, s->arg2.buf);
+        break;
+    case A_BACKUP:
+        str_copy(cmd, "backup now", sizeof(cmd));
+        break;
+    case A_TRASH:
+        str_copy(cmd, "trash empty", sizeof(cmd));
+        break;
+    default:
+        ui_textbox_hint(ui, (struct rect){x + 34, fy, w - 34, 28}, &s->cmd, "A shell command, e.g. df");
+        str_copy(cmd, s->cmd.buf, sizeof(cmd));
+        break;
+    }
+    if (s->action >= A_BACKUP && s->action != A_COMMAND)
+        ui_label(ui, (struct rect){x + 34, fy, w - 34, 28}, cmd, &font_small, style.secondary, ALIGN_LEFT);
     fy += 40;
-    if (ui_button_primary(ui, (struct rect){x + w - 110, fy, 110, 28}, "Add Task") && s->cmd.buf[0]) {
-        char when[96], line[320];
+    if (ui_button_primary(ui, (struct rect){x + w - 110, fy, 110, 28}, "Add Task") && cmd[0] &&
+        !strchr(cmd, '\n')) {
+        char when[96], line[420];
         build_when(s, when, sizeof(when));
-        ksnprintf(line, sizeof(line), "rules add %s -- %s", when, s->cmd.buf);
+        ksnprintf(line, sizeof(line), "rules add %s -- %s", when, cmd);
         set_status(s, tool_run(line));
         load(s);
     }

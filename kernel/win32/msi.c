@@ -1,13 +1,14 @@
 #include <synth/command.h>
 #include <synth/exec.h>
-#include <synth/module.h>
 #include <synth/fmt.h>
 #include <synth/heap.h>
 #include <synth/inflate.h>
 #include <synth/lnk.h>
 #include <synth/log.h>
+#include <synth/module.h>
 #include <synth/path.h>
 #include <synth/shell.h>
+#include <synth/store.h>
 #include <synth/string.h>
 #include <synth/users.h>
 #include <synth/vfs.h>
@@ -1317,6 +1318,7 @@ static int msi_install(struct shell *sh, const char *package, int nprops, char *
         say(r, "The package could not be opened: %s", package);
         rc = 1619;
     } else {
+        store_restore_point(path_basename(vfs));
         rc = msi_install_db(r, package, vfs, (uint8_t *)file, size, nprops, props);
     }
     kfree(file);
@@ -1456,8 +1458,9 @@ int msiexec_main(struct shell *sh, int argc, char **argv)
         }
         return msi_remove(sh, guid);
     }
-    if (mode == 'i' && package[0])
+    if (mode == 'i' && package[0]) {
         return msi_install(sh, package, nprops, props);
+    }
     msi_msg(sh, "usage: msiexec /i package.msi [/qn] [PROPERTY=value]\n       msiexec /x {product code}\n");
     return 1619;
 }

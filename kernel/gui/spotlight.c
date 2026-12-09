@@ -28,6 +28,7 @@ enum result_kind {
     R_WEB,
     R_ACTION,
     R_STORE,
+    R_COMMAND,
 };
 
 struct result {
@@ -97,6 +98,121 @@ static void match_store(struct spot *s)
         str_copy(r->path, a->id, sizeof(r->path));
         str_copy(r->detail, "Get in App Store", sizeof(r->detail));
     }
+}
+/* A phrase that asks for a setting ("volume 30", "сделай яркость 70", "turn wifi off", "accent green")
+   becomes the command it means; the result shows the command, and Return runs it. */
+static bool any_of(const char *q, const char *words)
+{
+    char w[32];
+    for (const char *p = words; *p;) {
+        const char *bar = strchr(p, '|');
+        size_t n = bar ? (size_t)(bar - p) : strlen(p);
+        str_copy(w, p, MIN(n + 1, sizeof(w)));
+        if (contains_ci(q, w))
+            return true;
+        p += n + (bar ? 1 : 0);
+    }
+    return false;
+}
+
+/* 1 for on, 0 for off, -1 when the phrase does not say */
+static int on_off(const char *q)
+{
+    if (any_of(q, " off|выкл|отключ|disable|turn off|hide|скрой|убери"))
+        return 0;
+    if (any_of(q, " on|вкл|enable|turn on|show|покажи"))
+        return 1;
+    return -1;
+}
+
+static bool phrase_command(const char *q, char *cmd, size_t cap)
+{
+    long n = -1;
+    for (const char *p = q; *p; p++)
+        if (*p >= '0' && *p <= '9') {
+            n = str_to_long(p, NULL, 10);
+            break;
+        }
+    int sw = on_off(q);
+    if (any_of(q, "unmute|включи звук|верни звук"))
+        return ksnprintf(cmd, cap, "config mute off"), true;
+    if (any_of(q, "mute|без звука|выключи звук|отключи звук"))
+        return ksnprintf(cmd, cap, "config mute on"), true;
+    if (n >= 0 && any_of(q, "volume|громкост|звук"))
+        return ksnprintf(cmd, cap, "config volume %ld", MIN(n, 100)), true;
+    if (n >= 0 && any_of(q, "brightness|яркост"))
+        return ksnprintf(cmd, cap, "config brightness %ld", CLAMP(n, 10, 100)), true;
+    if (sw >= 0 && any_of(q, "wifi|wi-fi|вайфай|вай-фай"))
+        return ksnprintf(cmd, cap, "config wifi %s", sw ? "on" : "off"), true;
+    if (sw >= 0 && any_of(q, "night shift|ночн"))
+        return ksnprintf(cmd, cap, "config nightshift %s", sw ? "on" : "off"), true;
+    if (sw >= 0 && any_of(q, "dock|док"))
+        return ksnprintf(cmd, cap, "config dockhide %s", sw ? "off" : "on"), true;
+    if (sw >= 0 && any_of(q, "seconds|секунд"))
+        return ksnprintf(cmd, cap, "config clockseconds %s", sw ? "on" : "off"), true;
+    if (sw >= 0 && any_of(q, "animation|анимац"))
+        return ksnprintf(cmd, cap, "config animations %s", sw ? "on" : "off"), true;
+    static const char *const colors[][2] = {
+        {"blue|син|голуб", "blue"},     {"purple|фиолет", "purple"},
+        {"pink|розов", "pink"},         {"red|красн", "red"},
+        {"orange|оранж", "orange"},     {"yellow|жёлт|желт", "yellow"},
+        {"green|зелён|зелен", "green"}, {"graphite|gray|grey|сер", "graphite"}};
+    if (any_of(q, "accent|акцент|цвет"))
+        for (size_t i = 0; i < ARRAY_SIZE(colors); i++)
+            if (any_of(q, colors[i][0]))
+                return ksnprintf(cmd, cap, "config accent %s", colors[i][1]), true;
+    static const char *const walls[] = {"aurora",  "dunes",    "glacier", "saturn", "milkyway",
+                                        "sunrise", "earthset", "halo",    "mono"};
+    if (any_of(q, "wallpaper|обои"))
+        for (size_t i = 0; i < ARRAY_SIZE(walls); i++)
+            if (contains_ci(q, walls[i]))
+                return ksnprintf(cmd, cap, "config wallpaper %s", walls[i]), true;
+    int w, h;
+    const char *x = strchr(q, 'x');
+    if (any_of(q, "resolution|разрешение") && n > 0 && x && (h = (int)str_to_long(x + 1, NULL, 10)) > 0 &&
+        (w = (int)n) > 0)
+        return ksnprintf(cmd, cap, "config resolution %dx%d", w, h), true;
+    return false;
+}
+
+static void workspace_hit(const char *name, void *ctx)
+{
+    struct spot *s = ctx;
+    if (s->count >= MAX_RESULTS - 2 ||
+        (!contains_ci(name, s->query.buf) && !contains_ci("workspace", s->query.buf)))
+        return;
+    struct result *r = &s->res[s->count++];
+    *r = (struct result){.kind = R_COMMAND, .icon = ICON_FOLDER};
+    ksnprintf(r->label, sizeof(r->label), "Workspace \"%s\"", name);
+    ksnprintf(r->path, sizeof(r->path), "workspace open %s", name);
+    str_copy(r->detail, "Opens its windows", sizeof(r->detail));
+}
+
+static void match_phrase(struct spot *s)
+{
+    if (s->query.len >= 3)
+        session_workspaces(workspace_hit, s);
+    const char *save = NULL;
+    static const char *const saves[] = {"save workspace ", "сохрани проект ", "сохранить проект "};
+    for (size_t i = 0; i < ARRAY_SIZE(saves) && !save; i++)
+        if (!str_ncasecmp(s->query.buf, saves[i], strlen(saves[i])) && s->query.buf[strlen(saves[i])])
+            save = s->query.buf + strlen(saves[i]);
+    if (save && s->count < MAX_RESULTS - 2) {
+        struct result *r = &s->res[s->count++];
+        *r = (struct result){.kind = R_COMMAND, .icon = ICON_FOLDER};
+        ksnprintf(r->label, sizeof(r->label), "workspace save %s", save);
+        str_copy(r->path, r->label, sizeof(r->path));
+        str_copy(r->detail, "Keeps the open windows under this name", sizeof(r->detail));
+        return;
+    }
+    char cmd[96];
+    if (s->query.len < 4 || s->count >= MAX_RESULTS - 2 || !phrase_command(s->query.buf, cmd, sizeof(cmd)))
+        return;
+    struct result *r = &s->res[s->count++];
+    *r = (struct result){.kind = R_COMMAND, .icon = ICON_TERMINAL};
+    str_copy(r->label, cmd, sizeof(r->label));
+    str_copy(r->path, cmd, sizeof(r->path));
+    str_copy(r->detail, "Command: Return runs it", sizeof(r->detail));
 }
 #endif
 
@@ -345,6 +461,9 @@ static void update(struct spot *s)
     bool url = looks_like_url(s->query.buf);
     if (url)
         match_web(s, true);
+#ifdef __x86_64__
+    match_phrase(s);
+#endif
     if (s->query.len >= 3)
         match_actions(s);
     gui_app_foreach(match_app, s);
@@ -397,7 +516,12 @@ static void open_result(struct spot *s, int i)
         gui_app_launch(gui_default_browser(), r.path);
     else if (r.kind == R_STORE)
         gui_app_launch(gui_app_find("App Store"), r.path);
-    else if (r.kind == R_ACTION)
+    else if (r.kind == R_COMMAND) {
+        char *out = NULL;
+        int err = shell_capture(shell_current(), r.path, &out);
+        gui_notify(err ? "The command failed" : "Done", out && *out ? out : r.path);
+        kfree(out);
+    } else if (r.kind == R_ACTION)
         run_action((int)str_to_long(r.path, NULL, 10));
     else
         gui_terminal_run(query);
@@ -541,24 +665,52 @@ struct pad {
     int count;
     int hover;
     int scroll; /* pixels the grid is moved up, when there are more apps than fit */
+#ifdef __x86_64__
+    const struct gui_app *utils[48]; /* the Utilities folder, after the apps */
+    int nutils;
+    bool folder_open;
+    int folder_hover;
+#endif
 };
+
+#ifdef __x86_64__
+#define PAD_CELLS(p) ((p)->count + ((p)->nutils > 0))
+#else
+#define PAD_CELLS(p) ((p)->count)
+#endif
+
+static void sorted_add(const struct gui_app **list, int *n, const struct gui_app *app)
+{
+    int i = (*n)++;
+    while (i > 0 && strcmp(list[i - 1]->name, app->name) > 0) {
+        list[i] = list[i - 1];
+        i--;
+    }
+    list[i] = app;
+}
 
 static void collect_app(const struct gui_app *app, void *ctx)
 {
     struct pad *p = ctx;
     if (p->count >= (int)ARRAY_SIZE(p->apps) || (p->filter.len && !contains_ci(app->name, p->filter.buf)))
         return;
-    int i = p->count++;
-    while (i > 0 && strcmp(p->apps[i - 1]->name, app->name) > 0) {
-        p->apps[i] = p->apps[i - 1];
-        i--;
+#ifdef __x86_64__
+    if (!p->filter.len && gui_app_is_utility(app)) {
+        if (p->nutils < (int)ARRAY_SIZE(p->utils))
+            sorted_add(p->utils, &p->nutils, app);
+        return;
     }
-    p->apps[i] = app;
+#endif
+    sorted_add(p->apps, &p->count, app);
 }
 
 static void pad_collect(struct pad *p)
 {
     p->count = 0;
+#ifdef __x86_64__
+    p->nutils = 0;
+    p->folder_open = false;
+#endif
     gui_app_foreach(collect_app, p);
 }
 
@@ -574,12 +726,109 @@ static int pad_columns(int W)
 static struct rect pad_cell(struct window *w, struct pad *p, int i)
 {
     int W = w->surface.w, H = w->surface.h;
-    int cols = pad_columns(W), rows = (p->count + cols - 1) / MAX(cols, 1);
+    int cols = pad_columns(W), rows = (PAD_CELLS(p) + cols - 1) / MAX(cols, 1);
     int gx = (W - cols * PAD_CELL_W) / 2, gy = MAX(110, (H - rows * PAD_CELL_H) / 2 - 20);
     p->scroll = CLAMP(p->scroll, 0, MAX(0, gy + rows * PAD_CELL_H + 40 - H));
     return (struct rect){gx + (i % cols) * PAD_CELL_W, gy + (i / cols) * PAD_CELL_H - p->scroll, PAD_CELL_W,
                          PAD_CELL_H};
 }
+
+#ifdef __x86_64__
+static int folder_cols(struct window *w)
+{
+    return CLAMP((w->surface.w - 100) / PAD_CELL_W, 3, 6);
+}
+
+static struct rect folder_rect(struct window *w, struct pad *p)
+{
+    int cols = folder_cols(w), rows = (p->nutils + cols - 1) / cols;
+    int fw = cols * PAD_CELL_W + 40, fh = rows * PAD_CELL_H + 70;
+    return (struct rect){(w->surface.w - fw) / 2, MAX(20, (w->surface.h - fh) / 2), fw, fh};
+}
+
+static struct rect folder_cell(struct window *w, struct pad *p, int i)
+{
+    struct rect f = folder_rect(w, p);
+    int cols = folder_cols(w);
+    return (struct rect){f.x + 20 + (i % cols) * PAD_CELL_W, f.y + 56 + (i / cols) * PAD_CELL_H, PAD_CELL_W,
+                         PAD_CELL_H};
+}
+
+static void pad_label(struct canvas *c, struct rect cell, const char *name)
+{
+    struct rect label = {cell.x, cell.y + PAD_ICON + 16, cell.w, 18};
+    gfx_text_box(c, (struct rect){label.x + 1, label.y + 1, label.w, label.h}, &font_sans, name,
+                 ALPHA(0, 140), ALIGN_CENTER);
+    gfx_text_box(c, label, &font_sans, name, RGB(255, 255, 255), ALIGN_CENTER);
+}
+
+/* the folder's tile: its first nine apps, small, on frosted glass */
+static void folder_tile(struct canvas *c, struct rect cell, struct pad *p, bool hot)
+{
+    int size = hot ? PAD_ICON + 6 : PAD_ICON;
+    struct rect t = {cell.x + (cell.w - size) / 2, cell.y + 8 + (PAD_ICON - size) / 2, size, size};
+    gfx_round(c, t, size / 4, ALPHA(0xffffffffu, 70));
+    gfx_round_frame(c, t, size / 4, ALPHA(0xffffffffu, 90));
+    int mini = (size - 16) / 3 - 4;
+    for (int i = 0; i < MIN(p->nutils, 9); i++)
+        gfx_icon(c, t.x + 8 + (i % 3) * (mini + 4) + 2, t.y + 8 + (i / 3) * (mini + 4) + 2, p->utils[i]->icon,
+                 mini);
+    pad_label(c, cell, "Utilities");
+}
+
+/* the open folder: its apps on a panel over the dimmed grid; a click outside closes it */
+static void folder_frame(struct ui *ui, struct pad *p)
+{
+    struct window *w = ui->win;
+    struct rect f = folder_rect(w, p);
+    if (ui->c) {
+        gfx_clear(ui->c, (struct rect){0, 0, ui->c->w, ui->c->h}, 0);
+        gfx_round(ui->c, f, 28, ALPHA(RGB(24, 24, 28), 120));
+        gfx_round_frame(ui->c, f, 28, ALPHA(0xffffffffu, 60));
+        gfx_text_box(ui->c, (struct rect){f.x, f.y + 14, f.w, 28}, &font_large, "Utilities",
+                     RGB(255, 255, 255), ALIGN_CENTER);
+        for (int i = 0; i < p->nutils; i++) {
+            struct rect cell = folder_cell(w, p, i);
+            int size = i == p->folder_hover ? PAD_ICON + 6 : PAD_ICON;
+            gfx_icon(ui->c, cell.x + (cell.w - size) / 2, cell.y + 8 + (PAD_ICON - size) / 2,
+                     p->utils[i]->icon, size);
+            pad_label(ui->c, cell, p->utils[i]->name);
+        }
+    }
+    struct gui_event *e = ui->e;
+    if (!e)
+        return;
+    int at = -1;
+    for (int i = 0; i < p->nutils; i++) {
+        struct rect cell = folder_cell(w, p, i);
+        if (rect_contains(
+                (struct rect){cell.x + (cell.w - PAD_ICON) / 2 - 10, cell.y, PAD_ICON + 20, PAD_ICON + 40},
+                e->x, e->y))
+            at = i;
+    }
+    if (e->type == EV_MOUSE_MOVE && at != p->folder_hover) {
+        p->folder_hover = at;
+        ui->changed = true;
+    } else if (e->type == EV_MOUSE_DOWN) {
+        ui->consumed = true;
+        if (at >= 0) {
+            const struct gui_app *app = p->utils[at];
+            ui->win = NULL;
+            wm_destroy(w);
+            gui_app_launch(app, NULL);
+        } else if (!rect_contains(f, e->x, e->y)) {
+            p->folder_open = false;
+            ui->changed = true;
+        }
+    } else if (e->type == EV_KEY) {
+        ui->consumed = true;
+        if (KEY_BASE(e->key) == KEY_ESC) {
+            p->folder_open = false;
+            ui->changed = true;
+        }
+    }
+}
+#endif
 
 static void pad_frame(struct ui *ui, void *data)
 {
@@ -606,12 +855,25 @@ static void pad_frame(struct ui *ui, void *data)
                          ALPHA(0, 140), ALIGN_CENTER);
             gfx_text_box(ui->c, label, &font_sans, p->apps[i]->name, RGB(255, 255, 255), ALIGN_CENTER);
         }
+#ifdef __x86_64__
+        if (p->nutils) {
+            struct rect cell = pad_cell(w, p, p->count);
+            if (cell.y >= 90)
+                folder_tile(ui->c, cell, p, p->hover == p->count);
+        }
+#endif
     }
+#ifdef __x86_64__
+    if (p->folder_open) {
+        folder_frame(ui, p);
+        return;
+    }
+#endif
     struct gui_event *e = ui->e;
     if (!e)
         return;
     int at = -1;
-    for (int i = 0; i < p->count; i++) {
+    for (int i = 0; i < PAD_CELLS(p); i++) {
         struct rect cell = pad_cell(w, p, i);
         if (cell.y < 90)
             continue;
@@ -632,6 +894,14 @@ static void pad_frame(struct ui *ui, void *data)
 #endif
     } else if (e->type == EV_MOUSE_DOWN) {
         ui->consumed = true;
+#ifdef __x86_64__
+        if (at == p->count) {
+            p->folder_open = true;
+            p->folder_hover = -1;
+            ui->changed = true;
+            return;
+        }
+#endif
         const struct gui_app *app = at >= 0 ? p->apps[at] : NULL;
         ui->win = NULL;
         wm_destroy(w);

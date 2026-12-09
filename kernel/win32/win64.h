@@ -95,6 +95,8 @@ uint64_t w64_call32(void *fn, const uint32_t *args, int count);
 uint64_t w64_math(void *target, int kind, const uint64_t *a, const uint64_t *f);
 uint64_t w64_call(uint64_t fn, int argc, const uint64_t *args);
 void *w64_kernel_stub(w64_handler fn, const char *name);
+bool w64_provides(const char *module, const char *symbol);
+bool w64_module_known(const char *module);
 void *w64_target_stub(w64_handler fn, void *target);
 bool w64_stub_info(uint64_t addr, w64_handler fn, void **target);
 bool w64_is_code64(uint64_t addr);

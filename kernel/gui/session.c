@@ -140,15 +140,24 @@ void session_tick(void)
     kfree(c.text);
 }
 
+static int restore_file(const char *path);
+
 /* opens the apps of the last session; returns how many */
 int session_restore(void)
 {
     ready = true;
     if (!reopen)
         return 0;
-    char path[PATH_MAX_LEN], *data;
-    size_t len;
+    char path[PATH_MAX_LEN];
     session_file(path, sizeof(path));
+    return restore_file(path);
+}
+
+/* opens the apps a session file lists, where they were */
+static int restore_file(const char *path)
+{
+    char *data;
+    size_t len;
     if (vfs_read_all(path, &data, &len) != 0)
         return 0;
     restoring = true;
@@ -244,3 +253,100 @@ COMMAND(session, NULL, "system", "session [show|save|restore|forget]", "the app 
     kfree(data);
     return 0;
 }
+
+#ifdef __x86_64__
+/* Workspaces: the windows of a project (apps, the files they have open, places) kept under a name in
+   ~/.workspaces and opened again together, from the shell or Spotlight */
+
+static bool workspace_path(const char *name, char *out, size_t cap)
+{
+    if (!*name || strchr(name, '/') || name[0] == '.')
+        return false;
+    char dir[PATH_MAX_LEN];
+    path_join(user_home(), ".workspaces", dir, sizeof(dir));
+    vfs_mkdirs(dir);
+    path_join(dir, name, out, cap);
+    return true;
+}
+
+void session_workspaces(void (*fn)(const char *name, void *ctx), void *ctx)
+{
+    char dir[PATH_MAX_LEN];
+    path_join(user_home(), ".workspaces", dir, sizeof(dir));
+    struct vdir d;
+    struct vfs_dirent e;
+    if (vfs_opendir(dir, &d) != 0)
+        return;
+    while (vfs_readdir(&d, &e) == 0)
+        if (e.name[0] != '.')
+            fn(e.name, ctx);
+    vfs_closedir(&d);
+}
+
+static void list_one(const char *name, void *ctx)
+{
+    sh_printf(ctx, "%s\n", name);
+}
+
+struct to_close {
+    struct window *w[32];
+    int n;
+};
+
+static void close_window(struct window *w, void *ctx)
+{
+    struct to_close *c = ctx;
+    if (c->n < 32 && w->app && !w->owner && !(w->flags & (WIN_POPUP | WIN_DIALOG | WIN_OVERLAY)) &&
+        w->app->launch)
+        c->w[c->n++] = w;
+}
+
+COMMAND(workspace, NULL, "system", "workspace [list | save <name> | open <name> [--only] | delete <name>]",
+        "the windows of a project kept under a name and opened again together")
+{
+    const char *op = argc > 1 ? argv[1] : "list";
+    if (!strcmp(op, "list")) {
+        session_workspaces(list_one, sh);
+        return 0;
+    }
+    char name[64] = "", path[PATH_MAX_LEN];
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--only"))
+            continue;
+        if (name[0])
+            str_append(name, " ", sizeof(name));
+        str_append(name, argv[i], sizeof(name));
+    }
+    if (!workspace_path(name, path, sizeof(path)))
+        return command_usage(sh, command_find("workspace"));
+    if (!strcmp(op, "save")) {
+        struct collect c = {kmalloc(8192), 0, 8192};
+        if (!c.text)
+            return sh_error(sh, "workspace", "%s", err_str(E_NOMEM));
+        c.text[0] = 0;
+        wm_foreach(collect_window, &c);
+        int err = vfs_write_all(path, c.text, c.len);
+        kfree(c.text);
+        if (err)
+            return sh_error(sh, "workspace", "%s", err_str(err));
+        sh_printf(sh, "saved \"%s\"\n", name);
+    } else if (!strcmp(op, "open")) {
+        if (!vfs_exists(path))
+            return sh_error(sh, "workspace", "no workspace \"%s\"", name);
+        bool only = argc > 2 && !strcmp(argv[argc - 1], "--only");
+        if (only) {
+            struct to_close c = {.n = 0};
+            wm_foreach(close_window, &c);
+            for (int i = 0; i < c.n; i++)
+                if (wm_window_alive(c.w[i]))
+                    wm_close(c.w[i]);
+        }
+        sh_printf(sh, "opened %d windows\n", restore_file(path));
+    } else if (!strcmp(op, "delete")) {
+        return vfs_unlink(path) ? sh_error(sh, "workspace", "no workspace \"%s\"", name) : 0;
+    } else {
+        return command_usage(sh, command_find("workspace"));
+    }
+    return 0;
+}
+#endif

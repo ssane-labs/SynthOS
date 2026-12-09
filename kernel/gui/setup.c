@@ -27,7 +27,7 @@
    as \SYNTHOS\WINDOWS.CFG); kept here until the first start is done */
 #define FROM_WINDOWS "/home/.from-windows"
 #ifdef __x86_64__
-#define WINDOWS(s) ((s)->windows)
+#define WINDOWS(s) ((s)->windows && !(s)->win_edit)
 #else /* the 32-bit kernel has no room for it; Windows PCs run the 64-bit one */
 #define WINDOWS(s) false
 #endif
@@ -89,6 +89,7 @@ struct setup {
     const struct gui_look *thumbs_look;
     bool thumbs_dark;
     bool windows;     /* installed from Windows: languages and region come from there */
+    bool win_edit;    /* ... and the user chose to change them anyway */
     char tz_text[64]; /* the time zone Windows had, as shown */
     char win_langs[120];
     uint64_t opened; /* when the assistant opened: the greeting starts from Hello */
@@ -366,6 +367,11 @@ static void hello_page(struct ui *ui, struct setup *s)
         y += 18;
         ui_label(ui, (struct rect){r.x + 20, y, r.w - 40, 18}, "Taken from Windows", &font_small,
                  style.secondary, ALIGN_LEFT);
+        if (ui_button(ui, (struct rect){r.x + r.w - 20 - 90, y - 8, 90, 24}, "Change...")) {
+            s->win_edit = true;
+            go(s, SP_LANGUAGE);
+            return;
+        }
         struct rect g = ui_group(ui, r.x + 20, y + 22, r.w - 40, 2, 36);
         ui_group_label(ui, (struct rect){g.x, g.y, g.w, 36}, "Keyboard", s->win_langs, false);
         ui_group_label(ui, (struct rect){g.x, g.y + 36, g.w, 36}, "Time zone", s->tz_text, true);
@@ -823,6 +829,45 @@ static void carry_choices(const char *name)
         vfs_write_all(to, data, len);
         kfree(data);
     }
+#ifdef __x86_64__
+    /* what was made before the account existed (in the live system or in setup): files in the folders, the
+       browser profile and history, projects and tasks move over; nothing already in the new home is replaced
+     */
+    static const char *const moved[] = {".obscura", ".obscura-history", ".workspaces", ".tasks"};
+    for (size_t i = 0; i < ARRAY_SIZE(moved); i++) {
+        char from[PATH_MAX_LEN], to[PATH_MAX_LEN];
+        path_join("/home", moved[i], from, sizeof(from));
+        path_join(u->home, moved[i], to, sizeof(to));
+        if (vfs_exists(from) && !vfs_exists(to))
+            vfs_rename(from, to);
+    }
+    static const char *const folders[] = {"Desktop", "Documents", "Downloads", "Pictures", "Music",
+                                          "Videos",  "Movies",    "Notes",     "Mail",     "Calendar"};
+    char(*names)[NAME_MAX_LEN] = kmalloc(sizeof(*names) * 256);
+    for (size_t i = 0; names && i < ARRAY_SIZE(folders); i++) {
+        char from[PATH_MAX_LEN], to[PATH_MAX_LEN];
+        path_join("/home", folders[i], from, sizeof(from));
+        path_join(u->home, folders[i], to, sizeof(to));
+        struct vdir d;
+        if (vfs_opendir(from, &d) != 0)
+            continue;
+        int n = 0;
+        struct vfs_dirent e;
+        while (n < 256 && vfs_readdir(&d, &e) == 0)
+            if (strcmp(e.name, ".") && strcmp(e.name, ".."))
+                str_copy(names[n++], e.name, NAME_MAX_LEN);
+        vfs_closedir(&d);
+        vfs_mkdirs(to);
+        for (int k = 0; k < n; k++) {
+            char a[PATH_MAX_LEN], b[PATH_MAX_LEN];
+            path_join(from, names[k], a, sizeof(a));
+            path_join(to, names[k], b, sizeof(b));
+            if (!vfs_exists(b))
+                vfs_rename(a, b);
+        }
+    }
+    kfree(names);
+#endif
 }
 
 static bool finish(struct setup *s)

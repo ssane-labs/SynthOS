@@ -48,6 +48,15 @@ const struct store_app *store_app(int index);
 const struct store_app *store_find(const char *id);
 enum store_state store_state(const struct store_app *a);
 bool store_program(const struct store_app *a, char *out, size_t cap);
+/* a System Restore point named after what is about to be installed, when System Restore is there */
+#ifdef __x86_64__
+void store_restore_point(const char *what);
+#else
+static inline void store_restore_point(const char *what)
+{
+    (void)what;
+}
+#endif
 int store_install(const struct store_app *a, const struct store_ui *ui, char *msg, size_t cap);
 int store_remove(const struct store_app *a, char *uninstall, size_t ucap, char *msg, size_t cap);
 int store_refresh(const struct store_ui *ui, char *msg, size_t cap);

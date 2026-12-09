@@ -1,8 +1,11 @@
+#include <synth/command.h>
 #include <synth/fmt.h>
 #include <synth/heap.h>
 #include <synth/keys.h>
+#include <synth/module.h>
 #include <synth/path.h>
 #include <synth/picture.h>
+#include <synth/shell.h>
 #include <synth/string.h>
 #include <synth/vfs.h>
 
@@ -21,7 +24,7 @@ struct quicklook {
     char *text;
     size_t size;
     int pic_w, pic_h;
-    bool dir;
+    bool dir, doc; /* doc: the text of a document, wrapped */
 };
 
 static struct window *ql_win;
@@ -70,6 +73,11 @@ static void ql_frame(struct ui *ui, void *data)
         struct canvas clip = *ui->c;
         clip.clip = rect_intersect(ui->c->clip, rect_inset(body, 8));
         int y = body.y + 12;
+        if (q->doc) {
+            ui_wrap_text(&clip, (struct rect){body.x + 20, y, body.w - 40, body.h - 24}, &font_sans, q->text,
+                         style.text);
+            return;
+        }
         for (const char *p = q->text; *p && y < body.y + body.h - 8; y += font_mono.height + 2) {
             const char *nl = strchr(p, '\n');
             size_t n = nl ? (size_t)(nl - p) : strlen(p);
@@ -180,6 +188,17 @@ void quicklook_toggle(const char *path)
             }
             kfree(data);
         }
+#ifdef __x86_64__
+        const struct doctext_service *dt = q->text || !module_service ? NULL : module_service("doctext");
+        size_t len;
+        if (dt && (q->text = dt->plain(path, &len)) != NULL) {
+            if (len > QL_TEXT_MAX)
+                q->text[QL_TEXT_MAX] = 0;
+            q->doc = true;
+            W = MIN(760, maxw);
+            H = MIN(560, maxh + QL_HEAD);
+        }
+#endif
     }
     ql_win = wm_popup(s.x + (s.w - W) / 2, s.y + (s.h - H) / 2, W, H, &ql_ops, q, NULL);
     if (!ql_win) {
@@ -190,3 +209,17 @@ void quicklook_toggle(const char *path)
     }
     ql_win->radius = 22;
 }
+
+#ifdef __x86_64__
+COMMAND(ql, "qlmanage", "files", "ql <file>",
+        "Quick Look: show a picture, a text or a document without opening an app")
+{
+    char path[PATH_MAX_LEN];
+    if (argc != 2 || path_resolve(sh->cwd, argv[1], path, sizeof(path)) != 0)
+        return command_usage(sh, command_find("ql"));
+    if (!vfs_exists(path))
+        return sh_error(sh, "ql", "no such file: %s", argv[1]);
+    quicklook_toggle(path);
+    return 0;
+}
+#endif

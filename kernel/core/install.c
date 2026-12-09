@@ -539,7 +539,9 @@ static enum part_kind kind_from(const char *s)
     return PART_DATA;
 }
 
-COMMAND(part, "setup", "system", "part [<disk> [init gpt|mbr | add <MB> [efi|data|linux|synthos] [<name>] | del <n>] --yes]",
+COMMAND(part, "setup", "system",
+        "part [<disk> [init gpt|mbr | add <MB> [efi|data|linux|synthos] [<name>] | del <n> | resize <n> "
+        "<MB>] --yes]",
         "show and change partition tables")
 {
     bool yes = false;
@@ -595,6 +597,35 @@ COMMAND(part, "setup", "system", "part [<disk> [init gpt|mbr | add <MB> [efi|dat
             err = disk_map_remove(map, (int)(uint32_t)str_to_long(args[2], NULL, 10) - 1);
         kfree(map);
     }
+#ifdef __x86_64__
+    else if (!strcmp(args[1], "resize") && n >= 4) {
+        struct disk_map *map = kmalloc(sizeof(*map));
+        if (!map)
+            return sh_error(sh, "part", "out of memory");
+        err = disk_map_read(d, map);
+        int slot = (int)str_to_long(args[2], NULL, 10) - 1, k = 0;
+        while (k < map->count && (map->parts[k].kind == PART_FREE || map->parts[k].slot != slot))
+            k++;
+        char why[96] = "";
+        uint32_t max = 0;
+        if (!err)
+            err = k < map->count ? disk_map_resize(map, k, (uint32_t)str_to_long(args[3], NULL, 10) * 2048,
+                                                   &max, why, sizeof(why))
+                                 : E_NOENT;
+        kfree(map);
+        if (err && why[0])
+            return sh_error(sh, "part", "%s: %s (at most %u MB)", d->name, why, (unsigned)(max / 2048));
+        for (struct blockdev *b = block_list(); !err && b;
+             b = b->next) { /* back where it was, at the new size */
+            bool fat = b->parent == d && fat_detect(b), sfs = !fat && b->parent == d && sfs_detect(b);
+            char path[PATH_MAX_LEN];
+            ksnprintf(path, sizeof(path), "/mnt/%s", b->name);
+            bool made = (fat || sfs) && !vfs_exists(path) && vfs_mkdirs(path) == 0;
+            if ((fat || sfs) && vfs_mount(fat ? "fat" : "sfs", b->name, path) != 0 && made)
+                vfs_unlink(path);
+        }
+    }
+#endif
     if (err)
         return sh_error(sh, "part", "%s: %s", d->name, err_str(err));
     print_map(sh, d);
