@@ -936,12 +936,14 @@ static void pane_sound(struct page *p)
            "Hey Synth and the assistant record from the microphone chosen here.");
     section(p, "Focus");
     toggle_setting(p, "Do Not Disturb", "Banners stay hidden; they still land in Notification Center", "dnd");
+#ifdef __x86_64__
     static const char *const quiet_labels[] = {"Off", "22:00 to 7:00", "23:00 to 8:00", "21:00 to 6:30",
                                                "9:00 to 17:00"};
     static const char *const quiet_values[] = {"off", "22:00-07:00", "23:00-08:00", "21:00-06:30",
                                                "09:00-17:00"};
     popup(p, "Quiet hours", "Do Not Disturb by itself every day", "quiethours", quiet_labels, quiet_values,
           5);
+#endif
     end(p, "Control Center and the moon in the menu bar turn it on and off too.");
     section(p, "Notifications");
     info(p, "Banners", "Top right, for a few seconds");

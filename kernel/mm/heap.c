@@ -300,7 +300,11 @@ void heap_get_stats(struct heap_stats *out)
 }
 
 #define POOL_CHUNK_PAGES 256u
+#ifdef __x86_64__
 #define POOL_MAX_CHUNKS 2048
+#else /* 1 GiB of chunks: more than the 32-bit kernel heap can hold */
+#define POOL_MAX_CHUNKS 1024
+#endif
 
 struct page_chunk {
     uint8_t *base;
