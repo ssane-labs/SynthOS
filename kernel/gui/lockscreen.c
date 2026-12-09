@@ -198,10 +198,14 @@ static void glass_piece(struct canvas *c, struct rect r, int radius, int lift)
     glass_canvas(c, r, &look);
 }
 
-/* text a little shadowed, readable on any wallpaper */
+/* text in the one ink of the lock screen: navy on a light wallpaper, white a little shadowed on a dark one */
 static void label(struct canvas *c, struct rect r, const struct ui_font *f, const char *s, int a,
                   enum text_align al)
 {
+    if (light_wallpaper) {
+        gfx_text_box(c, r, f, s, ALPHA(NAVY, MIN(a, 255)), al);
+        return;
+    }
     gfx_text_box(c, (struct rect){r.x, r.y + 1, r.w, r.h}, f, s, ALPHA(0, a * 70 / 256), al);
     gfx_text_box(c, r, f, s, WHITE(a), al);
 }
@@ -210,10 +214,7 @@ static void label(struct canvas *c, struct rect r, const struct ui_font *f, cons
 static void inked(struct canvas *c, struct rect r, const struct ui_font *f, const char *s, int a,
                   enum text_align al)
 {
-    if (!light_wallpaper)
-        label(c, r, f, s, a, al);
-    else
-        gfx_text_box(c, r, f, s, ALPHA(NAVY, MIN(a, 255)), al);
+    label(c, r, f, s, a, al);
 }
 
 /* ---- the clock: its digits as glass. The text is drawn large into a mask whose distance field (two passes
@@ -399,13 +400,6 @@ static void draw_clock(struct canvas *c, struct lockscreen *l, int x, int top, i
         return;
     g->x = x - g->pad;
     g->y = top - g->pad + (256 - a) * 30 / 256;
-    /* the sparkle, top right of the hours */
-    struct sparkle k = {x + cap * 112 / 62, top + U(2), cap * 15 / 62};
-    struct rect kr = {k.cx - k.r - 1, k.cy - k.r - 1, k.r * 2 + 3, k.r * 2 + 3};
-    gfx_shape(c, (struct rect){kr.x + 2, kr.y + 3, kr.w, kr.h}, sparkle_cover, &k, ALPHA(0, a * 30 / 256));
-    gfx_shape(c, kr, sparkle_cover, &k, WHITE(a * 200 / 256));
-    k.r = k.r * 2 / 3;
-    gfx_shape(c, kr, sparkle_cover, &k, WHITE(a * 130 / 256));
     struct glass_look look;
     glass_look_for(&look, GLASS_DOCK, 0);
     look.pointer_light = 0;
@@ -611,7 +605,7 @@ static void status(struct ui *ui, struct lockscreen *l, int a)
         label(c, (struct rect){g.x + U(10), g.y, tw + 4, g.h}, fg, hello, a2, ALIGN_LEFT);
         struct sparkle k = {g.x + g.w - U(10) - st / 2, g.y + g.h / 2, st / 2};
         gfx_shape(c, (struct rect){k.cx - k.r - 1, k.cy - k.r - 1, k.r * 2 + 3, k.r * 2 + 3}, sparkle_cover,
-                  &k, WHITE(a2 * 230 / 256));
+                  &k, ALPHA(lock_ink(), a2 * 230 / 256));
     }
 }
 
@@ -869,8 +863,7 @@ static void middle(struct canvas *c, struct lockscreen *l, int W, int H)
         glass_piece(c, r, 16, 0);
         gfx_icon(c, r.x + 10, r.y + 8, (enum icon_id)notify_history_icon(i), 28);
         inked(c, (struct rect){r.x + 46, r.y + 4, r.w - 56, 18}, &font_bold, nt, ad, ALIGN_LEFT);
-        inked(c, (struct rect){r.x + 46, r.y + 22, r.w - 56, 18}, &font_small, nx, ad * 200 / 256,
-              ALIGN_LEFT);
+        inked(c, (struct rect){r.x + 46, r.y + 22, r.w - 56, 18}, &font_small, nx, ad, ALIGN_LEFT);
         ny += 50;
     }
     (void)H;

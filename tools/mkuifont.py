@@ -18,9 +18,9 @@ import lz4pack  # noqa: E402
 
 INTER = "/usr/share/fonts/opentype/inter/"
 DEJAVU = "/usr/share/fonts/truetype/dejavu/"
-# Nunito (SIL OFL, tools/fonts/Nunito-OFL.txt): the rounded heavy digits of the lock screen's clock; "@900" picks
-# the weight of the variable font
-NUNITO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "Nunito.ttf")
+# Outfit (SIL OFL, tools/fonts/Outfit-OFL.txt): the wide geometric, sporty digits of the lock screen's clock; "@700"
+# picks the weight of the variable font
+OUTFIT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "Outfit.ttf")
 
 SYMBOLS = ("−√⌫∞π•–—…←↑→↓↔✓✔✕✖×÷±≤≥≠°€№™©®▲▼◀▶■□●○★☆♪⌂☰⚙⌘⌥⇧⌃⏎⎋⇥›‹«»“”‘’·")
 TEXT = sorted(set(list(range(0x20, 0x7F)) + list(range(0xA0, 0x180)) + list(range(0x386, 0x3CF)) +
@@ -46,7 +46,7 @@ FONTS = [
      [ord(c) for c in "0123456789: "]),
     ("font_clock_serif", DEJAVU + "DejaVuSerif-Bold.ttf", DEJAVU + "DejaVuSerif-Bold.ttf", 92,
      [ord(c) for c in "0123456789: "]),
-    ("font_clock_round", NUNITO + "@800", DEJAVU + "DejaVuSans-Bold.ttf", 92,
+    ("font_clock_round", OUTFIT + "@700", DEJAVU + "DejaVuSans-Bold.ttf", 92,
      [ord(c) for c in "0123456789: "]),
     ("font_display", INTER + "InterDisplay-Light.otf", DEJAVU + "DejaVuSans.ttf", 46,
      [ord(c) for c in " 0123456789.,-+e×÷−=%()ErorCandivbyzIlpt:°AMP"]),

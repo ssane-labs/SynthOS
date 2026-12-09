@@ -465,16 +465,21 @@ static bool on_lock(void)
 #endif
 }
 
-/* a colour of a widget's text: on the lock screen every text has the one ink */
+/* a colour of a widget's text: every text of every widget has the one ink (the inspector's Color changes it)
+ */
 static uint32_t text_color(const struct widget *w, uint32_t col)
 {
-    return on_lock() ? widget_ink(w) : col;
+    (void)col;
+    return widget_ink(w);
 }
 
+/* the clock's own Color holds on the desktop; on the lock screen it has the one ink too */
 static uint32_t clock_color(const struct widget *w)
 {
     int i = CLAMP(widget_opt_int(w, "color", 0), 0, CLOCK_COLORS - 1);
-    return text_color(w, i == 0 ? widget_ink(w) : i == 3 ? style.accent : clock_colors[i]);
+    if (on_lock() || i == 0)
+        return widget_ink(w);
+    return i == 3 ? style.accent : clock_colors[i];
 }
 
 /* The time in the chosen face, drawn at the font's size and scaled to fill the box, so it suits any widget size. */

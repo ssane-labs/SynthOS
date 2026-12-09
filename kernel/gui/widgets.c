@@ -546,7 +546,7 @@ uint32_t widget_soft(const struct widget *w)
 {
 #ifdef __x86_64__
     if (lock_board)
-        return ALPHA(lock_ink(), 170);
+        return lock_ink(); /* the one ink on the lock screen, the soft lines too */
 #endif
     return ALPHA(widget_ink(w), 165);
 }
@@ -1059,21 +1059,109 @@ static void add_kind(int kind)
     gui_desktop_changed();
 }
 
+#ifdef __x86_64__
+/* the gallery as on a Mac: a heading, then a card for every kind with a live preview of the widget in it */
+#define TILE_W 176
+#define TILE_H 156
+#define GALLERY_COLS 5
+#define GALLERY_TOP 58
+#define PREVIEW_H 100
+#else
 #define TILE_W 92
 #define TILE_H 84
 #define GALLERY_COLS 6
+#define GALLERY_TOP 12
+#endif
 #define GALLERY_ROWS                                                                                         \
     ((WK_COUNT + GALLERY_COLS - 1) / GALLERY_COLS) /* every kind shows: a third row was cut off */
-#define GALLERY_H (GALLERY_ROWS * TILE_H + 24)
+#define GALLERY_H (GALLERY_ROWS * TILE_H + GALLERY_TOP + 12)
 #define DONE_W 88
 
 static int gallery_hover = -1;
 
 static struct rect tile_rect(int i)
 {
-    return (struct rect){16 + (i % GALLERY_COLS) * TILE_W, 12 + (i / GALLERY_COLS) * TILE_H, TILE_W - 6, TILE_H - 6};
+    return (struct rect){16 + (i % GALLERY_COLS) * TILE_W, GALLERY_TOP + (i / GALLERY_COLS) * TILE_H,
+                         TILE_W - 10, TILE_H - 10};
 }
 
+#ifdef __x86_64__
+static struct rect done_rect(struct window *w)
+{
+    return (struct rect){w->frame.w - DONE_W - 20, 14, DONE_W, 32};
+}
+
+static struct canvas previews[WK_COUNT];
+
+/* each kind drawn once at its own size, as a plain card, for the gallery to scale down */
+static void gallery_previews(void)
+{
+    bool was_lock = lock_board;
+    lock_board = false;
+    for (int i = 0; i < WK_COUNT; i++) {
+        if (previews[i].px)
+            continue;
+        static struct widget pw;
+        memset(&pw, 0, sizeof(pw));
+        pw.kind = i;
+        pw.cw = widget_kinds[i].cw;
+        pw.ch = widget_kinds[i].ch;
+        pw.size = pw.ch >= 4 ? WS_LARGE : pw.cw >= 4 ? WS_MEDIUM : WS_SMALL;
+        pw.style = ST_SOLID;
+        pw.shape = SH_ROUNDED;
+        widget_default_opt(&pw);
+        int W = pw.cw * CELL + (pw.cw - 1) * CELL_GAP, H = pw.ch * CELL + (pw.ch - 1) * CELL_GAP;
+        if (!canvas_alloc(&previews[i], W, H))
+            continue;
+        gfx_clear(&previews[i], (struct rect){0, 0, W, H}, 0);
+        pw.r = (struct rect){0, 0, W, H};
+        card(&previews[i], &pw, false);
+        widget_paint_kind(&previews[i], &pw, pw.r);
+        widget_free_kind(&pw);
+    }
+    lock_board = was_lock;
+}
+
+static void gallery_paint(struct window *w, struct canvas *c)
+{
+    gfx_clear(c, (struct rect){0, 0, c->w, c->h}, 0);
+    gfx_text_box(c, (struct rect){24, 12, 300, 26}, &font_title, "Widgets", style.text, ALIGN_LEFT);
+    gfx_text_box(c, (struct rect){24, 36, 420, 18}, &font_small, "Click a widget to add it to the desktop",
+                 ALPHA(style.text, 150), ALIGN_LEFT);
+    for (int i = 0; i < WK_COUNT; i++) {
+        struct rect t = tile_rect(i);
+        bool hot = gallery_hover == i;
+        gfx_round(c, t, 18, hot ? style.hover : ALPHA(style.dark ? 0xffffffffu : 0xff000000u, 10));
+        struct rect box = {t.x + 10, t.y + 10, t.w - 20, PREVIEW_H};
+        const struct canvas *pv = &previews[i];
+        if (pv->px) {
+            int pw = box.w, ph = pv->h * box.w / pv->w;
+            if (ph > box.h)
+                ph = box.h, pw = pv->w * box.h / pv->h;
+            struct rect d = {box.x + (box.w - pw) / 2, box.y + (box.h - ph) / 2, pw, ph};
+            gfx_drop_shadow(c, d, 12, 10, style.dark ? 80 : 36, 4);
+            gfx_scale_smooth(c, d, pv, 255);
+        } else {
+            gfx_symbol(c, box.x + box.w / 2 - 16, box.y + box.h / 2 - 16, widget_kinds[i].sym, 32,
+                       style.text);
+        }
+        if (hot) {
+            int bx = box.x + 4, by = box.y + 4;
+            gfx_circle(c, bx + 11, by + 11, 12, style.accent);
+            gfx_symbol(c, bx + 4, by + 4, SYM_PLUS, 14, style.accent_text);
+        }
+        char size[16];
+        ksnprintf(size, sizeof(size), "%d \xc3\x97 %d", widget_kinds[i].cw, widget_kinds[i].ch);
+        gfx_text_box(c, (struct rect){t.x, t.y + PREVIEW_H + 16, t.w, 18}, &font_bold, widget_kinds[i].title,
+                     style.text, ALIGN_CENTER);
+        gfx_text_box(c, (struct rect){t.x, t.y + PREVIEW_H + 34, t.w, 16}, &font_small, size,
+                     ALPHA(style.text, 140), ALIGN_CENTER);
+    }
+    struct rect d = done_rect(w);
+    gfx_round(c, d, 16, gallery_hover == 100 ? color_shade(style.accent, 24) : style.accent);
+    gfx_text_box(c, d, &font_bold, "Done", style.accent_text, ALIGN_CENTER);
+}
+#else
 static struct rect done_rect(struct window *w)
 {
     return (struct rect){w->frame.w - DONE_W - 18, (GALLERY_H - 36) / 2, DONE_W, 36};
@@ -1099,6 +1187,7 @@ static void gallery_paint(struct window *w, struct canvas *c)
     gfx_round(c, d, 18, gallery_hover == 100 ? color_shade(style.accent, 24) : style.accent);
     gfx_text_box(c, d, &font_bold, "Done", style.accent_text, ALIGN_CENTER);
 }
+#endif
 
 static int gallery_at(struct window *w, int x, int y)
 {
@@ -1161,10 +1250,16 @@ void widgets_edit(bool on_)
         return;
     }
     struct rect s = wm_screen_rect(0);
-    int w = GALLERY_COLS * TILE_W + 32 + DONE_W + 20;
     gallery_hover = -1;
     wm_close_popups();
+#ifdef __x86_64__
+    gallery_previews();
+    int w = GALLERY_COLS * TILE_W + 22, gy = MAX(s.y + 40, s.y + s.h - GALLERY_H - 96);
+    gallery = wm_popup(s.x + (s.w - w) / 2, gy, w, GALLERY_H, &gallery_ops, NULL, NULL);
+#else
+    int w = GALLERY_COLS * TILE_W + 32 + DONE_W + 20;
     gallery = wm_popup(s.x + 24, s.y + s.h - GALLERY_H - 110, w, GALLERY_H, &gallery_ops, NULL, NULL);
+#endif
     if (gallery) {
         gallery->radius = 28;
         gallery->flags |= WIN_PASSIVE;

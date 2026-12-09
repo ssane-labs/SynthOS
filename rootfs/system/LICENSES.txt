@@ -9,7 +9,7 @@ Component            Where in SynthOS                        License
 -------------------  --------------------------------------  -----------------------
 Inter (fonts)        desktop fonts (kernel/gui/uifont.c,     SIL Open Font License 1.1
                      /system/fonts/ui.lz), drawn from Inter
-Nunito (font)        the lock screen's clock digits          SIL Open Font License 1.1
+Outfit (font)        the lock screen's clock digits          SIL Open Font License 1.1
                      (/system/fonts/ui.lz)
 DejaVu (fonts)       /system/fonts/DejaVuSans.ttf (subset),  Bitstream Vera license,
                      the console font, the monospace font    DejaVu changes public domain
@@ -44,8 +44,8 @@ those of Windows and macOS; it is not made, approved or sold by those owners.
 
 
 ========================================================================
-Nunito
-Copyright 2014 The Nunito Project Authors (https://github.com/googlefonts/nunito)
+Outfit
+Copyright 2021 The Outfit Project Authors (https://github.com/Outfitio/Outfit-Fonts)
 Licensed under the SIL Open Font License, Version 1.1, the same terms as
 Inter's below.
 
