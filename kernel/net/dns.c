@@ -201,6 +201,9 @@ uint32_t net_dns_server(void)
         return dns_override;
     if (dns_chosen)
         return dns_chosen;
+    struct net_iface *up = net_primary();
+    if (up && up->dns)
+        return up->dns;
     for (int i = 0; i < net_interface_count(); i++)
         if (net_interface(i)->configured && net_interface(i)->dns)
             return net_interface(i)->dns;

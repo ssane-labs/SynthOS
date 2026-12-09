@@ -841,6 +841,16 @@ static void pane_network(struct page *p)
     }
     end(p, NULL);
 #ifdef __x86_64__
+    bool wired = false, wireless = false;
+    for (int i = 0; i < net_interface_count(); i++)
+        *(net_interface(i)->dev->wireless ? &wireless : &wired) = true;
+    if (wired && wireless) {
+        static const char *const labels[] = {"Automatic", "Ethernet", "Wi-Fi"};
+        static const char *const values[] = {"auto", "ethernet", "wifi"};
+        section(p, NULL);
+        choice(p, "Use for the internet", "When both are connected", "netuse", labels, values, 3, 260);
+        end(p, NULL);
+    }
     wifi_section(p);
 #endif
     vpn_section(p);

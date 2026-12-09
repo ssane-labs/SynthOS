@@ -73,6 +73,7 @@ void net_await_address(void);
 struct net_iface *net_interface(int index);
 struct net_iface *net_iface_of(struct netdev *dev);
 int net_interface_count(void);
+struct net_iface *net_primary(void); /* the one the internet goes through, or NULL */
 bool net_interface_addr(int index, uint32_t *ip, uint32_t *mask);
 bool net_enabled(void);
 int net_configure(struct net_iface *ifc, uint32_t ip, uint32_t mask, uint32_t gateway, uint32_t dns);
