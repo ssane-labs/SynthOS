@@ -2,6 +2,7 @@
 #include <synth/fmt.h>
 #include <synth/hal.h>
 #include <synth/heap.h>
+#include <synth/input.h>
 #include <synth/log.h>
 #include <synth/shell.h>
 #include <synth/string.h>
@@ -539,8 +540,11 @@ void net_poll(void)
 }
 
 /* Sleeps only when the network had nothing: a busy download is read back to back instead of in 2 ms steps. */
+/* Waiting for the network (a name, a connection, a TLS handshake) lets the desktop draw and take input in the
+   meantime, so a widget or a page that fetches something does not freeze the screen. */
 void net_wait(int ms)
 {
+    input_yield();
     if (!poll_frames() && ms > 0 && !loop_count)
         hal_sleep_ms((uint32_t)MIN(ms, 2));
 }
