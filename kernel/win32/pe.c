@@ -51,19 +51,26 @@ static const char *builtin_alias(const char *name)
         return "kernel32.dll";
     if (str_starts(name, "msvcr") || str_starts(name, "vcruntime") || strcmp(name, "crtdll.dll") == 0)
         return "msvcrt.dll";
-    static const char *const sets[][2] = {{"api-ms-win-shcore-", "shcore.dll"},
-                                          {"api-ms-win-downlevel-shell32-", "shell32.dll"},
-                                          {"api-ms-win-downlevel-shlwapi-", "shlwapi.dll"},
-                                          {"api-ms-win-downlevel-user32-", "user32.dll"},
-                                          {"api-ms-win-downlevel-advapi32-", "advapi32.dll"},
-                                          {"api-ms-win-security-", "advapi32.dll"},
-                                          {"api-ms-win-power-", "powrprof.dll"},
-                                          {"api-ms-win-appmodel-", "kernel32.dll"},
-                                          {"combase.dll", "ole32.dll"},
-                                          {"api-ms-win-core-com-", "ole32.dll"},
-                                          {"psapi.dll", "kernel32.dll"},
-                                          {"msftedit.dll", "riched20.dll"},
-                                          {"riched32.dll", "riched20.dll"}};
+    static const char *const sets[][2] = {
+        {"api-ms-win-shcore-", "shcore.dll"},
+        {"api-ms-win-downlevel-shell32-", "shell32.dll"},
+        {"api-ms-win-downlevel-shlwapi-", "shlwapi.dll"},
+        {"api-ms-win-downlevel-user32-", "user32.dll"},
+        {"api-ms-win-downlevel-advapi32-", "advapi32.dll"},
+        {"api-ms-win-security-", "advapi32.dll"},
+        {"api-ms-win-power-", "powrprof.dll"},
+        {"api-ms-win-appmodel-", "kernel32.dll"},
+        {"combase.dll", "ole32.dll"},
+        {"api-ms-win-core-com-", "ole32.dll"},
+        {"psapi.dll", "kernel32.dll"},
+        {"msftedit.dll", "riched20.dll"},
+        {"riched32.dll", "riched20.dll"},
+#ifdef __x86_64__
+        {"shfolder.dll", "shell32.dll"},
+        {"cryptbase.dll", "advapi32.dll"},
+        {"clbcatq.dll", "ole32.dll"},
+#endif
+    };
     for (size_t i = 0; i < ARRAY_SIZE(sets); i++)
         if (str_starts(name, sets[i][0]))
             return sets[i][1];

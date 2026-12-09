@@ -498,6 +498,11 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
       found` (лишняя «W»: искать, где имя дополняется суффиксом), «Failed to add firewall exception», «Failed to set
       privileges for Steam service», «/install service install failed», `LoadLibrary(...\Steam\crashhandler.dll)
       failed with 126`, а также 126 для APPHELP, CRYPTBASE, CLBCATQ, SHFOLDER. Довести Steam до входа и запуска игр.
+      Частично (09.12): `CreateMutexWW` просит сам Steam (в Windows такой функции тоже нет, он проверяет запасной
+      вариант) — безвредно. SHFOLDER, CRYPTBASE, CLBCATQ теперь загружаются (это shell32, advapi32, ole32);
+      QueryServiceObjectSecurity/SetServiceObjectSecurity работают (права службы Steam). «Firewall exception»
+      безвредно: входящие соединения у нас не блокируются. Нет: crashhandler.dll (126 — не найдена зависимость,
+      нужен журнал с именем), вход и игры (интерфейс Steam — Chromium/CEF, GAPS 67).
     - [x] 41.7. Журнал засыпан строками `acpi: \_SB_.PCI0.GP17.VGA_.LCD_._BCM failed: unknown name AFN7` (каждые
       15 мс): поддержать AFN7 в AML или перестать вызывать _BCM после первой ошибки. Проверить, работает ли яркость.
       Сделано (PR 12): после первой ошибки _BCM больше не вызывается, строка в журнале одна.
