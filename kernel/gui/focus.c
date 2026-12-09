@@ -59,6 +59,7 @@ void focus_start(int minutes, const char *block)
     chrome_changed();
 }
 
+#ifdef __x86_64__ /* the 32-bit kernel has no room for it */
 /* Quiet hours: Do Not Disturb turns itself on at the start of the window every day and off at its end (only
    when it was the schedule that turned it on) */
 static int quiet_from = -1, quiet_to = -1; /* minutes of the day */
@@ -126,16 +127,19 @@ static const struct setting s_quiet = {"quiethours", "off|HH:MM-HH:MM",
                                        "Do Not Disturb by itself every day between these times", get_quiet,
                                        set_quiet};
 SETTING(s_quiet);
+#endif
 
 void focus_tick(void)
 {
     if (focus_end && time_now() >= focus_end)
         focus_stop(true);
+#ifdef __x86_64__
     static uint32_t checked;
     if (time_now() != checked) {
         checked = time_now();
         quiet_tick();
     }
+#endif
 }
 
 /* true when the app has to wait for the end of the session */
