@@ -834,6 +834,9 @@ struct photos {
     uint64_t last_move;
     bool fit;
     int pan_x, pan_y;
+    /* zooming toward a point: the spot under the pointer stays under it while the zoom moves */
+    bool anchored;
+    int anchor_x, anchor_y, anchor_pan_x, anchor_pan_y, anchor_zoom;
     bool panning;
     int drag_x, drag_y;
     uint64_t tick;
@@ -1443,10 +1446,37 @@ static void picked(void *ctx, const char *value)
 
 static void zoom_to(struct photos *ph, int z)
 {
+    ph->anchored = false;
     ph->zoom.target = CLAMP(z, 256, 8192);
     if (ph->zoom.target == 1024) {
         ph->pan_x = ph->pan_y = 0;
     }
+}
+
+/* x, y: the point to zoom toward, from the middle of the view */
+static void zoom_at(struct photos *ph, int z, int x, int y)
+{
+    zoom_to(ph, z);
+    if (ph->zoom.target == 1024)
+        return;
+    ph->anchored = true;
+    ph->anchor_x = x;
+    ph->anchor_y = y;
+    ph->anchor_pan_x = ph->pan_x;
+    ph->anchor_pan_y = ph->pan_y;
+    ph->anchor_zoom = MAX(ph->zoom.pos, 1);
+}
+
+static void follow_anchor(struct photos *ph)
+{
+    if (!ph->anchored)
+        return;
+    ph->pan_x =
+        ph->anchor_x + (int)((int64_t)(ph->anchor_pan_x - ph->anchor_x) * ph->zoom.pos / ph->anchor_zoom);
+    ph->pan_y =
+        ph->anchor_y + (int)((int64_t)(ph->anchor_pan_y - ph->anchor_y) * ph->zoom.pos / ph->anchor_zoom);
+    if (!spring_busy(&ph->zoom))
+        ph->anchored = false;
 }
 
 /* the picture a command is about: the one shown, or the one selected in the grid */
@@ -1895,7 +1925,10 @@ static void event(struct window *w, struct gui_event *e)
         break;
     }
     case EV_WHEEL:
-        if (inside)
+        if (inside && !ph->grid && ph->pic.px)
+            zoom_at(ph, e->wheel < 0 ? ph->zoom.target * 5 / 4 : ph->zoom.target * 4 / 5, ex - v.w / 2,
+                    ey - v.h / 2);
+        else if (inside)
             command(w, ph, e->wheel < 0 ? CMD_ZOOM_IN : CMD_ZOOM_OUT);
         break;
     case EV_MOUSE_DOWN:
@@ -1910,7 +1943,10 @@ static void event(struct window *w, struct gui_event *e)
                 if (rect_contains(bar_button(b, i), ex, ey))
                     command(w, ph, bar_cmds[i]);
         } else if (e->button == BUTTON_LEFT && e->clicks >= 2) {
-            command(w, ph, ph->zoom.target == 1024 ? CMD_ACTUAL : CMD_FIT);
+            if (ph->zoom.target == 1024)
+                zoom_at(ph, 2048, ex - v.w / 2, ey - v.h / 2);
+            else
+                command(w, ph, CMD_FIT);
         } else if (e->button == BUTTON_LEFT) {
             ph->panning = true;
             ph->drag_x = ex;
@@ -1923,6 +1959,7 @@ static void event(struct window *w, struct gui_event *e)
     case EV_MOUSE_MOVE:
         ph->last_move = hal_ticks_ms();
         if (ph->panning && ph->zoom.target > 1024) {
+            ph->anchored = false;
             ph->pan_x += ex - ph->drag_x;
             ph->pan_y += ey - ph->drag_y;
             wm_invalidate(w);
@@ -1936,6 +1973,7 @@ static void event(struct window *w, struct gui_event *e)
         int dt = (int)MIN(now - ph->tick, 64u);
         ph->tick = now;
         bool busy = spring_step(&ph->zoom, 360, 34, dt);
+        follow_anchor(ph);
         busy |= spring_step(&ph->slide, 260, 30, dt);
         busy |= spring_step(&ph->fade, 300, 40, dt);
         bool over = rect_contains(bar_rect(v.w, v.h, 1024), ph->drag_x, ph->drag_y);
