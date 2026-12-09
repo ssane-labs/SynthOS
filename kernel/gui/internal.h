@@ -155,6 +155,7 @@ void wm_cycle(void);
 void wm_timers(void);
 void wm_close_popups(void);
 int wm_timer_wait(int cap);
+bool gui_keys_windows(void);
 void wm_close_popups_except(struct window *keep);
 struct window *wm_top_popup(void);
 void wm_damage_all(void);

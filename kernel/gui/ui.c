@@ -1072,6 +1072,42 @@ static bool menu_on_separator(struct menu *m, int y)
     return false;
 }
 
+/* A menu's shortcut as the key set in use writes it: "⇧⌘5" stays as is for macOS, and with only the Windows
+   shortcuts on it reads "Ctrl+Shift+5", as the Command key's letters reach the apps with Ctrl there. */
+static const char *shortcut_text(const char *s, char *buf, size_t cap)
+{
+#ifndef __x86_64__ /* no room below 3.5 MiB in the 32-bit kernel */
+    UNUSED(buf);
+    UNUSED(cap);
+    return s;
+#else
+    if (!s || !gui_keys_windows())
+        return s;
+    static const struct {
+        const char *glyph, *name;
+    } mods[] = {{"\u2303", "Ctrl+"}, {"\u2325", "Alt+"}, {"\u21e7", "Shift+"}, {"\u2318", "Ctrl+"}};
+    char pre[32] = "";
+    const char *p = s;
+    for (bool more = true; more;) {
+        more = false;
+        for (size_t i = 0; i < ARRAY_SIZE(mods); i++) {
+            size_t n = strlen(mods[i].glyph);
+            if (!strncmp(p, mods[i].glyph, n)) {
+                if (!strstr(pre, mods[i].name))
+                    str_append(pre, mods[i].name, sizeof(pre));
+                p += n;
+                more = true;
+            }
+        }
+    }
+    if (p == s)
+        return s;
+    str_copy(buf, pre, cap);
+    str_append(buf, p, cap);
+    return buf;
+#endif
+}
+
 static void menu_paint(struct window *w, struct canvas *c)
 {
     struct menu *m = w->data;
@@ -1098,8 +1134,10 @@ static void menu_paint(struct window *w, struct canvas *c)
         int push = i == m->hover ? 2 : 0;
         gfx_text_box(c, (struct rect){row.x + 12 + push, row.y, row.w - 24, row.h}, &font_sans, m->items[i].label, ink,
                      ALIGN_LEFT);
+        char keys[40];
         if (m->items[i].shortcut)
-            gfx_text_box(c, (struct rect){row.x + 12, row.y, row.w - 24, row.h}, &font_sans, m->items[i].shortcut,
+            gfx_text_box(c, (struct rect){row.x + 12, row.y, row.w - 24, row.h}, &font_sans,
+                         shortcut_text(m->items[i].shortcut, keys, sizeof(keys)),
                          hot ? ALPHA(style.accent_text, 200) : style.tertiary, ALIGN_RIGHT);
     }
 }
@@ -1191,8 +1229,9 @@ struct window *ui_menu_items(struct window *owner, int x, int y, const struct me
     int width = 200, height = 2 * MENU_PAD;
     for (int i = 0; i < m->count; i++) {
         int w = gfx_text_width(&font_sans, items[i].label) + 40;
+        char keys[40];
         if (items[i].shortcut)
-            w += gfx_text_width(&font_sans, items[i].shortcut) + 30;
+            w += gfx_text_width(&font_sans, shortcut_text(items[i].shortcut, keys, sizeof(keys))) + 30;
         width = MAX(width, w);
         height += items[i].label[0] ? MENU_ITEM_H : MENU_SEP_H;
     }

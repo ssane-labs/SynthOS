@@ -1791,6 +1791,11 @@ static int key_set = KEYS_BOTH;
 static void narrator_toggle(void);
 static void zoom_step(int step);
 
+bool gui_keys_windows(void)
+{
+    return key_set == KEYS_WINDOWS;
+}
+
 static bool windows_keys(void)
 {
     return key_set != KEYS_MAC;
