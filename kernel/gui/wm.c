@@ -3274,6 +3274,16 @@ void wm_animate_ghosts(void)
         wm_animate();
 }
 
+/* milliseconds until the next window timer is due (at most cap) */
+int wm_timer_wait(int cap)
+{
+    uint64_t now = hal_ticks_ms();
+    for (struct window *w = bottom; w; w = w->above)
+        if (w->timer_ms)
+            cap = MIN(cap, w->next_timer <= now ? 0 : (int)MIN(w->next_timer - now, (uint64_t)cap));
+    return cap;
+}
+
 void wm_timers(void)
 {
     if (ghosts || screen_count)
@@ -3282,7 +3292,11 @@ void wm_timers(void)
     for (struct window *w = bottom; w;) {
         struct window *next = w->above;
         if (w->timer_ms && now >= w->next_timer) {
-            w->next_timer = now + w->timer_ms;
+            /* on a steady beat: a 16 ms timer gives 60 frames a second, not one every 16 ms plus the wait for
+             * it */
+            w->next_timer += (uint64_t)w->timer_ms;
+            if (w->next_timer <= now || w->next_timer > now + (uint64_t)w->timer_ms)
+                w->next_timer = now + (uint64_t)w->timer_ms;
             send(w, &(struct gui_event){.type = EV_TIMER});
         }
         w = next;

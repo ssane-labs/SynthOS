@@ -2523,7 +2523,7 @@ static void pump_turn(void *arg)
        wait up to 8 ms. */
     static uint64_t due3;
     uint64_t done = hal_ticks_ms();
-    int nap = timeout_ms > 0 ? MIN(timeout_ms, 8) : 8;
+    int nap = wm_timer_wait(timeout_ms > 0 ? MIN(timeout_ms, 8) : 8);
     if (wm_animating()) {
         uint64_t now3 = done * 3;
         due3 += power_low() ? 100 : 50;
