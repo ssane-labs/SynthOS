@@ -93,11 +93,14 @@ struct place {
     enum symbol_id sym;
 };
 
+/* Applications: where the App Store puts what it installs, not /apps (the system's own programs and
+ * libraries) */
+#define APPS_DIR "/home/apps"
 static char fav_paths[5][PATH_MAX_LEN];
 static struct place favorites[6] = {
-    {"Home", fav_paths[0], SYM_HOME},          {"Desktop", fav_paths[1], SYM_DESKTOP},
-    {"Documents", fav_paths[2], SYM_DOC},      {"Downloads", fav_paths[3], SYM_DOWNLOAD},
-    {"Pictures", fav_paths[4], SYM_PHOTO},     {"Applications", "/apps", SYM_APPS},
+    {"Home", fav_paths[0], SYM_HOME},      {"Desktop", fav_paths[1], SYM_DESKTOP},
+    {"Documents", fav_paths[2], SYM_DOC},  {"Downloads", fav_paths[3], SYM_DOWNLOAD},
+    {"Pictures", fav_paths[4], SYM_PHOTO}, {"Applications", APPS_DIR, SYM_APPS},
 };
 
 static void update_favorites(void)
@@ -343,6 +346,8 @@ static const char *display_name(const char *path)
 static void navigate(struct window *w, struct files *f, const char *path, bool remember)
 {
     char resolved[PATH_MAX_LEN];
+    if (!strcmp(path, APPS_DIR))
+        vfs_mkdirs(APPS_DIR);
     int err = is_pc(path)                   ? (str_copy(resolved, THIS_PC, sizeof(resolved)), 0)
               : (path[0] && path[1] == ':') ? winpath_to_vfs(f->path, path, resolved, sizeof(resolved))
                                             : path_resolve(f->path, path, resolved, sizeof(resolved));
@@ -735,7 +740,9 @@ static void command(struct window *w, struct files *f, int cmd)
     case CMD_GO_DESKTOP: update_favorites(); navigate(w, f, fav_paths[1], true); break;
     case CMD_GO_DOCS: update_favorites(); navigate(w, f, fav_paths[2], true); break;
     case CMD_GO_DOWNLOADS: update_favorites(); navigate(w, f, fav_paths[3], true); break;
-    case CMD_GO_APPS: navigate(w, f, "/apps", true); break;
+    case CMD_GO_APPS:
+        navigate(w, f, APPS_DIR, true);
+        break;
     case CMD_GO_COMPUTER: navigate(w, f, "/", true); break;
     case CMD_GO_TO: ui_prompt(w, "Go to Folder", "Type a path, for example C:\\Windows or /home:", f->path, go_to); break;
     case CMD_ICONS: f->icons = true; break;
