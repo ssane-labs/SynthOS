@@ -5,7 +5,12 @@
 
 #define NET_MTU 1500
 #define NET_FRAME 1514
+#ifdef __x86_64__
+/* Windows programs (browsers, Steam) keep dozens of connections; a full table cut everyone off the network */
+#define NET_MAX_SOCKETS 160
+#else
 #define NET_MAX_SOCKETS 32
+#endif
 #define NET_MAX_IFACES 4
 
 struct netdev {

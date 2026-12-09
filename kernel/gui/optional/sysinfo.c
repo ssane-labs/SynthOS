@@ -3,6 +3,7 @@
 #include <synth/hal.h>
 #include <synth/input.h>
 #include <synth/module.h>
+#include <synth/net.h>
 #include <synth/vfs.h>
 
 #include "systool.h"
@@ -338,6 +339,17 @@ COMMAND(diagnose, "slow", "system", "diagnose",
     else
         finding(sh, 0, "Startup", "%d item%s start%s at login.", starting, starting == 1 ? "" : "s",
                 starting == 1 ? "s" : "");
+
+    struct net_socket_info *socks = kmalloc(sizeof(*socks) * NET_MAX_SOCKETS);
+    int open_socks = socks ? net_sockets(socks, NET_MAX_SOCKETS) : 0;
+    kfree(socks);
+    if (open_socks >= NET_MAX_SOCKETS * 3 / 4)
+        finding(sh, 2, "Network",
+                "%d of %d connections are taken; new ones fail. Quit the program holding them "
+                "('netstat' shows them).",
+                open_socks, NET_MAX_SOCKETS);
+    else
+        finding(sh, 0, "Network", "%d of %d connections in use.", open_socks, NET_MAX_SOCKETS);
 
     uint32_t slow, lag = input_lag_take(&slow);
     if (lag >= 500 || slow > 10)

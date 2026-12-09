@@ -320,6 +320,18 @@ static UINT WINAPI socket(int family, int type, int protocol)
         w32_set_error(WSAEPROTONOSUPPORT);
         return INVALID_SOCKET;
     }
+#ifdef __x86_64__
+    /* one program may not take the whole table: a hung or leaking one would cut every other off the network
+     */
+    int mine = 0;
+    for (int i = 0; i < NET_MAX_SOCKETS; i++)
+        mine += socks[i].used;
+    if (mine >= NET_MAX_SOCKETS * 3 / 4) {
+        klog("winsock: %s holds %d sockets, refusing more", w32->main ? w32->main->name : "program", mine);
+        w32_set_error(WSAEMFILE);
+        return INVALID_SOCKET;
+    }
+#endif
     int id = net_socket(type == SOCK_STREAM ? NET_TCP : NET_UDP);
     if (id < 0) {
         fail(id);
