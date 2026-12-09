@@ -823,6 +823,45 @@ static void carry_choices(const char *name)
         vfs_write_all(to, data, len);
         kfree(data);
     }
+#ifdef __x86_64__
+    /* what was made before the account existed (in the live system or in setup): files in the folders, the
+       browser profile and history, projects and tasks move over; nothing already in the new home is replaced
+     */
+    static const char *const moved[] = {".obscura", ".obscura-history", ".workspaces", ".tasks"};
+    for (size_t i = 0; i < ARRAY_SIZE(moved); i++) {
+        char from[PATH_MAX_LEN], to[PATH_MAX_LEN];
+        path_join("/home", moved[i], from, sizeof(from));
+        path_join(u->home, moved[i], to, sizeof(to));
+        if (vfs_exists(from) && !vfs_exists(to))
+            vfs_rename(from, to);
+    }
+    static const char *const folders[] = {"Desktop", "Documents", "Downloads", "Pictures", "Music",
+                                          "Videos",  "Movies",    "Notes",     "Mail",     "Calendar"};
+    char(*names)[NAME_MAX_LEN] = kmalloc(sizeof(*names) * 256);
+    for (size_t i = 0; names && i < ARRAY_SIZE(folders); i++) {
+        char from[PATH_MAX_LEN], to[PATH_MAX_LEN];
+        path_join("/home", folders[i], from, sizeof(from));
+        path_join(u->home, folders[i], to, sizeof(to));
+        struct vdir d;
+        if (vfs_opendir(from, &d) != 0)
+            continue;
+        int n = 0;
+        struct vfs_dirent e;
+        while (n < 256 && vfs_readdir(&d, &e) == 0)
+            if (strcmp(e.name, ".") && strcmp(e.name, ".."))
+                str_copy(names[n++], e.name, NAME_MAX_LEN);
+        vfs_closedir(&d);
+        vfs_mkdirs(to);
+        for (int k = 0; k < n; k++) {
+            char a[PATH_MAX_LEN], b[PATH_MAX_LEN];
+            path_join(from, names[k], a, sizeof(a));
+            path_join(to, names[k], b, sizeof(b));
+            if (!vfs_exists(b))
+                vfs_rename(a, b);
+        }
+    }
+    kfree(names);
+#endif
 }
 
 static bool finish(struct setup *s)
