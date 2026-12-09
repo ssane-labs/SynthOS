@@ -1167,10 +1167,35 @@ static void cal_destroy(struct window *w)
 
 static const struct window_ops cal_ops = {cal_paint, cal_event, NULL, cal_destroy};
 
+/* arg: a day to show, "YYYY-MM-DD" (the calendar in Notification Center), or none for today */
+static bool parse_day(const char *arg, int *y, int *m, int *d)
+{
+    if (!arg || strlen(arg) < 10 || arg[4] != '-' || arg[7] != '-')
+        return false;
+    int v[3] = {0, 0, 0}, at[3] = {0, 5, 8}, len[3] = {4, 2, 2};
+    for (int k = 0; k < 3; k++)
+        for (int i = 0; i < len[k]; i++) {
+            char c = arg[at[k] + i];
+            if (c < '0' || c > '9')
+                return false;
+            v[k] = v[k] * 10 + c - '0';
+        }
+    if (v[1] < 1 || v[1] > 12 || v[2] < 1 || v[2] > 31)
+        return false;
+    *y = v[0], *m = v[1], *d = v[2];
+    return true;
+}
+
 static void launch(const char *arg)
 {
-    UNUSED(arg);
+    int y, m, d;
+    bool day = parse_day(arg, &y, &m, &d);
     if (cal_win && wm_window_alive(cal_win)) {
+        if (day) {
+            struct calwin *s = cal_win->data;
+            s->year = y, s->month = m, s->day = d;
+            wm_invalidate(cal_win);
+        }
         wm_show(cal_win);
         return;
     }
@@ -1180,6 +1205,8 @@ static void launch(const char *arg)
     struct rtc_time t;
     time_local(&t);
     s->year = t.year, s->month = t.month, s->day = t.day;
+    if (day)
+        s->year = y, s->month = m, s->day = d;
     if (!dav_loaded)
         dav_load();
     load_events();

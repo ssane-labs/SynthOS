@@ -278,6 +278,7 @@ const char *panel_day_name(int i);
 const char *panel_month_name(int i);
 void calendar_toggle(int right, int y);
 void calendar_draw(struct canvas *c, struct rect at);
+bool calendar_click(struct rect at, int x, int y);
 void notify_record(const char *title, const char *text);
 int notify_icon_for(const char *title);
 int notify_history_icon(int i);
