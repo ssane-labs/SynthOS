@@ -441,7 +441,7 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
       отбрасываются), кириллица без учёта регистра, «ё» = «е», и слова той же смысловой группы (счёт = квитанция =
       invoice = bill, фото = снимок = picture, отпуск = vacation…). Spotlight и `mdfind`. Проверено в QEMU:
       «invoices» находит «bill», «vacation photo» — «holiday pictures». Поиск по содержимому фото — нет.
-    - [ ] И13. Мастер переноса с Windows (`foreign.c`, `installed.c`).
+    - [x] И13. Мастер переноса с Windows (`foreign.c`, `installed.c`). Сделано: модуль «Migration Assistant» и команда `migrate` находят `/mnt/*/Users/<имя>`, по частям копируют Desktop/Documents/Downloads/Pictures/Music/Videos (существующие файлы не трогают, desktop.ini и Thumbs.db пропускают), закладки Chrome/Edge превращают в `Documents/Bookmarks from Windows.html` для импорта в Obscura, обои Windows ставят обоями.
     - [ ] И15. Проверка совместимости с USB до установки (`sysinfo`, `devices`).
     - [ ] И18. Снимок перед установкой программы (`restore.c`, `pkg.c`).
     - [ ] И5. Таймлайн дня (`timeline.c`).
