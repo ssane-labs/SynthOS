@@ -120,7 +120,37 @@ static bool use_hda(int rate)
 
 /* sound goes to a USB audio device while one is plugged in, else to the built-in one */
 static bool usb_out, usb_in;
-static int open_rate = 44100, input_choice = HAL_INPUT_AUTO;
+static int open_rate = 44100, input_choice = HAL_INPUT_AUTO, output_choice = HAL_INPUT_AUTO;
+
+/* the speakers: automatic (a USB device while plugged in), the built-in sound, or the USB device */
+static bool play_usb(void)
+{
+    return output_choice != HAL_INPUT_BUILTIN && usbaudio_present();
+}
+
+#ifdef __x86_64__
+void hal_audio_output_select(int output)
+{
+    output_choice = output;
+}
+
+int hal_audio_output_selected(void)
+{
+    return output_choice;
+}
+
+bool hal_audio_output_present(int output, const char **name)
+{
+    bool ok = output == HAL_INPUT_USB ? usbaudio_present()
+                                      : use_hda(44100) || (ac.probed ? ac.ready : probe(44100));
+    if (name)
+        *name = !ok                       ? NULL
+                : output == HAL_INPUT_USB ? usbaudio_name()
+                : use_hda(44100)          ? hda_name()
+                                          : "Intel AC'97";
+    return ok;
+}
+#endif
 
 static int builtin_open(int rate);
 
@@ -128,7 +158,7 @@ int hal_audio_open(int rate)
 {
     open_rate = rate;
     usb_out = false;
-    if (usbaudio_present()) {
+    if (play_usb()) {
         int got = usbaudio_open(rate);
         if (got > 0) {
             usb_out = true;
@@ -141,7 +171,7 @@ int hal_audio_open(int rate)
 /* the USB device went away while playing: carry on with the built-in one */
 static bool on_usb(void)
 {
-    if (usb_out && !usbaudio_present()) {
+    if (usb_out && !play_usb()) {
         usb_out = false;
         builtin_open(open_rate);
     }
@@ -317,7 +347,7 @@ void hal_audio_record_close(void)
 
 const char *hal_audio_name(void)
 {
-    if (usbaudio_present())
+    if (play_usb())
         return usbaudio_name();
     if (use_hda(44100))
         return hda_name();

@@ -893,13 +893,28 @@ static void pane_sound(struct page *p)
     if (slider(p, "Output volume", NULL, &v, 0, 100, NULL, NULL))
         apply_number("volume", v);
     toggle_setting(p, "Mute", NULL, "mute");
-    const char *dev = hal_audio_name();
-    info(p, "Output device", dev && *dev ? dev : "Built-in sound");
-    end(p, "Sound plays through a USB headset or speaker while one is plugged in, else through Intel HD Audio or "
-           "AC'97.");
-    section(p, "Input");
     static const char *const in_labels[] = {"Automatic", "Built-in", "USB"};
     static const char *const in_values[] = {"auto", "builtin", "usb"};
+#ifdef __x86_64__
+    choice(p, "Play sound through", NULL, "audioout", in_labels, in_values, 3, 260);
+    const char *out_builtin = NULL, *out_usb = NULL;
+    bool has_out_builtin = hal_audio_output_present(HAL_INPUT_BUILTIN, &out_builtin);
+    bool has_out_usb = hal_audio_output_present(HAL_INPUT_USB, &out_usb);
+    info(p, "Built-in speakers",
+         has_out_builtin ? (out_builtin && *out_builtin ? out_builtin : "Ready") : "None found");
+    info(p, "USB speakers or headset",
+         has_out_usb ? (out_usb && *out_usb ? out_usb : "Ready") : "None plugged in");
+    const char *dev = hal_audio_name();
+    info(p, "Playing through", dev && *dev ? dev : "Nothing");
+    end(p, "Automatic plays through a USB headset or speaker while one is plugged in, else through Intel HD "
+           "Audio or "
+           "AC'97. The change takes effect when sound next starts.");
+#else
+    const char *dev = hal_audio_name();
+    info(p, "Output device", dev && *dev ? dev : "Built-in sound");
+    end(p, NULL);
+#endif
+    section(p, "Input");
     choice(p, "Microphone", NULL, "micinput", in_labels, in_values, 3, 260);
     const char *builtin = NULL, *usb = NULL;
     bool has_builtin = hal_audio_input_present(HAL_INPUT_BUILTIN, &builtin);
