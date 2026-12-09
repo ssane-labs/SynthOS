@@ -18,6 +18,9 @@ import lz4pack  # noqa: E402
 
 INTER = "/usr/share/fonts/opentype/inter/"
 DEJAVU = "/usr/share/fonts/truetype/dejavu/"
+# Outfit (SIL OFL, tools/fonts/Outfit-OFL.txt): the wide geometric, sporty digits of the lock screen's clock; "@700"
+# picks the weight of the variable font
+OUTFIT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "Outfit.ttf")
 
 SYMBOLS = ("−√⌫∞π•–—…←↑→↓↔✓✔✕✖×÷±≤≥≠°€№™©®▲▼◀▶■□●○★☆♪⌂☰⚙⌘⌥⇧⌃⏎⎋⇥›‹«»“”‘’·")
 TEXT = sorted(set(list(range(0x20, 0x7F)) + list(range(0xA0, 0x180)) + list(range(0x386, 0x3CF)) +
@@ -43,13 +46,15 @@ FONTS = [
      [ord(c) for c in "0123456789: "]),
     ("font_clock_serif", DEJAVU + "DejaVuSerif-Bold.ttf", DEJAVU + "DejaVuSerif-Bold.ttf", 92,
      [ord(c) for c in "0123456789: "]),
+    ("font_clock_round", OUTFIT + "@700", DEJAVU + "DejaVuSans-Bold.ttf", 92,
+     [ord(c) for c in "0123456789: "]),
     ("font_display", INTER + "InterDisplay-Light.otf", DEJAVU + "DejaVuSans.ttf", 46,
      [ord(c) for c in " 0123456789.,-+e×÷−=%()ErorCandivbyzIlpt:°AMP"]),
     ("font_hero", INTER + "InterDisplay-SemiBold.otf", DEJAVU + "DejaVuSans-Bold.ttf", 40, TEXT),
 ]
 
 # fonts only the 64-bit kernel has: the 32-bit kernel image has no room for their glyph tables
-ONLY_64 = {"font_hero"}
+ONLY_64 = {"font_hero", "font_clock_round"}
 
 
 IN_KERNEL = {"font_sans", "font_bold", "font_mono"}
@@ -62,7 +67,10 @@ def missing(font, ch, ref):
 
 
 def render(path, fallback, size, codes):
+    path, _, weight = path.partition("@")
     font = ImageFont.truetype(path, size)
+    if weight:
+        font.set_variation_by_axes([int(weight)])
     fb = ImageFont.truetype(fallback, size)
     ref = font.getmask("", mode="L")
     ascent, descent = font.getmetrics()

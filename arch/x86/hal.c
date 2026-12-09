@@ -138,6 +138,18 @@ void hal_key_inject(int key)
     keyboard_inject(key);
 }
 
+#ifdef __x86_64__
+void hal_key_scancode(uint8_t code)
+{
+    keyboard_scancode(code);
+}
+
+void hal_pointer_absolute(int x, int y, int wheel, unsigned buttons)
+{
+    mouse_absolute(x, y, wheel, buttons);
+}
+#endif
+
 uint32_t hal_entropy(void)
 {
     static uint64_t state;

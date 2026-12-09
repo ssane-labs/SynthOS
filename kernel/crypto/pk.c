@@ -305,14 +305,19 @@ static uint32_t small_pow(uint32_t b, uint32_t e, uint32_t m)
     return (uint32_t)r;
 }
 
-static uint16_t small_primes[1000];
+#define SMALL_PRIMES 1000
+static uint16_t *small_primes; /* on the heap: the 32-bit kernel image has no room for it */
 
-static void small_primes_init(void)
+static bool small_primes_init(void)
 {
-    if (small_primes[0])
-        return;
+    if (small_primes)
+        return true;
+    uint16_t *t = kzalloc(sizeof(uint16_t) * SMALL_PRIMES);
+    if (!t)
+        return false;
+    small_primes = t;
     int k = 0;
-    for (uint32_t c = 3; k < (int)ARRAY_SIZE(small_primes); c += 2) {
+    for (uint32_t c = 3; k < SMALL_PRIMES; c += 2) {
         bool prime = true;
         for (int i = 0; i < k && (uint32_t)small_primes[i] * small_primes[i] <= c; i++)
             if (c % small_primes[i] == 0) {
@@ -322,6 +327,7 @@ static void small_primes_init(void)
         if (prime)
             small_primes[k++] = (uint16_t)c;
     }
+    return true;
 }
 
 static bool probable_prime(const uint32_t *p, int n, int rounds)
@@ -360,28 +366,31 @@ static bool probable_prime(const uint32_t *p, int n, int rounds)
     return true;
 }
 
-static void random_prime(uint32_t *p, int n, uint32_t e)
+static bool random_prime(uint32_t *p, int n, uint32_t e)
 {
-    static uint16_t rest[ARRAY_SIZE(small_primes)];
-    small_primes_init();
+    uint16_t *rest = small_primes_init() ? kzalloc(sizeof(uint16_t) * SMALL_PRIMES) : NULL;
+    if (!rest)
+        return false;
     for (;;) {
         random_bytes(p, (size_t)n * 4);
         p[n - 1] |= 0xc0000000;
         p[0] |= 1;
-        for (size_t i = 0; i < ARRAY_SIZE(small_primes); i++)
+        for (size_t i = 0; i < SMALL_PRIMES; i++)
             rest[i] = (uint16_t)mp_mod_small(p, n, small_primes[i]);
         uint32_t step = 0;
         for (uint32_t delta = 0; delta < 0x10000; delta += 2) {
             bool ok = true;
-            for (size_t i = 0; i < ARRAY_SIZE(small_primes) && ok; i++)
+            for (size_t i = 0; i < SMALL_PRIMES && ok; i++)
                 ok = (rest[i] + delta) % small_primes[i] != 0;
             if (!ok)
                 continue;
             if (mp_add_small(p, n, delta - step))
                 break;
             step = delta;
-            if (mp_mod_small(p, n, e) != 1 && probable_prime(p, n, 8))
-                return;
+            if (mp_mod_small(p, n, e) != 1 && probable_prime(p, n, 8)) {
+                kfree(rest);
+                return true;
+            }
         }
     }
 }
@@ -394,8 +403,8 @@ bool rsa_generate(size_t bytes, uint8_t *n_out, uint8_t *d_out)
     const uint32_t e = 65537;
     uint32_t p[MP_MAX], q[MP_MAX], n[MP_MAX], phi[MP_MAX], d[MP_MAX];
     do {
-        random_prime(p, half, e);
-        random_prime(q, half, e);
+        if (!random_prime(p, half, e) || !random_prime(q, half, e))
+            return false;
     } while (!mp_cmp(p, q, half));
     mp_mul(n, p, q, half);
     p[0]--;

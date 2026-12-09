@@ -4859,6 +4859,23 @@ static const struct ui_glyph font_clock_serif_glyphs[] = {
 
 const struct ui_font font_clock_serif = {109, 87, 12, font_clock_serif_glyphs, NULL, 6308, 22670, 86820, &font_clock_serif_alpha};
 
+#ifdef __x86_64__
+static const uint8_t *font_clock_round_alpha;
+
+static const struct ui_glyph font_clock_round_glyphs[] = {
+    {0x0020, 17, 17, 0, 0, 92, 0},      {0x0030, 61, 61, 67, 0, 26, 0},
+    {0x0031, 35, 35, 66, 0, 26, 2077},  {0x0032, 52, 52, 66, 0, 26, 3265},
+    {0x0033, 51, 51, 67, 0, 26, 4981},  {0x0034, 56, 56, 66, 0, 26, 6723},
+    {0x0035, 52, 52, 67, 0, 26, 8571},  {0x0036, 53, 53, 67, 0, 26, 10313},
+    {0x0037, 48, 48, 66, 0, 26, 12122}, {0x0038, 52, 52, 68, 0, 25, 13706},
+    {0x0039, 53, 53, 67, 0, 25, 15474}, {0x003a, 27, 27, 44, 0, 49, 17283},
+};
+
+const struct ui_font font_clock_round = {116,  92,    12,    font_clock_round_glyphs, NULL,
+                                         5531, 17899, 93128, &font_clock_round_alpha};
+
+#endif
+
 static const uint8_t *font_display_alpha;
 
 static const struct ui_glyph font_display_glyphs[] = {
@@ -4908,7 +4925,8 @@ static const struct ui_glyph font_display_glyphs[] = {
     {0x2212, 28, 28, 15, 0, 30, 14531},
 };
 
-const struct ui_font font_display = {57, 45, 44, font_display_glyphs, NULL, 6305, 14741, 93128, &font_display_alpha};
+const struct ui_font font_display = {57,   45,    44,    font_display_glyphs, NULL,
+                                     6305, 14741, 98659, &font_display_alpha};
 
 #ifdef __x86_64__
 static const uint8_t *font_hero_alpha;
@@ -5186,7 +5204,7 @@ static const struct ui_glyph font_hero_glyphs[] = {
     {0x2716, 26, 26, 46, 0, 2, 201031},
 };
 
-const struct ui_font font_hero = {49,    39,     539,   font_hero_glyphs, NULL,
-                                  56612, 201629, 99433, &font_hero_alpha};
+const struct ui_font font_hero = {49,    39,     539,    font_hero_glyphs, NULL,
+                                  56612, 201629, 104964, &font_hero_alpha};
 
 #endif

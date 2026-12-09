@@ -100,6 +100,7 @@ static struct rect dock_rect, zone;
 #ifdef __x86_64__
 static struct rect body;
 static int ext_w, ext_h, ext_tw, ext_th;
+static bool frost; /* the screen around the Dock blurred while the Assistant is open (setting "dockfrost") */
 #endif
 static bool started;
 static enum dock_kind kind;
@@ -1368,7 +1369,8 @@ static void paint_center(struct canvas *c)
 #ifdef __x86_64__
     if (ext_h > 0) {
         int k = ext_th ? MIN(1024, ext_h * 1024 / MAX(ext_th, 1)) : ext_h * 1024 / MAX(ext_h + 40, 1);
-        frost_around(c, body, radius, 64 * k / 1024);
+        if (frost)
+            frost_around(c, body, radius, 64 * k / 1024);
         unsigned a = look.tint >> 24;
         look.tint = (look.tint & 0xffffffu) | MIN(255u, a + (unsigned)(80 * k / 1024)) << 24;
     }
@@ -1379,6 +1381,11 @@ static void paint_center(struct canvas *c)
         int ly = body.y + ext_h;
         gfx_fill(c, (struct rect){body.x + radius, ly, body.w - 2 * radius, 1},
                  style.dark ? ALPHA(0xffffffffu, 46) : ALPHA(0, 34));
+    }
+    if (ext_h > 0) { /* a clear edge all round while the Assistant is open */
+        int k = ext_th ? MIN(1024, ext_h * 1024 / MAX(ext_th, 1)) : 1024;
+        gfx_round_frame(c, rect_inset(body, -1), radius + 1, ALPHA(0, (unsigned)(70 * k / 1024)));
+        gfx_round_frame(c, body, radius, ALPHA(0xffffffffu, (unsigned)(200 * k / 1024)));
     }
 #endif
     if (halo && awake > 0)
@@ -1932,6 +1939,27 @@ static const struct setting s_bounce = {"dockbounce", "on|off", "an app hops in 
                                         set_bounce};
 SETTING(s_dots);
 SETTING(s_bounce);
+
+#ifdef __x86_64__
+static void get_frost(char *buf, size_t cap)
+{
+    setting_flag_get(frost, buf, cap);
+}
+
+static int set_frost(struct shell *sh, const char *value)
+{
+    UNUSED(sh);
+    int err = setting_flag(value, &frost);
+    if (gui_active())
+        dock_redraw();
+    return err;
+}
+
+static const struct setting s_frost = {"dockfrost", "on|off",
+                                       "blur the screen around the Dock while the Assistant is open",
+                                       get_frost, set_frost};
+SETTING(s_frost);
+#endif
 
 static void get_sleep(char *buf, size_t cap)
 {

@@ -1005,6 +1005,18 @@ static int menu_index_at(struct menu *m, int y)
     return -1;
 }
 
+static bool menu_on_separator(struct menu *m, int y)
+{
+    int top = MENU_PAD;
+    for (int i = 0; i < m->count; i++) {
+        int h = m->items[i].label[0] ? MENU_ITEM_H : MENU_SEP_H;
+        if (y >= top && y < top + h)
+            return !m->items[i].label[0];
+        top += h;
+    }
+    return false;
+}
+
 static void menu_paint(struct window *w, struct canvas *c)
 {
     struct menu *m = w->data;
@@ -1052,9 +1064,11 @@ static void menu_event(struct window *w, struct gui_event *e)
             wm_invalidate(w);
         return;
     }
-    if (e->type == EV_MOUSE_MOVE)
-        m->hover = index;
-    else if (e->type == EV_LEAVE)
+    if (e->type == EV_MOUSE_MOVE) {
+        /* a separator between two rows keeps the highlight, so it glides across instead of blinking out */
+        if (index >= 0 || !menu_on_separator(m, e->y))
+            m->hover = index;
+    } else if (e->type == EV_LEAVE)
         m->hover = -1;
     else if (e->type == EV_MOUSE_DOWN)
         e->handled = true;
@@ -1091,7 +1105,7 @@ static void menu_event(struct window *w, struct gui_event *e)
     if (old != m->hover) {
         if (m->hover >= 0) {
             int y = menu_item_y(m, m->hover);
-            if (m->fade.target == 0)
+            if (m->fade.pos < 64)
                 spring_set(&m->hl, y);
             m->hl.target = y;
         }

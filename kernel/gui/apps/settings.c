@@ -113,6 +113,9 @@ static void pane_datetime(struct page *p);
 static void pane_update(struct page *p);
 static void browser_popup(struct page *p);
 static void wallpaper_sections(struct page *p);
+#ifdef __x86_64__
+static void sharing_section(struct page *p);
+#endif
 
 /* Every setting has one home, the way macOS and Windows arrange them; other panes only link to it. */
 static const struct {
@@ -1038,6 +1041,9 @@ static void pane_general(struct page *p)
         apply("hostname", s->computer.buf);
     toggle_setting(p, "Start the desktop when SynthOS starts", NULL, "desktop");
     end(p, NULL);
+#ifdef __x86_64__
+    sharing_section(p);
+#endif
     if (hal_boot_nonce())
         startup_section(p);
     section(p, NULL);
@@ -1045,6 +1051,42 @@ static void pane_general(struct page *p)
         gui_app_launch(gui_app_find("Install SynthOS"), NULL);
     end(p, NULL);
 }
+
+#ifdef __x86_64__
+static void remote_password(struct window *owner, const char *value)
+{
+    if (!value || !*value)
+        return;
+    if (strlen(value) > 8)
+        gui_notify("Remote Management", "VNC viewers send only the first 8 characters of the password.");
+    gui_setting("remotepass", value);
+    if (owner)
+        wm_invalidate(owner);
+}
+
+/* Remote Management: the VNC server in remote.c */
+static void sharing_section(struct page *p)
+{
+    section(p, "Sharing");
+    toggle_setting(p, "Remote Management", "Lets a VNC viewer on another computer see and use this screen",
+                   "remote");
+    bool pass = remote_has_password();
+    if (button(p, "Password",
+               pass ? "Asked by the viewer before it connects" : "Needed before anyone can connect",
+               pass ? "Change..." : "Set..."))
+        ui_prompt_secret(p->ui->win, "Remote Management",
+                         "The password a VNC viewer asks for (up to 8 characters):", remote_password);
+    if (gui_setting_on("remote")) {
+        char ip[16] = "", where[64];
+        for (int i = 0; i < net_interface_count() && !ip[0]; i++)
+            if (net_interface(i)->configured)
+                net_format_ip(net_interface(i)->ip, ip, sizeof(ip));
+        ksnprintf(where, sizeof(where), ip[0] ? "vnc://%s:5900" : "No network address yet", ip);
+        info(p, remote_active() ? "Connected: a viewer is using this screen" : "Address", where);
+    }
+    end(p, pass ? NULL : "Remote Management does not start until a password is set.");
+}
+#endif
 
 static void pane_about(struct page *p)
 {
@@ -1350,6 +1392,10 @@ static void pane_appearance(struct page *p)
 #ifdef __x86_64__
         }
 #endif
+#ifdef __x86_64__
+        toggle_setting(p, "Clear frame", "A clear line round menus, panels, widgets and the Dock",
+                       "glassframe");
+#endif
         int f = (int)number("glassfrost", 50);
         picture(p, "glassfrost", f >= 50 ? "0" : "100");
         if (slider(p, "Frost", "How much the glass blurs what lies behind it", &f, 0, 100, "Sharp", "Frosted"))
@@ -1477,6 +1523,9 @@ static void pane_dock(struct page *p)
     choice(p, "Show the Dock", NULL, "dockmode", modes, mode_values, 3, 240);
     toggle_setting(p, "Animate opening applications", NULL, "dockbounce");
     toggle_setting(p, "Show indicators for open applications", NULL, "dockdots");
+#ifdef __x86_64__
+    toggle_setting(p, "Blur around the Dock with the Assistant", NULL, "dockfrost");
+#endif
     toggle_setting(p, "Show previews of open windows", "Rest the pointer on an app to see and pick its windows",
                    "dockpreviews");
     if (button(p, "Icons in the Dock", "Drag icons onto the Dock, along it or off it", "Reset Icons"))

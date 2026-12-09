@@ -314,7 +314,7 @@ static void menu_event(struct drawer *d, struct gui_event *e, struct rect r)
             pick(d, m, at);
     } else if (e->type == EV_WHEEL && e->wheel) {
         if (anim_progress(m->slid, SLIDE_MS) >= 1024)
-            turn(d, m, m->page + (e->wheel < 0 ? 1 : -1));
+            turn(d, m, m->page + (e->wheel > 0 ? 1 : -1));
     } else if (e->type == EV_KEY) {
         int base = KEY_BASE(e->key);
         if (e->key == KEY_SUPER) {

@@ -134,6 +134,10 @@ bool hal_caps_lock(void);
 int hal_sticky_keys(int set);
 /* a key as if typed on the keyboard (the on-screen keyboard) */
 void hal_key_inject(int key);
+#ifdef __x86_64__
+void hal_key_scancode(uint8_t code); /* a keyboard scancode (set 1) as if typed: Remote Management */
+void hal_pointer_absolute(int x, int y, int wheel, unsigned buttons); /* 0..65535 over all screens */
+#endif
 void hal_key_repeat(int delay_ms, int rate);
 
 struct usb_info {
