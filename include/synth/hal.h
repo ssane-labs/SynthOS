@@ -112,6 +112,10 @@ const char *hal_screen_name(int index);
 int hal_screen_modes(int index, struct display_mode *out, int max);
 bool hal_screen_open(int index, int width, int height, struct framebuffer *fb);
 void hal_screen_present(const struct framebuffer *fb, int x, int y, int w, int h);
+#ifdef __x86_64__
+void hal_virtual_display(bool on); /* a screen of memory only, shown on another computer over VNC */
+bool hal_screen_virtual(int index);
+#endif
 /* The first screen of virtio-gpu gpu shows its 3D resource id (w x h) instead of its framebuffer, or the
    framebuffer again with id 0; false when no screen of that card is open */
 bool hal_screen_show_host(int gpu, uint32_t id, int w, int h);

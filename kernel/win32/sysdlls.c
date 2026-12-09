@@ -649,6 +649,8 @@ struct chain_block {
     BYTE root_info[CHAIN_MAX][CERT_INFO_SIZE];
 };
 
+_Static_assert(sizeof(struct chain_block) == 1436, "CHAIN_BLOCK in win64cert.c");
+
 static const struct cert_context *chain_issuer(struct cert_store *extra, const struct x509 *child,
                                                const struct cert_context *self)
 {
@@ -857,6 +859,42 @@ static BOOL WINAPI CertCompareCertificateName(DWORD encoding, const struct name_
     return a && b && a->size == b->size && (!a->size || !memcmp(a->data, b->data, a->size));
 }
 
+#if defined(SYNTH_X32) || defined(SYNTH_W32SIG) /* the 32-bit kernel has no room */
+/* the subject's common name for every name type (the issuer's is not kept): enough to show who a certificate
+ * is */
+static DWORD cert_name(const struct cert_context *cert, DWORD flags, char *out, DWORD cap)
+{
+    struct x509 x;
+    const char *cn = cert && !(flags & 1) && x509_parse(cert->data, cert->size, &x) ? x.cn : "";
+    size_t n = strlen(cn);
+    if (out && cap)
+        str_copy(out, cn, cap);
+    return out && cap ? (DWORD)MIN(n + 1, cap) : (DWORD)n + 1;
+}
+
+static DWORD WINAPI CertGetNameStringA(const struct cert_context *cert, DWORD type, DWORD flags, void *para,
+                                       char *out, DWORD cap)
+{
+    UNUSED(type);
+    UNUSED(para);
+    return cert_name(cert, flags, out, cap);
+}
+
+static DWORD WINAPI CertGetNameStringW(const struct cert_context *cert, DWORD type, DWORD flags, void *para,
+                                       WCHAR *out, DWORD cap)
+{
+    UNUSED(type);
+    UNUSED(para);
+    char name[96];
+    DWORD n = cert_name(cert, flags, name, sizeof(name));
+    for (DWORD i = 0; out && i < n && i < cap; i++)
+        out[i] = (WCHAR)(unsigned char)name[i];
+    if (out && cap && n > cap)
+        out[cap - 1] = 0;
+    return out && cap ? MIN(n, cap) : n;
+}
+#endif
+
 static const struct w32_export crypt32_exports[] = {
     W32_FN(CertCompareCertificateName),
     W32_AS("CertControlStore", w32_one4),
@@ -881,6 +919,10 @@ static const struct w32_export crypt32_exports[] = {
     W32_FN(CertFreeCertificateChain),
     W32_FN(CertDuplicateCertificateChain),
     W32_FN(CertVerifyCertificateChainPolicy),
+#if defined(SYNTH_X32) || defined(SYNTH_W32SIG)
+    W32_FN(CertGetNameStringA),
+    W32_FN(CertGetNameStringW),
+#endif
 };
 
 static uint32_t WINAPI not_supported1(uint32_t a)

@@ -4,6 +4,7 @@
 #include <synth/hal.h>
 
 uint32_t time_now(void);
+uint64_t time_now_ms(void); /* UTC in milliseconds since 1970 */
 void time_local(struct rtc_time *t);
 int time_zone(void);
 void time_zone_format(int minutes, char *buf, size_t cap);

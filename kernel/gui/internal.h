@@ -446,6 +446,7 @@ bool gui_setting_on(const char *name);
 bool remote_tick(void); /* Remote Management, the VNC server (remote.c) */
 bool remote_active(void);
 bool remote_has_password(void);
+int gui_virtual_screen(void); /* the Virtual Display's screen, or -1 */
 #endif
 long gui_setting_number(const char *name, long fallback);
 void notify_tick(void);
