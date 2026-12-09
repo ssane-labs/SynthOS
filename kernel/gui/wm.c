@@ -1485,6 +1485,9 @@ bool wm_capture_below(struct window *w, struct rect r, struct canvas *out)
     w->flags |= WIN_HIDDEN;
     bool was = rendering;
     rendering = true;
+    /* the back buffer holds a picture without w until the next frame: the pointer must not copy a square of it to
+       the screen, so its moves wait for that frame (wm_render clears fb_busy after drawing r again) */
+    fb_busy = true;
     for (int i = 0; i < screen_count; i++) {
         struct rect a = rect_intersect(r, screens[i].area);
         if (!rect_empty(a))
@@ -1492,7 +1495,9 @@ bool wm_capture_below(struct window *w, struct rect r, struct canvas *out)
     }
     rendering = was;
     w->flags = saved;
-    return wm_capture(r, out);
+    bool ok = wm_capture(r, out);
+    wm_damage_z(r, Z_CURSOR);
+    return ok;
 }
 #endif
 
