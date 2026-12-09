@@ -771,6 +771,7 @@ int wm_window_list(struct window **out, int max);
 void wm_render(void);
 /* Windows programs' own controls (buttons, fields, lists...) of a desktop window */
 void w32_describe(struct window *w, struct ax_sink *s);
+bool w32_force_quit(struct window *w); /* 64-bit: end a Windows program's process now */
 
 enum {
     QUIT_TEXT,

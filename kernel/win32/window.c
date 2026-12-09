@@ -5154,6 +5154,21 @@ static void ax_keep(struct w32_window *top)
     a->n = n;
 }
 
+#ifdef __x86_64__
+/* Force Quit (System Monitor): the program of a window, and the programs it started, end at once whatever
+   they are doing; false when the window is not a Windows program's */
+bool w32_force_quit(struct window *wm)
+{
+    struct w32_bridge *b = wm && wm->ops == &bridge_ops ? wm->data : NULL;
+    struct w32_process *p = b ? b->process : NULL;
+    if (!p || p->dead || !p->child || p == w32)
+        return false;
+    klog("win32: force quit %s", wm->title);
+    w32_terminate_child(p->child, 1);
+    return true;
+}
+#endif
+
 void w32_describe(struct window *wm, struct ax_sink *s)
 {
     struct w32_bridge *b = wm && wm->ops == &bridge_ops ? wm->data : NULL;
