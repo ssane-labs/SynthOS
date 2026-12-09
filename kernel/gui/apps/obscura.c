@@ -226,7 +226,7 @@ static const struct menu_item file_items[] = {
     {"Open Location", KEY_COMMAND(CMD_LOCATION), "Ctrl+L"},
     {"Open File...", KEY_COMMAND(CMD_OPEN_FILE), "Ctrl+O"},
     {"Reopen Closed Tab", KEY_COMMAND(CMD_REOPEN), "Ctrl+Shift+T"},
-    {"Private Browsing", KEY_COMMAND(CMD_PRIVATE), "Ctrl+Shift+N"},
+    {"New Private Window", KEY_COMMAND(CMD_PRIVATE), "Ctrl+Shift+N"},
     {"Profiles...", KEY_COMMAND(CMD_PROFILES), NULL},
     {"Next Profile", KEY_COMMAND(CMD_NEXT_PROFILE), "Ctrl+Shift+M"},
     {"Close Tab", KEY_COMMAND(CMD_CLOSE_TAB), "Ctrl+W"},
@@ -512,6 +512,8 @@ static void host_of(const char *url, char *out, size_t cap)
 
 static uint32_t chrome_back(void)
 {
+    if (br && br->private_mode) /* a private window wears violet, as it is another window of the browser */
+        return style.dark ? RGB(34, 22, 52) : RGB(214, 204, 236);
     return style.dark ? RGB(9, 10, 10) : RGB(222, 223, 226);
 }
 
@@ -2468,6 +2470,42 @@ static void profile_use(const char *name)
         navigate(tab()->url);
 }
 
+/* Private browsing is a window of its own: the tabs open so far are kept aside (in the saved session) and a
+   fresh violet window with one empty tab takes their place; leaving it forgets its tabs, cookies and closed
+   tabs, and the tabs kept aside come back. */
+static void private_switch(void)
+{
+    bool on = !br->private_mode;
+    session_save();
+    br->split_a = br->split_b = 0;
+    for (int i = 0; i < br->ntabs; i++) {
+        picture_free(&br->tabs[i].shot);
+        picture_free(&br->tabs[i].icon);
+    }
+    memset(br->tabs, 0, sizeof(br->tabs));
+    memset(br->groups, 0, sizeof(br->groups));
+    br->ntabs = 1;
+    br->cur = 0;
+    br->nmru = br->nclosed = 0;
+    br->tabs[0].id = ++br->tab_ids;
+    br->private_mode = on;
+#ifdef __x86_64__
+    http_cookies_private(on);
+#endif
+    if (!on)
+        session_load();
+    mru_touch(tab()->id);
+    br->cards_key = 0;
+    br->focus = tab()->url[0] ? F_NONE : F_ASK;
+    str_copy(br->status,
+             on ? "Private window: pages are not kept in history, cookies, pictures or the saved tabs."
+                : "The private window is closed and everything in it forgotten.",
+             sizeof(br->status));
+    wm_set_title(br->win, on ? "Obscura — Private" : tab()->title[0] ? tab()->title : "Obscura");
+    if (!on && tab()->url[0] && !internal(tab()->url) && vfs_exists(ENGINE))
+        navigate(tab()->url);
+}
+
 static void profile_new_done(struct window *owner, const char *value)
 {
     UNUSED(owner);
@@ -2802,14 +2840,7 @@ static void command(int cmd)
         }
         break;
     case CMD_PRIVATE:
-        br->private_mode = !br->private_mode;
-#ifdef __x86_64__
-        http_cookies_private(br->private_mode);
-#endif
-        str_copy(br->status,
-                 br->private_mode ? "Private browsing: pages are not kept in history, pictures or the saved tabs."
-                                  : "Private browsing is off.",
-                 sizeof(br->status));
+        private_switch();
         break;
     case CMD_BAR:
         br->bar = !br->bar;
