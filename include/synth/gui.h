@@ -98,6 +98,8 @@ enum icon_id {
     ICON_CALENDAR,
     ICON_BACKUP,
     ICON_NETDRIVE,
+    ICON_SHARE,
+    ICON_MIGRATE,
     ICON_COUNT,
 };
 

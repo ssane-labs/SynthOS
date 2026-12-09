@@ -462,7 +462,7 @@ static void launch(const char *arg)
         return;
     s->selected = -1;
     discover();
-    open_win = wm_open("Local Share", ICON_FOLDER, 520, 420, &ops, s, WIN_FULLSIZE | WIN_NOTITLE);
+    open_win = wm_open("Local Share", ICON_SHARE, 520, 420, &ops, s, WIN_FULLSIZE | WIN_NOTITLE);
     if (open_win)
         open_win->toolbar_h = TOOLBAR_HEIGHT;
     else
@@ -480,7 +480,7 @@ static void tick(void)
 
 static const struct gui_app share_app = {.name = "Local Share",
                                          .description = "Send files to computers on the same network",
-                                         .icon = ICON_FOLDER,
+                                         .icon = ICON_SHARE,
                                          .launch = launch};
 
 COMMAND(share, NULL, "net", "share [list | receive on|off | send <file> <computer or address>]",

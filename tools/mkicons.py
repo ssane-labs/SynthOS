@@ -1217,6 +1217,36 @@ def netdrive_art():
     return art.done()
 
 
+def share_art():
+    """Local Share: rings spreading over the nearby network from a glossy disc with an arrow going up out of it."""
+    art = Art(hexc("ffffff"), hexc("e6e6ea"), accent=hexc("0a84ff"))
+    for r, alpha in ((92, 70), (72, 120), (52, 190)):
+        art.put(ellipse4((128 - r, 128 - r, 128 + r, 128 + r), True, 7), (hexc("7cc0ff", alpha), hexc("2a86f0", alpha)))
+    art.put(ellipse4((92, 92, 164, 164)), (hexc("5fb4ff"), hexc("0a5fd0")), 80, 3, 150, 60)
+    art.put(gloss((92, 92, 164, 164)), ((255, 255, 255, 110), (255, 255, 255, 0)))
+    art.put(lambda d: (d.polygon([(128, 104), (148, 126), (136, 126), (136, 148), (120, 148), (120, 126),
+                                  (108, 126)], fill=255)), (hexc("ffffff"), hexc("dfe8f5")))
+    return art.done()
+
+
+def migrate_art():
+    """Migration Assistant: a grey window and a blue one, a curved arrow carrying things from the first to the second."""
+    art = Art(hexc("ffffff"), hexc("e6e6ea"), accent=hexc("0a84ff"))
+    art.put(rr4((30, 92, 114, 168), 10), (hexc("f4f5f7"), hexc("c4c7ce")), 70, 3, 150, 50)
+    art.put(top_rounded((30, 92, 114, 108), 10), hexc("b9bcc4"))
+    art.put(rr4((142, 82, 226, 166), 10), (hexc("7cc0ff"), hexc("1f6fe0")), 80, 3, 150, 60)
+    art.put(top_rounded((142, 82, 226, 98), 10), hexc("0a5fd0"))
+    for i in range(3):
+        art.put(rr4((42, 118 + i * 14, 102 - i * 12, 125 + i * 14), 3), hexc("c9ccd3"))
+        art.put(rr4((154, 108 + i * 14, 214 - i * 12, 115 + i * 14), 3), (255, 255, 255, 200))
+
+    def arrow(d):
+        d.arc((72, 120, 184, 220), 20, 160, fill=255, width=12)
+        d.polygon([(176, 154), (196, 176), (168, 182)], fill=255)
+    art.put(lambda d: arrow(d), (hexc("5fb4ff"), hexc("0a5fd0")), 60, 2)
+    return art.done()
+
+
 # ---------------------------------------------------------------- twelve icons drawn from nothing (feedback 09.12, II)
 
 
@@ -1245,23 +1275,26 @@ def calc_art():
 
 
 def paint_art():
-    """One wide stroke of pink paint sweeping up, the round brush that laid it at its end."""
+    """A painter's palette with wells of paint in shades of one pink, a round brush lying across it."""
     art = Art(hexc("ffffff"), hexc("e8e8ec"), accent=hexc("ff2d78"))
-    pts = [(48 + 120 * t / 30 + 0 * t, 196 - 96 * t / 30 + 26 * math.sin(t / 30 * math.pi)) for t in range(31)]
 
-    def stroke(d):
-        d.line(pts, fill=255, width=30, joint="curve")
-        d.ellipse((33, 181, 63, 211), fill=255)
-    art.put(stroke, (hexc("ff7aa8"), hexc("e0115f")), 60, 3, 140, 60)
-    tx, ty = pts[-1]
-    k = (48, tx, ty)
-    brush = rotated(lambda d: d.rounded_rectangle((tx, ty - 11, tx + 112, ty + 11), radius=10, fill=255), *k)
-    art.shadow(brush, 70, 5, 6)
-    art.clip(rotated(lambda d: d.rounded_rectangle((tx + 50, ty - 9, tx + 112, ty + 9), radius=9, fill=255), *k),
-             (hexc("5a5a60"), hexc("2a2a2e")), brush)
-    art.clip(rotated(rr4((tx + 30, ty - 12, tx + 52, ty + 12), 3), *k), (hexc("f4f4f6"), hexc("9a9aa2")), brush)
-    art.put(rotated(lambda d: d.polygon([(tx + 32, ty - 12), (tx + 12, ty - 9), (tx - 4, ty), (tx + 12, ty + 9),
-                                         (tx + 32, ty + 12)], fill=255), *k), (hexc("ff7aa8"), hexc("e0115f")))
+    def palette(d):
+        d.ellipse((34, 58, 222, 206), fill=255)
+        d.ellipse((150, 150, 186, 186), fill=0)  # the thumb hole
+        d.ellipse((168, 118, 236, 186), fill=0)  # the notch
+    art.put(palette, (hexc("fbfbfc"), hexc("d8d9de")), 80, 3, 160, 50)
+    for (x, y), (c1, c2) in zip(((72, 92), (110, 76), (150, 82), (62, 136), (100, 160)),
+                                (("ffd0e0", "ff8fb5"), ("ff8fb5", "ff4d8c"), ("ff4d8c", "e0115f"),
+                                 ("e0115f", "a00040"), ("ffe6ef", "ffb3cd"))):
+        art.put(ellipse4((x - 17, y - 15, x + 17, y + 15)), (hexc(c1), hexc(c2)), 30, 2, 150, 40)
+        art.put(gloss((x - 17, y - 15, x + 17, y + 15)), ((255, 255, 255, 110), (255, 255, 255, 0)))
+    k = (-38, 128, 128)
+    handle = rotated(rr4((96, 118, 236, 136), 9), *k)
+    art.shadow(handle, 70, 5, 6)
+    art.put(handle, (hexc("6a6a72"), hexc("2a2a2e")), 0, 2, 120, 40)
+    art.put(rotated(rr4((70, 115, 100, 139), 3), *k), (hexc("f4f4f6"), hexc("9a9aa2")), 0, 2, 150, 50)
+    art.put(rotated(lambda d: d.polygon([(72, 115), (46, 120), (26, 127), (46, 134), (72, 139)], fill=255), *k),
+            (hexc("ff7aa8"), hexc("c8104f")), 0, 2, 120, 40)
     return art.done()
 
 
@@ -1288,24 +1321,27 @@ def power_icon():
 
 
 def info_icon():
-    """About: a tall sculpted letter i in a thin ring."""
+    """About: a glossy blue disc with a white letter i, lit from above."""
     art = Art(hexc("ffffff"), hexc("e6e6ea"), accent=hexc("0a84ff"))
-    art.put(ellipse4((40, 40, 216, 216), True, 7), (hexc("8cc4ff"), hexc("2a7fe8")))
-    art.put(ellipse4((108, 62, 148, 102)), (hexc("5aaeff"), hexc("0a66d8")), 70, 3, 150, 50)
-    art.put(lambda d: (d.rounded_rectangle((104, 116, 150, 196), radius=14, fill=255)),
-            (hexc("5aaeff"), hexc("0a66d8")), 70, 3, 150, 50)
+    disc = ellipse4((40, 40, 216, 216))
+    art.put(disc, (hexc("5fb4ff"), hexc("0a5fd0")), 90, 4, 150, 70)
+    art.put(gloss((40, 40, 216, 216)), ((255, 255, 255, 120), (255, 255, 255, 0)))
+    art.put(ellipse4((112, 70, 144, 102)), (hexc("ffffff"), hexc("dfe8f5")), 40, 0)
+    art.put(lambda d: d.rounded_rectangle((110, 116, 146, 188), radius=12, fill=255), (hexc("ffffff"), hexc("dfe8f5")),
+            40, 0)
     return art.done()
 
 
 def usb_art():
-    """A USB-C plug: the teal cable, the soft white body and the metal tip with its slot."""
+    """A USB flash drive: the coloured body with its loop, the silver plug with two square windows."""
     art = Art(hexc("ffffff"), hexc("e6e6ea"), accent=hexc("32ade6"))
     k = (40, 128, 128)
-    art.put(rotated(rr4((8, 119, 90, 137), 9), *k), (hexc("6fd0f5"), hexc("1d8fc4")), 50, 2)
-    art.put(rotated(rr4((80, 100, 164, 156), 22), *k), (hexc("ffffff"), hexc("d4d6dc")), 80, 3, 150, 50)
-    art.put(rotated(rr4((92, 112, 150, 118), 3), *k), (255, 255, 255, 140))
-    art.put(rotated(rr4((160, 110, 222, 146), 15), *k), (hexc("eeeff2"), hexc("9da0a8")), 40, 2, 150, 60)
-    art.put(rotated(rr4((174, 122, 210, 134), 6), *k), hexc("2d2e33"))
+    art.put(rotated(rr4((126, 96, 220, 160), 10), *k), (hexc("f2f3f5"), hexc("a3a7b0")), 70, 3, 160, 60)
+    for x in (150, 186):
+        art.put(rotated(rr4((x, 112, x + 18, 126), 2), *k), hexc("3a3c42"))
+    art.put(rotated(rr4((36, 84, 140, 172), 26), *k), (hexc("6fd0f5"), hexc("1d8fc4")), 90, 4, 150, 60)
+    art.put(rotated(gloss((36, 84, 140, 172)), *k), ((255, 255, 255, 100), (255, 255, 255, 0)))
+    art.put(rotated(ellipse4((50, 116, 74, 140), True, 6), *k), (hexc("e8f7ff"), hexc("bfe6f8")))
     return art.done()
 
 
@@ -1434,7 +1470,8 @@ ICONS = [
     ("ICON_CONSOLE", console_art), ("ICON_SYSINFO", sysinfo_art), ("ICON_NETUTIL", netutil_art),
     ("ICON_DISKUTIL", diskutil_art), ("ICON_TIMELINE", timeline_art), ("ICON_READER", reader_art),
     ("ICON_ASSISTANT", assistant_art), ("ICON_MAIL", mail_art), ("ICON_CALENDAR", calendar_art),
-    ("ICON_BACKUP", backup_art), ("ICON_NETDRIVE", netdrive_art),
+    ("ICON_BACKUP", backup_art), ("ICON_NETDRIVE", netdrive_art), ("ICON_SHARE", share_art),
+    ("ICON_MIGRATE", migrate_art),
 ]
 
 # ---------------------------------------------------------------- symbols (drawn on a 128 grid)

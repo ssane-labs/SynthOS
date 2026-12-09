@@ -458,7 +458,7 @@ static void launch(const char *arg)
         m->pick[i] = true;
     m->bookmarks = m->wallpaper = true;
     scan();
-    open_win = wm_open("Migration Assistant", ICON_FOLDER, 560, 440, &ops, m, WIN_FULLSIZE | WIN_NOTITLE);
+    open_win = wm_open("Migration Assistant", ICON_MIGRATE, 560, 440, &ops, m, WIN_FULLSIZE | WIN_NOTITLE);
     if (open_win)
         open_win->toolbar_h = TOOLBAR_HEIGHT;
     else
@@ -477,7 +477,7 @@ static void tick(void)
 static const struct gui_app migrate_app = {.name = "Migration Assistant",
                                            .description =
                                                "Bring files, bookmarks and the wallpaper from Windows",
-                                           .icon = ICON_FOLDER,
+                                           .icon = ICON_MIGRATE,
                                            .launch = launch};
 
 COMMAND(migrate, NULL, "files", "migrate [list | <n> [folder...] [--no-bookmarks] [--no-wallpaper]]",
