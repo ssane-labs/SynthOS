@@ -533,10 +533,14 @@ static void pick_help(struct window *owner, int index)
     else if (index == 0)
         gui_app_launch(gui_app_find("Notepad"), "/docs/desktop.txt");
     else
-        gui_message("Keyboard Shortcuts",
-                    "Win: Launchpad.  Win+Space or Ctrl+Space: Spotlight.  Win+Tab or Alt+Tab: next window.  "
-                    "Win+Q: quit app.  Win+W: close window.  Win+M: minimize.  Win+L: lock screen.  "
-                    "Win+C, V, X, S, O, N, Z work like Ctrl in every app.");
+        gui_message(
+            "Keyboard Shortcuts",
+            "Windows and apps:\n"
+            "- Win: Launchpad\n- Win+Space or Ctrl+Space: Spotlight\n- Win+Tab or Alt+Tab: next window\n"
+            "- Win+Q: quit the app\n- Win+W: close the window\n- Win+M: minimize\n- Win+L: lock the screen\n"
+            "\n"
+            "Editing:\n"
+            "- Win+C, V, X, S, O, N, Z work like Ctrl in every app");
 }
 
 static int custom_index;

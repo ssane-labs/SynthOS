@@ -937,7 +937,8 @@ int ui_wrap_text_align(struct canvas *c, struct rect r, const struct ui_font *f,
     return y - r.y;
 }
 
-static int wrap_centered(struct canvas *c, struct rect r, const struct ui_font *f, const char *s, uint32_t color)
+static int wrap_lines(struct canvas *c, struct rect r, const struct ui_font *f, const char *s, uint32_t color,
+                      bool center)
 {
     int y = r.y;
     const char *p = s;
@@ -957,7 +958,7 @@ static int wrap_centered(struct canvas *c, struct rect r, const struct ui_font *
         if (line_end == p && *p && *p != '\n')
             utf8_next(&line_end);
         if (c) {
-            int w = gfx_text_width_n(f, p, (size_t)(line_end - p));
+            int w = center ? gfx_text_width_n(f, p, (size_t)(line_end - p)) : r.w;
             gfx_text_n(c, r.x + (r.w - w) / 2, y, f, p, (size_t)(line_end - p), color);
         }
         y += f->height + 2;
@@ -966,6 +967,60 @@ static int wrap_centered(struct canvas *c, struct rect r, const struct ui_font *
             p++;
         if (*p == '\n')
             p++;
+    }
+    return y - r.y;
+}
+
+static int wrap_centered(struct canvas *c, struct rect r, const struct ui_font *f, const char *s,
+                         uint32_t color)
+{
+    return wrap_lines(c, r, f, s, color, true);
+}
+
+static bool bullet_line(const char *p)
+{
+    return (p[0] == '-' || p[0] == '*') && p[1] == ' ' ? true : !strncmp(p, "\xe2\x80\xa2 ", 4);
+}
+
+/* A message longer than a sentence or two reads as a small document: paragraphs from blank lines, a line
+   ending in
+   ':' as a heading, "- " lines as a list, all from the left. A short one stays centered under the icon. */
+static bool rich_text(const char *s)
+{
+    if (strlen(s) > 160)
+        return true;
+    for (const char *p = s; *p; p++)
+        if (*p == '\n' && (bullet_line(p + 1) || p[1] == '\n'))
+            return true;
+    return bullet_line(s);
+}
+
+static int dialog_body(struct canvas *c, struct rect r, const char *s, uint32_t color)
+{
+    if (!rich_text(s))
+        return wrap_lines(c, r, &font_small, s, color, true);
+    int y = r.y;
+    char line[512];
+    for (const char *p = s; *p;) {
+        const char *end = strchr(p, '\n');
+        size_t n = end ? (size_t)(end - p) : strlen(p);
+        if (!n) {
+            y += 6;
+        } else if (bullet_line(p)) {
+            size_t skip = p[0] == '-' || p[0] == '*' ? 2 : 4;
+            str_copy(line, p + skip, MIN(n - skip + 1, sizeof(line)));
+            if (c)
+                gfx_circle(c, r.x + 5, y + font_small.height / 2 + 1, 2, style.secondary);
+            y +=
+                wrap_lines(c, (struct rect){r.x + 14, y, r.w - 14, r.h}, &font_small, line, color, false) + 2;
+        } else {
+            str_copy(line, p, MIN(n + 1, sizeof(line)));
+            bool head = p[n - 1] == ':' && n < 60;
+            y += wrap_lines(c, (struct rect){r.x, y, r.w, r.h}, head ? &font_bold : &font_small, line, color,
+                            false) +
+                 (head ? 2 : 0);
+        }
+        p = end ? end + 1 : p + n;
     }
     return y - r.y;
 }
@@ -1184,6 +1239,7 @@ struct dialog {
 };
 
 #define DIALOG_W 300
+#define DIALOG_W_RICH 420
 
 static void dialog_frame(struct ui *ui, void *data)
 {
@@ -1207,7 +1263,7 @@ static void dialog_frame(struct ui *ui, void *data)
         gfx_icon(ui->c, (area.w - 64) / 2, y, d->icon, 64);
     y += 76;
     y += wrap_centered(ui->c, (struct rect){20, y, area.w - 40, 200}, &font_bold, d->title, style.text) + 4;
-    y += wrap_centered(ui->c, (struct rect){20, y, area.w - 40, 400}, &font_small, d->text, style.text) + 8;
+    y += dialog_body(ui->c, (struct rect){20, y, area.w - 40, 400}, d->text, style.text) + 8;
     bool submit = false;
     if (d->has_input) {
         if (!ui->st->focus)
@@ -1299,12 +1355,12 @@ static struct dialog *open_dialog(struct window *owner, const char *title, const
     d->done = done;
     d->owner = owner;
     d->icon = icon;
-    int h = 22 + 76 + wrap_centered(NULL, (struct rect){0, 0, DIALOG_W - 40, 200}, &font_bold, title, 0) + 4 +
-            wrap_centered(NULL, (struct rect){0, 0, DIALOG_W - 40, 400}, &font_small, text, 0) + 8 +
-            (initial ? 40 : 6) + 52;
+    int dw = rich_text(text) ? DIALOG_W_RICH : DIALOG_W;
+    int h = 22 + 76 + wrap_centered(NULL, (struct rect){0, 0, dw - 40, 200}, &font_bold, title, 0) + 4 +
+            dialog_body(NULL, (struct rect){0, 0, dw - 40, 400}, text, 0) + 8 + (initial ? 40 : 6) + 52;
     if (owner)
         wm_focus(owner);
-    struct window *w = wm_open(title, icon, DIALOG_W, h, &dialog_ops, d, WIN_DIALOG | WIN_GLASS);
+    struct window *w = wm_open(title, icon, dw, h, &dialog_ops, d, WIN_DIALOG | WIN_GLASS);
     if (!w) {
         kfree(d);
         return NULL;
