@@ -439,6 +439,11 @@ void control_module_toggle(enum control_module m, int right, int top);
 int gui_setting(const char *name, const char *value);
 void gui_setting_get(const char *name, char *buf, size_t cap);
 bool gui_setting_on(const char *name);
+#ifdef __x86_64__
+bool remote_tick(void); /* Remote Management, the VNC server (remote.c) */
+bool remote_active(void);
+bool remote_has_password(void);
+#endif
 long gui_setting_number(const char *name, long fallback);
 void notify_tick(void);
 

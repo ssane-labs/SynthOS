@@ -1175,6 +1175,9 @@ static void wm_animate(void)
     busy |= panel_animate();
     busy |= widgets_animate();
     busy |= desktop_animate();
+#ifdef __x86_64__
+    busy |= remote_tick();
+#endif
     uint64_t now = hal_ticks_ms();
     int dt = chrome_tick ? (int)MIN(now - chrome_tick, 64u) : 16;
     chrome_tick = now;
