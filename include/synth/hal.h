@@ -198,6 +198,7 @@ struct blockdev;
 struct blockdev *hal_boot_disk(void);
 uint32_t hal_system_sectors(void);
 struct blockdev *hal_system_area(void);
+uint32_t hal_boot_system_lba(void);
 uint32_t hal_bundle_sectors(void);
 bool hal_installed(void);
 bool hal_uefi(void);

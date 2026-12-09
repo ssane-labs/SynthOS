@@ -491,12 +491,53 @@ static int write_boot(struct blockdev *sys, const struct update_pkg *pkg)
     return block_write(sys, 0, 1, sector);
 }
 
+#ifdef __x86_64__
+/* The disk of the system was not found (its controller has no driver here, or it changed), but a UEFI loader
+   reads the kernel from its EFI partition: the EFI partitions on any disk whose SYSTEM.CFG names the system's
+   place get the new files, which is all a UEFI start needs. */
+static int update_loose_esps(const struct update_pkg *pkg, char *msg, size_t cap)
+{
+    uint32_t base = hal_boot_system_lba();
+    struct disk_map *map = hal_uefi() && base ? kmalloc(sizeof(*map)) : NULL;
+    if (!map) {
+        str_copy(msg, "SynthOS did not start from a disk it can update", cap);
+        return E_NODEV;
+    }
+    struct esp_write w = {pkg, 0};
+    int err = 0;
+    for (struct blockdev *root = block_list(); root && !err; root = root->next)
+        if (!root->parent && disk_map_read(root, map) == 0)
+            for (int i = 0; i < map->count && !err; i++)
+                if (map->parts[i].kind == PART_EFI || !strncmp(map->parts[i].fs, "FAT", 3))
+                    err = on_esp(root, map->parts[i].start, map->parts[i].count, base, false, write_one, &w);
+    kfree(map);
+    if (err) {
+        ksnprintf(msg, cap, "writing the EFI partition failed: %s", err_str(err));
+        return err;
+    }
+    if (!w.written) {
+        str_copy(msg, "SynthOS did not start from a disk it can update", cap);
+        return E_NODEV;
+    }
+    ksnprintf(msg, cap, "Updated to %s (EFI partition). Restart to use it.%s", pkg->build,
+              sb_key_created()
+                  ? " Secure Boot: before restarting, add SYNTHOS.CER (this PC's new key, on the EFI "
+                    "partition) to the firmware's db once."
+                  : "");
+    return 0;
+}
+#endif
+
 int update_apply(const struct update_pkg *pkg, char *msg, size_t cap)
 {
     struct blockdev *sys = hal_system_area();
     if (!sys) {
+#ifdef __x86_64__
+        return update_loose_esps(pkg, msg, cap);
+#else
         str_copy(msg, "SynthOS did not start from a disk it can update", cap);
         return E_NODEV;
+#endif
     }
     int esps = 0;
     int err = write_esps(pkg, sys, &esps);

@@ -213,7 +213,10 @@ static void hid_complete(struct usb_device *dev, void *ctx, const uint8_t *data,
         if (length >= 8)
             keyboard_report(h, data);
 #ifdef __x86_64__
-    } else if (h->cons.present && (!h->cons_id || (length > 0 && data[0] == h->cons_id))) {
+    } else if (h->cons.present && (!h->x.present || (h->cons_id && h->cons_id != h->report_id && length > 0 &&
+                                                     data[0] == h->cons_id))) {
+        /* the media keys only when they have a report of their own: a mouse's reports always reach the
+         * pointer */
         consumer_report(h, data, length);
 #endif
     } else if (h->x.present) {
@@ -265,7 +268,13 @@ static void set_field(struct hid *h, struct field *f, const struct parser *ps, u
 static void input_item(struct hid *h, struct parser *ps, uint32_t flags)
 {
 #ifdef __x86_64__
-    if (ps->page == 0x0c && !(flags & 1) && !h->cons.present && ps->size && ps->size <= 16) {
+    /* a mouse's horizontal wheel (AC Pan) is on the consumer page too, in the mouse's own report: not a key
+     */
+    bool pan = false;
+    for (int i = 0; i < ps->usage_count; i++)
+        pan |= ps->usages[i] == 0x238;
+    if (ps->page == 0x0c && !(flags & 1) && !h->cons.present && ps->size && ps->size <= 16 && !pan &&
+        !(flags & 4)) {
         h->cons = (struct field){.offset = (uint16_t)ps->bits, .size = (uint8_t)ps->size, .present = true};
         h->cons_id = ps->id;
         h->cons_array = !(flags & 2);
