@@ -579,13 +579,30 @@ enum {
     M_COMPRESS,
     M_EXTRACT,
     M_PUT_BACK,
+    M_CHECK,
 };
 
-static const char *const item_menu[] = {
-    "Open",    "Open with Notepad", "Open With…",    "Run in Terminal",   "",         "Copy",
-    "Cut",     "Rename…",           "Move to Trash", "Earlier Versions…", "Compress", "Extract Here",
-    "Put Back"};
+static const char *const item_menu[] = {"Open",
+                                        "Open with Notepad",
+                                        "Open With…",
+                                        "Run in Terminal",
+                                        "",
+                                        "Copy",
+                                        "Cut",
+                                        "Rename…",
+                                        "Move to Trash",
+                                        "Earlier Versions…",
+                                        "Compress",
+                                        "Extract Here",
+                                        "Put Back",
+                                        "Check Compatibility"};
 static int menu_map[ARRAY_SIZE(item_menu)];
+
+static bool is_program(const char *name)
+{
+    const char *ext = path_ext(name);
+    return ext && (!str_casecmp(ext, ".exe") || !str_casecmp(ext, ".dll"));
+}
 
 static bool is_archive(const char *name)
 {
@@ -667,6 +684,12 @@ static void pick_item(struct window *w, int index)
         break;
     }
 #endif
+    case M_CHECK: {
+        char line[PATH_MAX_LEN + 16];
+        ksnprintf(line, sizeof(line), "w32check '%s'", p);
+        gui_terminal_run(line);
+        break;
+    }
     case M_RUN: {
         char line[PATH_MAX_LEN + 8];
         ksnprintf(line, sizeof(line), "'%s'", p);
@@ -1163,7 +1186,8 @@ static void frame(struct ui *ui, void *data)
             bool in_trash = str_starts(f->path, TRASH), archive = is_archive(selected(f)->name);
             for (int i = 0; i < (int)ARRAY_SIZE(item_menu); i++)
                 if ((i != M_PUT_BACK || in_trash) && (i != M_WITH || WITH_ON) &&
-                    (i != M_EXTRACT || archive) && (i != M_COMPRESS || !in_trash)) {
+                    (i != M_EXTRACT || archive) && (i != M_COMPRESS || !in_trash) &&
+                    (i != M_CHECK || (WITH_ON && is_program(selected(f)->name)))) {
                     menu_map[n] = i;
                     labels[n++] = item_menu[i];
                 }

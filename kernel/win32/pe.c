@@ -1,7 +1,10 @@
+#include <synth/command.h>
 #include <synth/error.h>
 #include <synth/fmt.h>
 #include <synth/heap.h>
 #include <synth/log.h>
+#include <synth/path.h>
+#include <synth/shell.h>
 #include <synth/string.h>
 #include <synth/vmm.h>
 #include <synth/winpath.h>
@@ -1447,3 +1450,106 @@ void w32_unload_all(void)
     }
     w32->images = NULL;
 }
+
+#ifdef SYNTH_X32
+/* ---- the compatibility report: what a Windows program imports that SynthOS does not have ---- */
+
+static void report_dll(struct shell *sh, const struct pe_info *pe, const uint8_t *mem,
+                       const struct pe_import *imp, const char *dir, int *missing_dlls, int *missing_fns,
+                       int *total)
+{
+    char name[64], alias[64], path[PATH_MAX_LEN];
+    normalize(imp->dll, name, sizeof(name));
+    str_copy(alias, builtin_alias(name), sizeof(alias));
+    ksnprintf(path, sizeof(path), "%s/%s", dir, imp->dll);
+    bool local = vfs_exists(path), known = builtin_find(alias) || (pe->pe64 && w64_module_known(alias));
+    int count = 0, lacks = 0;
+    char list[200] = "";
+    const char *symbol;
+    uint32_t ordinal;
+    for (uint32_t i = 0; pe_thunk(mem, pe->image_size, imp, pe->pe64, i, &symbol, &ordinal) > 0 && i < 20000;
+         i++) {
+        count++;
+        if (local || !known)
+            continue;
+        const char *fn = symbol ? symbol : w32_builtin_ordinal_name(alias, ordinal);
+        bool have = fn && (nt_syscall_name(fn) ||
+                           (pe->pe64 ? w64_provides(alias, fn) : builtin_lookup(alias, fn) != NULL));
+        if (!have) {
+            lacks++;
+            if (strlen(list) + 40 < sizeof(list)) {
+                char one[48];
+                if (fn)
+                    ksnprintf(one, sizeof(one), "%s%s", list[0] ? ", " : "", fn);
+                else
+                    ksnprintf(one, sizeof(one), "%s#%u", list[0] ? ", " : "", ordinal);
+                str_append(list, one, sizeof(list));
+            } else if (!strstr(list, "…")) {
+                str_append(list, ", …", sizeof(list));
+            }
+        }
+    }
+    *total += count;
+    if (local)
+        sh_printf(sh, "  %-24s comes with the program (%d functions)\n", imp->dll, count);
+    else if (!known) {
+        sh_printf(sh, "  %-24s MISSING: the program cannot start without it\n", imp->dll);
+        (*missing_dlls)++;
+    } else if (lacks) {
+        sh_printf(sh, "  %-24s %d of %d functions missing: %s\n", imp->dll, lacks, count, list);
+        *missing_fns += lacks;
+    } else {
+        sh_printf(sh, "  %-24s all %d functions\n", imp->dll, count);
+    }
+}
+
+COMMAND(w32check, NULL, "system", "w32check <program.exe|dll>",
+        "a compatibility report: what a Windows program needs that SynthOS does not have yet")
+{
+    if (argc != 2)
+        return command_usage(sh, command_find("w32check"));
+    char path[PATH_MAX_LEN], dir[PATH_MAX_LEN];
+    if (path_resolve(sh->cwd, argv[1], path, sizeof(path)) != 0 &&
+        winpath_to_vfs(sh->cwd, argv[1], path, sizeof(path)) != 0)
+        return sh_error(sh, "w32check", "bad path %s", argv[1]);
+    char *file = NULL;
+    size_t size = 0;
+    struct pe_info pe;
+    if (vfs_read_all(path, &file, &size) != 0)
+        return sh_error(sh, "w32check", "cannot read %s", argv[1]);
+    if (!parse_headers((uint8_t *)file, size, &pe)) {
+        kfree(file);
+        return sh_error(sh, "w32check", "%s is not a Windows program", argv[1]);
+    }
+    uint8_t *mem = kzalloc(pe.image_size);
+    if (!mem) {
+        kfree(file);
+        return sh_error(sh, "w32check", "out of memory");
+    }
+    memcpy(mem, file, MIN(size, (size_t)MIN(pe.headers_size, pe.image_size)));
+    for (uint16_t i = 0; i < pe.sections; i++) {
+        struct pe_section s;
+        if (pe_section(&pe, size, size, i, &s))
+            memcpy(mem + s.va, file + s.ptr,
+                   MIN((size_t)s.copy, MIN(size - s.ptr, (size_t)(pe.image_size - s.va))));
+    }
+    str_copy(dir, path, sizeof(dir));
+    char *slash = strrchr(dir, '/');
+    if (slash)
+        *slash = 0;
+    sh_printf(sh, "%s: %s Windows program\n", path_basename(path), pe.pe64 ? "64-bit" : "32-bit");
+    struct pe_import imp = {0};
+    int dlls = 0, fns = 0, total = 0;
+    while (pe_import_next(&pe, mem, pe.image_size, &imp) > 0)
+        report_dll(sh, &pe, mem, &imp, dir, &dlls, &fns, &total);
+    if (dlls)
+        sh_printf(sh, "Will not start: %d librar%s missing\n", dlls, dlls == 1 ? "y is" : "ies are");
+    else if (!fns)
+        sh_printf(sh, "Should run: all %d functions it uses are there\n", total);
+    else
+        sh_printf(sh, "May run: %d of %d functions are missing and fail when it calls them\n", fns, total);
+    kfree(mem);
+    kfree(file);
+    return 0;
+}
+#endif
