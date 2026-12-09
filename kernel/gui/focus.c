@@ -1,5 +1,6 @@
 #include <synth/command.h>
 #include <synth/config.h>
+#include <synth/error.h>
 #include <synth/fmt.h>
 #include <synth/shell.h>
 #include <synth/string.h>
@@ -58,10 +59,83 @@ void focus_start(int minutes, const char *block)
     chrome_changed();
 }
 
+/* Quiet hours: Do Not Disturb turns itself on at the start of the window every day and off at its end (only
+   when it was the schedule that turned it on) */
+static int quiet_from = -1, quiet_to = -1; /* minutes of the day */
+static bool quiet_on;
+
+static void quiet_tick(void)
+{
+    if (quiet_from < 0)
+        return;
+    struct rtc_time t;
+    time_local(&t);
+    int now = t.hour * 60 + t.minute;
+    bool inside =
+        quiet_from <= quiet_to ? now >= quiet_from && now < quiet_to : now >= quiet_from || now < quiet_to;
+    if (inside == quiet_on)
+        return;
+    quiet_on = inside;
+    if (inside || gui_setting_on("dnd"))
+        setting_apply(shell_current(), "dnd", inside ? "on" : "off");
+    chrome_changed();
+}
+
+static void get_quiet(char *buf, size_t cap)
+{
+    if (quiet_from < 0)
+        str_copy(buf, "off", cap);
+    else
+        ksnprintf(buf, cap, "%02d:%02d-%02d:%02d", quiet_from / 60, quiet_from % 60, quiet_to / 60,
+                  quiet_to % 60);
+}
+
+static int set_quiet(struct shell *sh, const char *value)
+{
+    UNUSED(sh);
+    if (!strcmp(value, "off")) {
+        if (quiet_on && gui_setting_on("dnd"))
+            setting_apply(shell_current(), "dnd", "off");
+        quiet_from = quiet_to = -1;
+        quiet_on = false;
+        chrome_changed();
+        return 0;
+    }
+    long h1, m1, h2, m2;
+    const char *end;
+    h1 = str_to_long(value, &end, 10);
+    if (*end != ':')
+        return E_INVAL;
+    m1 = str_to_long(end + 1, &end, 10);
+    if (*end != '-')
+        return E_INVAL;
+    h2 = str_to_long(end + 1, &end, 10);
+    if (*end != ':')
+        return E_INVAL;
+    m2 = str_to_long(end + 1, &end, 10);
+    if (*end || h1 > 23 || h2 > 23 || m1 > 59 || m2 > 59 || h1 < 0 || h2 < 0 || m1 < 0 || m2 < 0)
+        return E_INVAL;
+    quiet_from = (int)(h1 * 60 + m1);
+    quiet_to = (int)(h2 * 60 + m2);
+    quiet_on = false;
+    quiet_tick();
+    return 0;
+}
+
+static const struct setting s_quiet = {"quiethours", "off|HH:MM-HH:MM",
+                                       "Do Not Disturb by itself every day between these times", get_quiet,
+                                       set_quiet};
+SETTING(s_quiet);
+
 void focus_tick(void)
 {
     if (focus_end && time_now() >= focus_end)
         focus_stop(true);
+    static uint32_t checked;
+    if (time_now() != checked) {
+        checked = time_now();
+        quiet_tick();
+    }
 }
 
 /* true when the app has to wait for the end of the session */

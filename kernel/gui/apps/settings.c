@@ -936,6 +936,12 @@ static void pane_sound(struct page *p)
            "Hey Synth and the assistant record from the microphone chosen here.");
     section(p, "Focus");
     toggle_setting(p, "Do Not Disturb", "Banners stay hidden; they still land in Notification Center", "dnd");
+    static const char *const quiet_labels[] = {"Off", "22:00 to 7:00", "23:00 to 8:00", "21:00 to 6:30",
+                                               "9:00 to 17:00"};
+    static const char *const quiet_values[] = {"off", "22:00-07:00", "23:00-08:00", "21:00-06:30",
+                                               "09:00-17:00"};
+    popup(p, "Quiet hours", "Do Not Disturb by itself every day", "quiethours", quiet_labels, quiet_values,
+          5);
     end(p, "Control Center and the moon in the menu bar turn it on and off too.");
     section(p, "Notifications");
     info(p, "Banners", "Top right, for a few seconds");
@@ -2059,6 +2065,11 @@ static void pane_privacy(struct page *p)
     if (!n)
         row(p, "No Windows program has used the network yet", NULL, 0, 0);
     end(p, "A program shows up here the first time it connects. Turn it off to block it.");
+    section(p, "Transparency");
+    if (button(p, "What the system did", "Settings it changed, rules it ran, programs that went online",
+               "Show"))
+        gui_terminal_run("activity");
+    end(p, NULL);
 #endif
 }
 

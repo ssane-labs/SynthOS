@@ -4,8 +4,10 @@
 #include <synth/error.h>
 #include <synth/fmt.h>
 #include <synth/heap.h>
+#include <synth/log.h>
 #include <synth/shell.h>
 #include <synth/string.h>
+#include <synth/time.h>
 #include <synth/vfs.h>
 #if CONFIG_GUI
 #include <synth/gui.h>
@@ -125,6 +127,65 @@ COMMAND(appperm, NULL, "net", "appperm [list | <program> network allow|block]",
         return command_usage(sh, command_find("appperm"));
     int err = appperm_set(argv[1], argv[2], !strcmp(argv[3], "allow"));
     return err ? sh_error(sh, "appperm", "%s", err_str(err)) : 0;
+}
+
+/* What the system did by itself since the start: settings it changed, rules it ran, programs that went online
+   and restore points it made, so nothing happens behind the user's back. */
+COMMAND(activity, NULL, "system", "activity",
+        "what the system did by itself: settings, rules, network, restore points")
+{
+    UNUSED(argc);
+    UNUSED(argv);
+    const char *name, *was, *now;
+    uint32_t t;
+    sh_puts(sh, "Settings changed since the start\n");
+    int n = 0;
+    for (; setting_history(n, &name, &was, &now, &t) == 0 && n < 12; n++) {
+        char when[24];
+        time_format(t + (uint32_t)(time_zone() * 60), when, sizeof(when));
+        sh_printf(sh, "  %s  %s: %s -> %s\n", when + 11, name, was, now);
+    }
+    if (!n)
+        sh_puts(sh, "  none\n");
+    sh_puts(sh, "Rules that ran\n");
+    char *log = kmalloc(CONFIG_LOG_SIZE + 1);
+    int rules = 0;
+    if (log) {
+        log_snapshot(log, CONFIG_LOG_SIZE + 1);
+        for (char *line = log; line && *line;) {
+            char *nl = strchr(line, '\n');
+            if (nl)
+                *nl = 0;
+            char *hit = strstr(line, "] rules: ");
+            if (hit && rules++ < 12)
+                sh_printf(sh, "  %s\n", hit + 9);
+            line = nl ? nl + 1 : NULL;
+        }
+        kfree(log);
+    }
+    if (!rules)
+        sh_puts(sh, "  none\n");
+    sh_puts(sh, "Programs that used the network\n");
+    load();
+    int online = 0;
+    for (int i = 0; i < count; i++)
+        if (!strcmp(perms[i].what, "network")) {
+            sh_printf(sh, "  %s%s\n", perms[i].program, perms[i].allow ? "" : " (blocked)");
+            online++;
+        }
+    if (!online)
+        sh_puts(sh, "  none\n");
+    sh_puts(sh, "Restore points\n");
+    struct vdir d;
+    struct vfs_dirent e;
+    int points = 0;
+    if (vfs_opendir("/home/.restore", &d) == 0) {
+        while (vfs_readdir(&d, &e) == 0)
+            points += e.name[0] != '.';
+        vfs_closedir(&d);
+    }
+    sh_printf(sh, "  %d kept; 'restore list' shows them\n", points);
+    return 0;
 }
 
 #endif
