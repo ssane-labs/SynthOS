@@ -1,8 +1,9 @@
 /* cert64: CryptoAPI certificate chains from a 64-bit program (CertGetCertificateChain and the policy check)
  */
 #include <stdio.h>
-#include <wincrypt.h>
 #include <windows.h>
+
+#include <wincrypt.h> /* after windows.h */
 
 int main(void)
 {
