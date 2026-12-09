@@ -45,12 +45,65 @@ void time_to_rtc(uint32_t epoch, struct rtc_time *t)
     t->day = (uint8_t)(days + 1);
 }
 
+/* The time in milliseconds: the clock chip read every ten seconds at most, the timer counting in between, so
+   asking is cheap and the time never runs back by a part of a second. A reading two seconds off the count
+   (after sleep, or the clock set) moves it to the chip's. */
+#ifdef __x86_64__
+#define RTC_RESYNC_MS 10000
+static uint64_t anchor_ms, anchor_ticks, checked_ticks;
+static bool anchored;
+static volatile int anchor_busy;
+
+uint64_t time_now_ms(void)
+{
+    uint32_t flags = hal_irq_save();
+    while (__atomic_exchange_n(&anchor_busy, 1, __ATOMIC_ACQUIRE))
+        __asm__ volatile("pause");
+    uint64_t ticks = hal_ticks_ms();
+    uint64_t now = anchor_ms + (ticks - anchor_ticks);
+    bool check = !anchored || ticks - checked_ticks >= RTC_RESYNC_MS;
+    __atomic_store_n(&anchor_busy, 0, __ATOMIC_RELEASE);
+    hal_irq_restore(flags);
+    if (!check)
+        return now;
+    struct rtc_time t;
+    hal_rtc(&t);
+    uint64_t chip = (uint64_t)time_from_rtc(&t) * 1000;
+    flags = hal_irq_save();
+    while (__atomic_exchange_n(&anchor_busy, 1, __ATOMIC_ACQUIRE))
+        __asm__ volatile("pause");
+    checked_ticks = ticks;
+    int64_t off = (int64_t)(chip - now);
+    if (!anchored || off > 2000 || off < -2000) {
+        anchor_ms = chip;
+        anchor_ticks = ticks;
+        anchored = true;
+        now = chip;
+    }
+    __atomic_store_n(&anchor_busy, 0, __ATOMIC_RELEASE);
+    hal_irq_restore(flags);
+    return now;
+}
+
+uint32_t time_now(void)
+{
+    return (uint32_t)(time_now_ms() / 1000);
+}
+#else /* the 32-bit kernel has no room to spare: the chip every time */
+static bool anchored;
+
+uint64_t time_now_ms(void)
+{
+    return (uint64_t)time_now() * 1000;
+}
+
 uint32_t time_now(void)
 {
     struct rtc_time t;
     hal_rtc(&t);
     return time_from_rtc(&t);
 }
+#endif
 
 /* The hardware clock keeps UTC; clocks people read add the time zone. Windows keeps it in local time instead,
    so next to Windows ("auto" on a system installed from Windows, or "local") hal_rtc takes the zone off. */
@@ -61,6 +114,7 @@ static void rtc_sync(void)
 {
     bool local = rtc_mode == 2 || (rtc_mode == 0 && vfs_exists("/home/.from-windows"));
     hal_rtc_shift = local ? zone_minutes : 0;
+    anchored = false; /* the chip's reading means another time now */
 }
 
 void time_local(struct rtc_time *t)

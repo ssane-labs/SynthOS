@@ -613,7 +613,7 @@ static BOOL WINAPI QueryPerformanceFrequency(LONGLONG *freq)
 
 static uint64_t now_filetime(void)
 {
-    return ((uint64_t)time_now() + 11644473600ull) * 10000000ull + (hal_ticks_ms() % 1000) * 10000ull;
+    return (time_now_ms() + 11644473600000ull) * 10000ull;
 }
 
 static void WINAPI GetSystemTimeAsFileTime(FILETIME *ft)
@@ -651,7 +651,7 @@ static void WINAPI GetSystemTime(SYSTEMTIME *st)
 
 static void WINAPI GetLocalTime(SYSTEMTIME *st)
 {
-    to_systemtime(now_filetime(), st);
+    to_systemtime(now_filetime() + (uint64_t)((int64_t)time_zone() * 60 * 10000000), st);
 }
 
 static BOOL WINAPI FileTimeToSystemTime(const FILETIME *ft, SYSTEMTIME *st)

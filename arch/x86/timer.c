@@ -1,4 +1,5 @@
 #include <synth/hal.h>
+#include <synth/string.h>
 #include <synth/time.h>
 
 #include "io.h"
@@ -149,20 +150,54 @@ static uint8_t bcd(uint8_t v, bool binary)
     return binary ? v : (uint8_t)((v >> 4) * 10 + (v & 0x0f));
 }
 
+struct cmos_clock {
+    uint8_t second, minute, hour, day, month, year, status;
+};
+
+static void cmos_read(struct cmos_clock *c)
+{
+    while (cmos(0x0a) & 0x80) /* an update in progress: the registers are half new */
+        ;
+    c->second = cmos(0x00);
+    c->minute = cmos(0x02);
+    c->hour = cmos(0x04);
+    c->day = cmos(0x07);
+    c->month = cmos(0x08);
+    c->year = cmos(0x09);
+    c->status = cmos(0x0b);
+}
+
+/* The clock chip answers through one index port: two processors asking at once (a Windows program's threads
+   ask the time all the time) would read each other's registers, and the clock would jump by hours. One reader
+   at a time, interrupts off, and the same values twice in a row so an update in between cannot tear them. */
+static volatile int rtc_busy;
+
 void hal_rtc(struct rtc_time *t)
 {
-    while (cmos(0x0a) & 0x80)
-        ;
-    uint8_t status = cmos(0x0b);
-    bool binary = status & 0x04;
-    uint8_t hour = cmos(0x04);
-    bool pm = !(status & 0x02) && (hour & 0x80);
-    t->second = bcd(cmos(0x00), binary);
-    t->minute = bcd(cmos(0x02), binary);
-    t->hour = bcd(hour & 0x7f, binary);
-    t->day = bcd(cmos(0x07), binary);
-    t->month = bcd(cmos(0x08), binary);
-    t->year = (uint16_t)(2000 + bcd(cmos(0x09), binary));
+    uint32_t flags = hal_irq_save();
+    while (__atomic_exchange_n(&rtc_busy, 1, __ATOMIC_ACQUIRE))
+        __asm__ volatile("pause");
+    struct cmos_clock a;
+    cmos_read(&a);
+#ifdef __x86_64__ /* the 32-bit kernel has no room for the second look */
+    struct cmos_clock b;
+    for (int tries = 0; tries < 5; tries++) {
+        cmos_read(&b);
+        if (!memcmp(&a, &b, sizeof(a)))
+            break;
+        a = b;
+    }
+#endif
+    __atomic_store_n(&rtc_busy, 0, __ATOMIC_RELEASE);
+    hal_irq_restore(flags);
+    bool binary = a.status & 0x04;
+    bool pm = !(a.status & 0x02) && (a.hour & 0x80);
+    t->second = bcd(a.second, binary);
+    t->minute = bcd(a.minute, binary);
+    t->hour = bcd(a.hour & 0x7f, binary);
+    t->day = bcd(a.day, binary);
+    t->month = bcd(a.month, binary);
+    t->year = (uint16_t)(2000 + bcd(a.year, binary));
     if (pm)
         t->hour = (uint8_t)((t->hour + 12) % 24);
     if (hal_rtc_shift)
