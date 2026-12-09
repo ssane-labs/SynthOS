@@ -553,10 +553,11 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
   положение.
   Сделано: в инспекторе каждого виджета «Text» (Default/Bold/Mono) и «Color»; положение — перетаскиванием в
   режиме правки. На экране блокировки инспектор открывается щелчком по виджету в режиме правки.
-- [ ] 43.11. Перерисовать значки (отмечены пользователем на картинке со всеми значками): Calculator, Paint, System
+- [x] 43.11. Перерисовать значки (отмечены пользователем на картинке со всеми значками): Calculator, Paint, System
   Monitor, Mines, Power, Logo, Info, Files, Launchpad, корзина полная, USB, браузер, Music, Video, Installer,
   Screenshot, App Store, Games, System Information, Network Utility, Disk Utility, Timeline, Assistant, Backups,
   Network Drive. Свои рисунки в стиле macOS (значки Apple копировать нельзя). См. также 41.30.
+  Сделано: все 25 нарисованы заново (`tools/mkicons.py`), крупнее и объёмнее, в одном свете.
 
 ## 44. Отзыв от 09.12.2026: после переустановки из Windows
 
