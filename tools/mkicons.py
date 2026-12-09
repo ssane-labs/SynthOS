@@ -586,8 +586,45 @@ class Tile:
         return out
 
 
+# The icons in one color each: the tile follows the theme (near white, or graphite in dark mode) and everything on
+# it keeps its light and shade but takes the icon's one accent hue; greys and whites stay as they are.
+MONO = True
+# each icon's one color, after what it does
+ACCENTS = {"notepad_art": "f5b800", "terminal_art": "30d158", "mines_art": "34c759", "logo_art": "ff9f0a",
+           "files_art": "0a84ff", "launchpad_art": "5e5ce6", "photos_art": "ff375f", "music_art": "ff2d55",
+           "video_art": "af52de", "viewer_art": "0a84ff", "store_art": "0a84ff", "code_art": "5e5ce6",
+           "games_art": "ff453a", "clock_art": "ff9f0a", "weather_art": "0a84ff", "notes_art": "ffcc00",
+           "console_art": "ffb000", "diskutil_art": "0a84ff", "timeline_art": "af52de", "reader_art": "ff3b30",
+           "assistant_art": "bf5af2", "mail_art": "0a84ff", "calendar_art": "ff3b30", "netdrive_art": "64d2ff",
+           "exe_art": "0a84ff", "settings_art": "8e8e93"}
+LIGHT_TILE = ((251, 251, 253, 255), (226, 228, 234, 255))
+DARK_TILE = ((62, 62, 68, 255), (30, 30, 34, 255))
+
+
+def hue_of(c):
+    import colorsys
+    h, sat, v = colorsys.rgb_to_hsv(c[0] / 255, c[1] / 255, c[2] / 255)
+    return h, sat
+
+
+def mono_recolor(img, accent):
+    import numpy as np
+    import colorsys
+    ah, asat, av = colorsys.rgb_to_hsv(accent[0] / 255, accent[1] / 255, accent[2] / 255)
+    a = img.getchannel("A")
+    hsv = np.array(img.convert("RGB").convert("HSV")).astype(np.int32)
+    sat = hsv[..., 1]
+    colored_px = sat > 46
+    hsv[..., 0] = np.where(colored_px, int(ah * 255), hsv[..., 0])
+    hsv[..., 1] = np.where(colored_px, np.maximum(sat, int(asat * 200)), sat)
+    out = Image.fromarray(hsv.astype(np.uint8), "HSV").convert("RGB").convert("RGBA")
+    out.putalpha(a)
+    return out
+
+
 class Art:
-    def __init__(self, top, bottom, box=BODY, glow=70):
+    def __init__(self, top, bottom, box=BODY, glow=70, accent=None):
+        self.accent = accent
         self.box = box
         self.mask = squircle_mask(box)
         self.top, self.bottom, self.glow = top, bottom, glow
@@ -643,7 +680,19 @@ class Art:
             out.putalpha(ImageChops.multiply(out.getchannel("A"), ImageChops.invert(self.mask)))
             fg.alpha_composite(out)
         fg.alpha_composite(Image.composite(top, blank(), self.mask))
-        return Tile(fg, self.top, self.bottom, self.glow, self.box)
+        if not MONO:
+            return Tile(fg, self.top, self.bottom, self.glow, self.box)
+        acc = self.accent
+        if acc is None:
+            import inspect
+            acc = ACCENTS.get(inspect.stack()[1].function)
+            acc = hexc(acc) if acc else None
+        if acc is None:
+            mid = tuple((self.top[i] + self.bottom[i]) // 2 for i in range(3))
+            acc = mid if hue_of(mid)[1] > 0.2 else hexc("0a84ff")
+        t = Tile(mono_recolor(fg, acc), LIGHT_TILE[0], LIGHT_TILE[1], 0, self.box)
+        t.dtop, t.dbottom, t.dglow = DARK_TILE[0], DARK_TILE[1], 0
+        return t
 
 
 def gloss(box):
@@ -957,77 +1006,6 @@ def badge(art, cx, cy, r, top, bottom):
     return m
 
 
-def calc_art():
-    """A graphite calculator: a deep glass display with thin digits over round keys, the operators orange."""
-    art = Art(hexc("5d6068"), hexc("1c1d21"))
-    art.put(rr4((40, 40, 216, 100), 16), (hexc("08090b"), hexc("1b1d22")), 0, 2, 20, 60)
-    art.put(text_at("42", INTER_LIGHT, 50, (204, 92), "rs"), (hexc("ffffff"), hexc("d8dadf")))
-    for row in range(3):
-        for col in range(4):
-            cx, cy = 62 + col * 44, 130 + row * 40
-            if col == 3:
-                p = (hexc("ffb84d"), hexc("f27d00"))
-            elif row == 0:
-                p = (hexc("d9dbe0"), hexc("a3a7af"))
-            else:
-                p = (hexc("5f636b"), hexc("3a3d43"))
-            art.put(ellipse4((cx - 18, cy - 18, cx + 18, cy + 18)), p, 50, 2, 100, 50)
-    for cy, glyph in ((130, "×"), (170, "−"), (210, "+")):
-        art.put(text_at(glyph, INTER_BOLD, 30, (194, cy + 1)), hexc("ffffff"))
-    return art.done()
-
-
-def paint_art():
-    """A wooden palette with glossy blobs of paint and a big brush with paint on its tip, on warm paper."""
-    art = Art(hexc("fffaf1"), hexc("eadbc4"))
-
-    def palette(d):
-        d.ellipse([30, 50, 222, 212], fill=255)
-        d.ellipse([166, 160, 236, 230], fill=0)
-        d.ellipse([132, 146, 160, 174], fill=0)
-    pm = mask_of(palette)
-    art.put(pm, (hexc("e9b878"), hexc("b97a3c")), 80, 4, 120, 60)
-    grain = Image.new("L", (1, S))
-    for y in range(S):
-        grain.putpixel((0, y), int(128 + 30 * math.sin(y * 0.9) + 20 * math.sin(y * 2.3 + 1)))
-    grain = grain.resize((S, S))
-    art.clip(pm, Image.merge("RGBA", (grain, grain.point(lambda v: v * 3 // 4), grain.point(lambda v: v // 2),
-                                       Image.new("L", (S, S), 22))), pm)
-    for (x, y, c1, c2) in ((56, 100, "ff6b5e", "d02a1e"), (92, 70, "ffd84a", "ee9f00"), (138, 70, "6fe08b", "1f9e45"),
-                           (178, 96, "6db8ff", "1a63d8"), (62, 146, "c28cff", "7440de")):
-        art.put(ellipse4((x, y, x + 36, y + 32)), (hexc(c1), hexc(c2)), 40, 3, 110, 60)
-        art.put(ellipse4((x + 8, y + 5, x + 20, y + 13)), (255, 255, 255, 190), blur=1)
-    k = (-42, 166, 168)
-    brush = rotated(rr4((96, 160, 230, 178), 8), *k)
-    art.shadow(brush, 80, 5, 6)
-    art.clip(rotated(rr4((96, 160, 176, 178), 8), *k), (hexc("3a3d44"), hexc("15161a")), brush)
-    art.clip(rotated(rr4((174, 158, 202, 180), 3), *k), (hexc("f4f5f7"), hexc("9aa0aa")), brush)
-    art.put(rotated(lambda d: d.polygon([(200, 158), (222, 160), (242, 169), (222, 178), (200, 180)], fill=255), *k),
-            (hexc("f2d29a"), hexc("c99c55")))
-    art.put(rotated(poly4([(222, 160), (242, 169), (222, 178)]), *k), (hexc("6db8ff"), hexc("1a63d8")))
-    art.clip(rotated(rr4((96, 161, 176, 166), 3), *k), (255, 255, 255, 70), brush)
-    return art.done()
-
-
-def monitor_art():
-    """A small aluminium display with a bright green load graph over a faint grid."""
-    art = Art(hexc("f3f4f7"), hexc("b5bbc5"))
-    art.put(rr4((34, 46, 222, 196), 20), (hexc("3a3d44"), hexc("16171b")), 80, 3, 60, 40)
-    scr = mask_of(rr4((44, 56, 212, 186), 12))
-    art.put(scr, radial(128, 80, 170, hexc("10261a"), hexc("040806")))
-    for i in range(1, 4):
-        art.clip(rr4((44, 56 + i * 32.5, 212, 57 + i * 32.5), 0), (120, 255, 160, 34), scr)
-        art.clip(rr4((44 + i * 42, 56, 45 + i * 42, 186), 0), (120, 255, 160, 34), scr)
-    pts = [(46, 160), (72, 140), (96, 150), (122, 100), (146, 126), (170, 78), (210, 98)]
-    art.clip(lambda d: d.polygon(pts + [(210, 186), (46, 186)], fill=255), ((90, 255, 140, 130), (90, 255, 140, 0)), scr)
-    art.clip(line4(pts, 22), (80, 255, 140, 70), scr)
-    art.clip(line4(pts, 8), (hexc("d6ffe0"), hexc("3ee07a")), scr)
-    art.put(ellipse4((164, 72, 176, 84)), hexc("ffffff"))
-    art.clip(poly4([(44, 56), (150, 56), (90, 186), (44, 186)]), ((255, 255, 255, 26), (255, 255, 255, 0)), scr)
-    art.put(rr4((108, 196, 148, 214), 4), (hexc("c9ced6"), hexc("8e96a2")), 30)
-    return art.done()
-
-
 def mines_art():
     """A glossy black mine with spikes and a red flag planted beside it on a field of raised tiles."""
     art = Art(hexc("8ee08f"), hexc("2f9a4c"))
@@ -1055,37 +1033,12 @@ def mines_art():
     return art.done()
 
 
-def power_icon():
-    """Shut down: a recessed glass button in a silver tile, the power sign glowing white-blue."""
-    art = Art(hexc("f1f3f6"), hexc("aab1bc"))
-    art.put(ellipse4((46, 46, 210, 210)), (hexc("9aa1ac"), hexc("eef0f3")), 0, 0)
-    art.put(ellipse4((54, 54, 202, 202)), radial(110, 90, 160, hexc("3d424c"), hexc("0d0e11")), 60, 3, 70, 40)
-    ring = mask_of(lambda d: d.arc([84, 84, 172, 172], 300, 240, fill=255, width=15))
-    bar = mask_of(rr4((120, 66, 136, 128), 8))
-    sym = ImageChops.lighter(ring, bar)
-    art.put(sym, (100, 190, 255, 170), blur=8)
-    art.put(sym, (hexc("ffffff"), hexc("bfe2ff")))
-    art.put(gloss((54, 54, 202, 202)), ((255, 255, 255, 60), (255, 255, 255, 0)))
-    return art.done()
-
-
 def logo_art():
     """The SynthOS mark: a warm sun breaking into two dunes, glowing over a violet dusk."""
     art = Art(hexc("6a5cff"), hexc("24135e"))
     art.put(ellipse4((38, 34, 218, 214)), (255, 170, 110, 90), blur=18)
     m = mirage_mask((S, S), 128, 124, 70)
     art.put(m, (hexc("fff3c9"), hexc("ff8a3d")), 70, 3, 140, 40)
-    return art.done()
-
-
-def info_icon():
-    """About: a glossy blue sphere with a white i, on a light tile."""
-    art = Art(hexc("fbfcfe"), hexc("d3dae5"))
-    s = (48, 48, 208, 208)
-    art.put(ellipse4(s), radial(108, 86, 170, hexc("7cc4ff"), hexc("0f4fc8")), 90, 3, 120, 60)
-    art.put(ellipse4((115, 76, 141, 102)), hexc("ffffff"), 30)
-    art.put(rr4((114, 114, 142, 180), 10), (hexc("ffffff"), hexc("e3ecfa")), 30)
-    art.put(gloss(s), ((255, 255, 255, 120), (255, 255, 255, 0)))
     return art.done()
 
 
@@ -1115,53 +1068,6 @@ def launchpad_art():
         x, y = 44 + (i % 3) * 58, 44 + (i // 3) * 58
         art.put(squircle_mask((x, y, x + 52, y + 52)), (hexc(c1), hexc(c2)), 60, 3, 140, 50)
         art.put(gloss((x, y, x + 52, y + 52)), ((255, 255, 255, 90), (255, 255, 255, 0)))
-    return art.done()
-
-
-def usb_art():
-    """A flash drive standing up: a silver plug on top and an orange body with the USB mark."""
-    art = Art(hexc("f6f7f9"), hexc("c2c8d1"))
-    art.put(rr4((98, 30, 158, 92), 6), (hexc("f4f5f7"), hexc("9aa1ac")), 50, 2)
-    art.put(rr4((110, 44, 122, 56), 2), hexc("4a4e57"))
-    art.put(rr4((134, 44, 146, 56), 2), hexc("4a4e57"))
-    body = rr4((72, 80, 184, 228), 26)
-    art.put(body, (hexc("ffb35c"), hexc("e8641a")), 90, 4, 140, 60)
-    cx, cy = 128, 156
-
-    def mark(d):
-        d.line([(cx, cy - 34), (cx, cy + 34)], fill=255, width=7)
-        d.polygon([(cx - 12, cy - 30), (cx + 12, cy - 30), (cx, cy - 50)], fill=255)
-        d.line([(cx, cy + 4), (cx - 24, cy - 12), (cx - 24, cy - 22)], fill=255, width=6, joint="curve")
-        d.line([(cx, cy + 16), (cx + 24, cy), (cx + 24, cy - 10)], fill=255, width=6, joint="curve")
-        d.ellipse([cx - 11, cy + 28, cx + 11, cy + 50], fill=255)
-        d.ellipse([cx - 31, cy - 31, cx - 17, cy - 17], fill=255)
-        d.rectangle([cx + 18, cy - 22, cx + 30, cy - 10], fill=255)
-    art.put(mark, (255, 255, 255, 235), 40)
-    art.put(rr4((84, 86, 172, 130), 20), ((255, 255, 255, 70), (255, 255, 255, 0)))
-    return art.done()
-
-
-def browser_art():
-    """A glossy globe with soft green land and a white arrow pointer over it."""
-    art = Art(hexc("e9f5ff"), hexc("a9cdf3"))
-    s = (40, 40, 210, 210)
-    g = ellipse4(s)
-    art.put(g, radial(100, 84, 180, hexc("8fe0ff"), hexc("0a52c4")), 90, 3, 120, 60)
-    land = mask_of(lambda d: (d.polygon([(58, 96), (92, 66), (124, 74), (116, 106), (88, 120), (76, 150), (58, 134)],
-                                        fill=255),
-                              d.polygon([(130, 124), (170, 110), (196, 134), (180, 172), (150, 190), (138, 160)],
-                                        fill=255),
-                              d.ellipse([140, 62, 174, 88], fill=255)))
-    art.clip(land.filter(ImageFilter.GaussianBlur(2)), (hexc("9ff0b0"), hexc("2fae5c")), g)
-    for k in (0.4, 0.78):
-        art.clip(ellipse4((125 - 85 * k, 40, 125 + 85 * k, 210), True, 2), (255, 255, 255, 70), g)
-    for y in (84, 125, 166):
-        art.clip(rr4((30, y - 1, 220, y + 1), 1), (255, 255, 255, 60), g)
-    art.put(gloss(s), ((255, 255, 255, 130), (255, 255, 255, 0)))
-    arrow = [(150, 142), (150, 224), (170, 206), (184, 234), (198, 228), (184, 200), (210, 198)]
-    art.put(poly4(arrow), hexc("ffffff"), 90)
-    art.put(poly4([(156, 156), (156, 210), (171, 196), (186, 225), (191, 222), (178, 194), (198, 193)]),
-            (hexc("2b2d33"), hexc("0c0d10")))
     return art.done()
 
 
@@ -1207,35 +1113,6 @@ def video_art():
     return art.done()
 
 
-def installer_art():
-    """An open cardboard box with a blue arrow going into it."""
-    art = Art(hexc("f6f7f9"), hexc("c9ced6"))
-    art.put(poly4([(52, 120), (204, 120), (228, 96), (28, 96)]), (hexc("f0cf9c"), hexc("d8a865")), 40)
-    art.put(poly4([(52, 120), (128, 120), (128, 132), (40, 132)]), (0, 0, 0, 40), blur=2)
-    art.put(rr4((52, 118, 204, 222), 10), (hexc("e8bb78"), hexc("b97f3e")), 90, 3, 120, 50)
-    art.put(rr4((114, 118, 142, 222), 0), (hexc("f6dcae"), hexc("e0b06a")))
-    art.put(rr4((108, 30, 148, 100), 10), (hexc("6cc0ff"), hexc("1a6fe0")), 60, 2)
-    art.put(poly4([(76, 90), (180, 90), (128, 146)]), (hexc("4fb0ff"), hexc("165fd0")), 70, 2)
-    return art.done()
-
-
-def screenshot_art():
-    """White selection corners around a small silver camera on a graphite tile."""
-    art = Art(hexc("5a5f6a"), hexc("1d1f24"))
-
-    def brackets(d):
-        for x0, y0, dx, dy in ((48, 56, 1, 1), (208, 56, -1, 1), (48, 200, 1, -1), (208, 200, -1, -1)):
-            d.line([(x0, y0 + dy * 34), (x0, y0), (x0 + dx * 34, y0)], fill=255, width=10, joint="curve")
-    art.put(brackets, (hexc("ffffff"), hexc("dfe2e8")), 60)
-    art.put(rr4((106, 82, 150, 100), 6), (hexc("e8ebef"), hexc("b0b6c0")))
-    art.put(rr4((72, 94, 184, 172), 18), (hexc("f4f5f7"), hexc("a9b0ba")), 80, 3, 120, 50)
-    art.put(ellipse4((100, 102, 156, 158)), (hexc("4a4e57"), hexc("15161a")), 30, 2)
-    art.put(ellipse4((108, 110, 148, 150)), radial(122, 122, 30, hexc("6fb2ff"), hexc("0b1a33")))
-    art.put(ellipse4((116, 116, 128, 128)), (255, 255, 255, 200))
-    art.put(ellipse4((160, 104, 172, 116)), hexc("ff9f2e"))
-    return art.done()
-
-
 def store_art():
     """A white shopping bag with three little app tiles standing in it, on a blue tile."""
     art = Art(hexc("6fd0ff"), hexc("1660e6"))
@@ -1269,44 +1146,6 @@ def games_art():
     for cx in (106, 150):
         art.put(ellipse4((cx - 13, 142, cx + 13, 168)), (hexc("5a5e68"), hexc("1d1e23")), 30, 2)
     art.put(gloss((56, 90, 200, 150)), ((255, 255, 255, 70), (255, 255, 255, 0)))
-    return art.done()
-
-
-def sysinfo_art():
-    """A processor with gold pins on a light tile, a blue i badge on its face."""
-    art = Art(hexc("f6f7f9"), hexc("c2c8d2"))
-    for i in range(5):
-        p = 76 + i * 26
-        for box in ((p - 5, 36, p + 5, 62), (p - 5, 194, p + 5, 220), (36, p - 5, 62, p + 5), (194, p - 5, 220, p + 5)):
-            art.put(rr4(box, 4), (hexc("ffe59a"), hexc("c98d1c")), 20)
-    art.put(rr4((56, 56, 200, 200), 22), (hexc("3d424d"), hexc("15171c")), 80, 3, 70, 40)
-    art.put(rr4((70, 70, 186, 186), 14), (hexc("4b5160"), hexc("23262d")))
-    badge(art, 128, 128, 40, "5fb0ff", "1a5fd8")
-    art.put(ellipse4((120, 98, 136, 114)), hexc("ffffff"))
-    art.put(rr4((119, 120, 137, 160), 6), hexc("ffffff"))
-    return art.done()
-
-
-def netutil_art():
-    """A green radar on a night-blue tile: rings, a sweeping beam and two found devices."""
-    art = Art(hexc("1f3550"), hexc("070b14"))
-    disc = mask_of(ellipse4((36, 36, 220, 220)))
-    art.put(disc, radial(128, 128, 96, hexc("0f3a2a"), hexc("061510")), 60, 2)
-    for r in (92, 64, 36):
-        art.clip(ellipse4((128 - r, 128 - r, 128 + r, 128 + r), True, 3), (90, 255, 160, 90), disc)
-    art.clip(rr4((36, 127, 220, 129), 1), (90, 255, 160, 60), disc)
-    art.clip(rr4((127, 36, 129, 220), 1), (90, 255, 160, 60), disc)
-    sweep = Image.new("L", (S, S), 0)
-    for k in range(24):
-        sweep = ImageChops.lighter(sweep, mask_of(lambda d, k=k: d.pieslice([36, 36, 220, 220], 290 + k * 2.5,
-                                                                             292.5 + k * 2.5, fill=10 + k * 9)))
-    art.clip(sweep, (90, 255, 160, 255), disc)
-    art.clip(line4([(128, 128), (128 + 92 * math.cos(math.radians(350)), 128 + 92 * math.sin(math.radians(350)))], 4),
-             hexc("caffdf"), disc)
-    for cx, cy in ((168, 96), (92, 160)):
-        art.put(ellipse4((cx - 12, cy - 12, cx + 12, cy + 12)), (120, 255, 170, 120), blur=4)
-        art.put(ellipse4((cx - 6, cy - 6, cx + 6, cy + 6)), hexc("e6fff0"))
-    art.put(gloss((36, 36, 220, 220)), ((255, 255, 255, 40), (255, 255, 255, 0)))
     return art.done()
 
 
@@ -1365,32 +1204,6 @@ def assistant_art():
     return art.done()
 
 
-def backup_art():
-    """A white clock face with ticks inside a green arrow turning back, on a green tile."""
-    art = Art(hexc("4cd98f"), hexc("0b6b3a"))
-    cx = cy = 128
-
-    def ring(d):
-        d.arc((40, 40, 216, 216), 165, 480, fill=255, width=16)
-    art.put(ring, (hexc("ffffff"), hexc("d4f2e2")), 60, 3)
-    a = math.radians(165)
-    tx, ty = cx + 80 * math.cos(a), cy + 80 * math.sin(a)
-    art.put(poly4([(tx - 26, ty - 8), (tx + 24, ty - 8), (tx - 1, ty + 26)]), (hexc("ffffff"), hexc("d4f2e2")), 60, 2)
-    art.put(ellipse4((70, 70, 186, 186)), (hexc("ffffff"), hexc("e8f3ed")), 60, 3)
-
-    def ticks(d):
-        for i in range(12):
-            t = math.radians(i * 30)
-            r0 = 44 if i % 3 else 40
-            d.line([(cx + r0 * math.sin(t), cy - r0 * math.cos(t)), (cx + 50 * math.sin(t), cy - 50 * math.cos(t))],
-                   fill=255, width=4 if i % 3 == 0 else 2)
-    art.put(ticks, hexc("7a8a82"))
-    art.put(line4([(cx, cy), (cx, cy - 34)], 8), hexc("1c3b2e"))
-    art.put(line4([(cx, cy), (cx + 24, cy + 14)], 8), hexc("1c3b2e"))
-    art.put(ellipse4((cx - 7, cy - 7, cx + 7, cy + 7)), hexc("1fa760"))
-    return art.done()
-
-
 def netdrive_art():
     """A silver drive with a blue globe badge: a disk that lives on the network."""
     art = Art(hexc("e9f2ff"), hexc("a8c3ea"))
@@ -1401,6 +1214,205 @@ def netdrive_art():
         art.clip(ellipse4((cx - r * k, cy - r, cx + r * k, cy + r), True, 3), (255, 255, 255, 200), g)
     for dy in (-20, 0, 20):
         art.clip(rr4((cx - r, cy + dy - 1.5, cx + r, cy + dy + 1.5), 1), (255, 255, 255, 200), g)
+    return art.done()
+
+
+# ---------------------------------------------------------------- twelve icons drawn from nothing (feedback 09.12, II)
+
+
+def key_cap(art, box, r, paint, glyph=None, ink=None):
+    art.put(rr4(box, r), paint, 70, 3, 150, 50)
+    art.put(rr4((box[0] + 4, box[1] + 3, box[2] - 4, box[1] + (box[3] - box[1]) * 0.45), r - 3),
+            ((255, 255, 255, 70), (255, 255, 255, 0)))
+    if glyph:
+        art.put(glyph, ink)
+
+
+def calc_art():
+    """Four big keys, the operators of arithmetic; the equals key orange."""
+    art = Art(hexc("ffffff"), hexc("e6e6ea"), accent=hexc("ff9500"))
+    grey = (hexc("ffffff"), hexc("dcdde2"))
+    ink = hexc("3a3a3e")
+    key_cap(art, (40, 40, 122, 122), 24, grey, line4([(62, 81), (100, 81)], 11), ink)
+    art.put(line4([(81, 62), (81, 100)], 11), ink)
+    key_cap(art, (134, 40, 216, 122), 24, grey, line4([(156, 81), (194, 81)], 11), ink)
+    key_cap(art, (40, 134, 122, 216), 24, grey, line4([(64, 158), (98, 192)], 11), ink)
+    art.put(line4([(98, 158), (64, 192)], 11), ink)
+    key_cap(art, (134, 134, 216, 216), 24, (hexc("ffb340"), hexc("f57c00")),
+            lambda d: (d.rounded_rectangle((155, 160, 195, 170), radius=5, fill=255),
+                       d.rounded_rectangle((155, 180, 195, 190), radius=5, fill=255)), hexc("ffffff"))
+    return art.done()
+
+
+def paint_art():
+    """One wide stroke of pink paint sweeping up, the round brush that laid it at its end."""
+    art = Art(hexc("ffffff"), hexc("e8e8ec"), accent=hexc("ff2d78"))
+    pts = [(48 + 120 * t / 30 + 0 * t, 196 - 96 * t / 30 + 26 * math.sin(t / 30 * math.pi)) for t in range(31)]
+
+    def stroke(d):
+        d.line(pts, fill=255, width=30, joint="curve")
+        d.ellipse((33, 181, 63, 211), fill=255)
+    art.put(stroke, (hexc("ff7aa8"), hexc("e0115f")), 60, 3, 140, 60)
+    tx, ty = pts[-1]
+    k = (48, tx, ty)
+    brush = rotated(lambda d: d.rounded_rectangle((tx, ty - 11, tx + 112, ty + 11), radius=10, fill=255), *k)
+    art.shadow(brush, 70, 5, 6)
+    art.clip(rotated(lambda d: d.rounded_rectangle((tx + 50, ty - 9, tx + 112, ty + 9), radius=9, fill=255), *k),
+             (hexc("5a5a60"), hexc("2a2a2e")), brush)
+    art.clip(rotated(rr4((tx + 30, ty - 12, tx + 52, ty + 12), 3), *k), (hexc("f4f4f6"), hexc("9a9aa2")), brush)
+    art.put(rotated(lambda d: d.polygon([(tx + 32, ty - 12), (tx + 12, ty - 9), (tx - 4, ty), (tx + 12, ty + 9),
+                                         (tx + 32, ty + 12)], fill=255), *k), (hexc("ff7aa8"), hexc("e0115f")))
+    return art.done()
+
+
+def monitor_art():
+    """Five bars of load rising from a baseline, each lit along its top."""
+    art = Art(hexc("ffffff"), hexc("e6e7eb"), accent=hexc("30d158"))
+    art.put(rr4((44, 200, 212, 206), 3), hexc("c9cacf"))
+    for i, h in enumerate((64, 112, 86, 140, 104)):
+        x = 50 + i * 33
+        art.put(rr4((x, 196 - h, x + 24, 196), 12), (hexc("7ef0a0"), hexc("1fa84b")), 50, 3, 150, 50)
+    return art.done()
+
+
+def power_icon():
+    """Shut down: a switch turned off, the power sign on its knob."""
+    art = Art(hexc("ffffff"), hexc("e6e6ea"), accent=hexc("ff3b30"))
+    art.put(rr4((26, 70, 230, 186), 58), (hexc("cfd0d6"), hexc("eceef1")), 0, 3, 40, 70)
+    art.put(rr4((34, 78, 222, 178), 50), (hexc("bfc1c8"), hexc("dfe1e5")))
+    art.put(ellipse4((30, 66, 150, 190)), (hexc("ffffff"), hexc("e4e5ea")), 90, 3, 150, 40)
+    ring = mask_of(lambda d: d.arc([62, 100, 118, 156], 300, 240, fill=255, width=10))
+    art.put(ring, (hexc("ff6a5f"), hexc("e0241a")))
+    art.put(rr4((85, 90, 95, 128), 5), (hexc("ff6a5f"), hexc("e0241a")))
+    return art.done()
+
+
+def info_icon():
+    """About: a tall sculpted letter i in a thin ring."""
+    art = Art(hexc("ffffff"), hexc("e6e6ea"), accent=hexc("0a84ff"))
+    art.put(ellipse4((40, 40, 216, 216), True, 7), (hexc("8cc4ff"), hexc("2a7fe8")))
+    art.put(ellipse4((108, 62, 148, 102)), (hexc("5aaeff"), hexc("0a66d8")), 70, 3, 150, 50)
+    art.put(lambda d: (d.rounded_rectangle((104, 116, 150, 196), radius=14, fill=255)),
+            (hexc("5aaeff"), hexc("0a66d8")), 70, 3, 150, 50)
+    return art.done()
+
+
+def usb_art():
+    """A USB-C plug: the teal cable, the soft white body and the metal tip with its slot."""
+    art = Art(hexc("ffffff"), hexc("e6e6ea"), accent=hexc("32ade6"))
+    k = (40, 128, 128)
+    art.put(rotated(rr4((8, 119, 90, 137), 9), *k), (hexc("6fd0f5"), hexc("1d8fc4")), 50, 2)
+    art.put(rotated(rr4((80, 100, 164, 156), 22), *k), (hexc("ffffff"), hexc("d4d6dc")), 80, 3, 150, 50)
+    art.put(rotated(rr4((92, 112, 150, 118), 3), *k), (255, 255, 255, 140))
+    art.put(rotated(rr4((160, 110, 222, 146), 15), *k), (hexc("eeeff2"), hexc("9da0a8")), 40, 2, 150, 60)
+    art.put(rotated(rr4((174, 122, 210, 134), 6), *k), hexc("2d2e33"))
+    return art.done()
+
+
+def browser_art():
+    """A browser window: tabs, the blue one open, an address field and a page."""
+    art = Art(hexc("ffffff"), hexc("e6e6ea"), accent=hexc("0a84ff"))
+    art.put(rr4((32, 50, 224, 206), 18), (hexc("ffffff"), hexc("eef0f3")), 90, 3, 120, 40)
+    art.put(top_rounded((32, 50, 224, 96), 18), (hexc("e8e9ed"), hexc("d9dbe0")))
+    art.put(top_rounded((96, 58, 156, 96), 10), (hexc("4aa3ff"), hexc("0a6fe0")))
+    art.put(top_rounded((160, 62, 212, 96), 10), hexc("c9cbd1"))
+    for i, c in enumerate(("c4c5ca", "c4c5ca", "c4c5ca")):
+        art.put(ellipse4((44 + i * 14, 68, 54 + i * 14, 78)), hexc(c))
+    art.put(rr4((46, 106, 210, 124), 9), hexc("e3e5ea"))
+    art.put(rr4((46, 136, 210, 170), 8), (hexc("7cc0ff"), hexc("2a86f0")))
+    art.put(rr4((46, 180, 170, 188), 4), hexc("d3d5da"))
+    return art.done()
+
+
+def installer_art():
+    """A deep indigo arrow coming down into an open tray: something being put on this computer."""
+    art = Art(hexc("ffffff"), hexc("e6e6ea"), accent=hexc("5e5ce6"))
+    art.put(lambda d: d.rounded_rectangle((36, 150, 220, 214), radius=24, fill=255), (hexc("ffffff"), hexc("d9dbe0")),
+            80, 3, 150, 50)
+    art.put(rr4((60, 160, 196, 176), 8), (hexc("b7b9c0"), hexc("e1e3e7")))
+    art.put(lambda d: (d.rounded_rectangle((108, 36, 148, 120), radius=12, fill=255),
+                       d.polygon([(76, 104), (180, 104), (128, 168)], fill=255)),
+            (hexc("8f8dff"), hexc("3d3bc4")), 70, 3, 150, 50)
+    return art.done()
+
+
+def screenshot_art():
+    """A dashed frame being drawn over the screen, its corners held, the cross of the pointer at one."""
+    art = Art(hexc("ffffff"), hexc("e6e6ea"), accent=hexc("5ac8fa"))
+
+    def dashes(d):
+        for x in range(60, 196, 20):
+            d.rounded_rectangle((x, 54, x + 11, 59), radius=2, fill=255)
+            d.rounded_rectangle((x, 189, x + 11, 194), radius=2, fill=255)
+        for y in range(70, 186, 20):
+            d.rounded_rectangle((44, y, 49, y + 11), radius=2, fill=255)
+            d.rounded_rectangle((199, y, 204, y + 11), radius=2, fill=255)
+    art.put(dashes, hexc("8e8e94"))
+    for cx, cy in ((46, 56), (202, 56), (46, 192)):
+        art.put(ellipse4((cx - 11, cy - 11, cx + 11, cy + 11)), (hexc("8ee0ff"), hexc("1aa3e0")), 50, 2, 150)
+    cx, cy = 200, 190
+    art.put(lambda d: (d.rounded_rectangle((cx - 34, cy - 4, cx + 34, cy + 4), radius=4, fill=255),
+                       d.rounded_rectangle((cx - 4, cy - 34, cx + 4, cy + 34), radius=4, fill=255)),
+            hexc("2c2c30"), 50)
+    art.put(ellipse4((cx - 9, cy - 9, cx + 9, cy + 9)), (hexc("8ee0ff"), hexc("1aa3e0")))
+    return art.done()
+
+
+def sysinfo_art():
+    """A graphite chip with violet traces running out to all four sides: what this machine is made of."""
+    art = Art(hexc("ffffff"), hexc("e6e6ea"), accent=hexc("5856d6"))
+
+    def traces(d):
+        for i in range(3):
+            p = 104 + i * 24
+            d.line([(p, 76), (p, 52), (p + (i - 1) * 18, 40)], fill=255, width=5, joint="curve")
+            d.line([(p, 180), (p, 204), (p - (i - 1) * 18, 216)], fill=255, width=5, joint="curve")
+            d.line([(76, p), (52, p), (40, p + (i - 1) * 18)], fill=255, width=5, joint="curve")
+            d.line([(180, p), (204, p), (216, p - (i - 1) * 18)], fill=255, width=5, joint="curve")
+    art.put(traces, (hexc("8f8dff"), hexc("4a47c8")))
+    for i in range(3):
+        p = 104 + i * 24
+        for x, y in ((p + (i - 1) * 18, 40), (p - (i - 1) * 18, 216), (40, p + (i - 1) * 18), (216, p - (i - 1) * 18)):
+            art.put(ellipse4((x - 7, y - 7, x + 7, y + 7)), (hexc("a9a7ff"), hexc("4a47c8")))
+    art.put(rr4((72, 72, 184, 184), 20), (hexc("4a4a52"), hexc("1c1c20")), 80, 3, 90, 40)
+    art.put(rr4((92, 92, 164, 164), 10), (hexc("6a6a74"), hexc("3a3a42")), 0, 2, 60, 30)
+    art.put(rr4((92, 92, 164, 118), 10), ((255, 255, 255, 40), (255, 255, 255, 0)))
+    return art.done()
+
+
+def netutil_art():
+    """Five devices joined to one in the middle, rings of a ping spreading from it."""
+    art = Art(hexc("ffffff"), hexc("e6e6ea"), accent=hexc("30b0c7"))
+    nodes = [(60, 72), (196, 64), (210, 168), (128, 214), (46, 170)]
+
+    def links(d):
+        for x, y in nodes:
+            d.line([(128, 128), (x, y)], fill=255, width=6)
+    art.put(links, hexc("c4c6cc"))
+    for r, al in ((58, 60), (44, 100)):
+        art.put(ellipse4((128 - r, 128 - r, 128 + r, 128 + r), True, 4), (48, 176, 199, al))
+    for x, y in nodes:
+        art.put(ellipse4((x - 17, y - 17, x + 17, y + 17)), (hexc("ffffff"), hexc("dcdee3")), 60, 2, 150)
+        art.put(ellipse4((x - 7, y - 7, x + 7, y + 7)), hexc("30b0c7"))
+    art.put(ellipse4((100, 100, 156, 156)), (hexc("6fd6e8"), hexc("1a8aa0")), 80, 3, 150, 50)
+    return art.done()
+
+
+def backup_art():
+    """Three platters stacked, a green arrow turning back round them: everything kept to go back to."""
+    art = Art(hexc("ffffff"), hexc("e6e6ea"), accent=hexc("34c759"))
+
+    def ring(d):
+        d.arc((30, 30, 226, 226), 200, 520, fill=255, width=14)
+    art.put(ring, (hexc("7ee89a"), hexc("1fa84b")), 50, 2)
+    a = math.radians(200)
+    tx, ty = 128 + 91 * math.cos(a), 128 + 91 * math.sin(a)
+    art.put(poly4([(tx - 22, ty + 2), (tx + 22, ty - 10), (tx + 6, ty + 30)]), (hexc("7ee89a"), hexc("1fa84b")), 40)
+    for i in range(3):
+        y = 150 - i * 30
+        art.put(ellipse4((70, y - 2, 186, y + 40)), (hexc("c9cbd1"), hexc("9a9ca4")), 50)
+        art.put(ellipse4((70, y - 12, 186, y + 30)), (hexc("ffffff"), hexc("e1e3e8")), 0, 2, 120)
+        art.put(ellipse4((118, y + 2, 138, y + 16)), hexc("b5b7be"))
     return art.done()
 
 
