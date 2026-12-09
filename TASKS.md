@@ -442,7 +442,7 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
       invoice = bill, фото = снимок = picture, отпуск = vacation…). Spotlight и `mdfind`. Проверено в QEMU:
       «invoices» находит «bill», «vacation photo» — «holiday pictures». Поиск по содержимому фото — нет.
     - [x] И13. Мастер переноса с Windows (`foreign.c`, `installed.c`). Сделано: модуль «Migration Assistant» и команда `migrate` находят `/mnt/*/Users/<имя>`, по частям копируют Desktop/Documents/Downloads/Pictures/Music/Videos (существующие файлы не трогают, desktop.ini и Thumbs.db пропускают), закладки Chrome/Edge превращают в `Documents/Bookmarks from Windows.html` для импорта в Obscura, обои Windows ставят обоями.
-    - [ ] И15. Проверка совместимости с USB до установки (`sysinfo`, `devices`).
+    - [x] И15. Проверка совместимости с USB до установки (`sysinfo`, `devices`). Сделано: страница Compatibility в Device Manager, `lsdev compat` и кнопка «Check This Computer…» на первой странице установщика: память, диски (контроллер без драйвера, диск от 2 ГБ), экран, сеть (Wi-Fi пока нет — кабель/USB/телефон), звук, USB и итог, можно ли ставить.
     - [ ] И18. Снимок перед установкой программы (`restore.c`, `pkg.c`).
     - [ ] И5. Таймлайн дня (`timeline.c`).
     - [ ] И12. Передача файлов по локальной сети (`netutil`, `tls.c`).
