@@ -969,6 +969,14 @@ static void release_window(struct window *w, enum anim_kind kind, struct rect ta
     }
 }
 
+/* A menu dropped from the menu bar keeps its exact shape: it slides down a few pixels while fading in, so its
+   edges and rounded corners never stretch. */
+static bool from_bar(const struct ghost *g)
+{
+    struct rect s = wm_screen_rect(wm_screen_at(g->frame.x, g->frame.y));
+    return g->frame.y - s.y <= MENUBAR_HEIGHT + 12;
+}
+
 static struct rect ghost_rect(const struct ghost *g, int t, int *alpha)
 {
     struct rect f = g->frame;
@@ -991,6 +999,11 @@ static struct rect ghost_rect(const struct ghost *g, int t, int *alpha)
         int e = open ? ease_spring(t) : ease_in_out(t);
         int shift = open ? 40 * (1024 - e) / 1024 : 40 * e / 1024;
         return (struct rect){full.x + shift, full.y, full.w, full.h};
+    }
+    if (popup && from_bar(g)) {
+        int e = open ? ease_out(t) : ease_in_out(t);
+        int shift = open ? -8 * (1024 - e) / 1024 : -4 * e / 1024;
+        return (struct rect){full.x, full.y + shift, full.w, full.h};
     }
     int e = open ? ease_spring(t) : ease_in_out(t);
     int scale = open ? lerp_i(overlay ? 1060 : popup ? 940 : 920, 1024, e) : lerp_i(1024, overlay ? 1040 : 960, e);
@@ -1018,7 +1031,7 @@ static void genie_edges(const struct ghost *g, int t, int *top, int *bottom)
 static bool genie_popup(const struct ghost *g)
 {
     return (g->kind == ANIM_OPEN || g->kind == ANIM_CLOSE) && !rect_empty(g->anchor) &&
-           (g->flags & WIN_POPUP) && !(g->flags & (WIN_OVERLAY | WIN_PASSIVE));
+           (g->flags & WIN_POPUP) && !(g->flags & (WIN_OVERLAY | WIN_PASSIVE)) && !from_bar(g);
 }
 
 static void draw_popup_genie(struct canvas *c, struct ghost *g, int t)
