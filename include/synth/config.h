@@ -38,7 +38,7 @@
 #ifdef __x86_64__
 #define CONFIG_LOG_SIZE 65536
 #else
-#define CONFIG_LOG_SIZE 4096
+#define CONFIG_LOG_SIZE 2048 /* the 32-bit image has only a few bytes left */
 #endif
 #endif
 
