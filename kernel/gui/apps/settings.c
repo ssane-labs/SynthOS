@@ -2338,6 +2338,34 @@ static void set_languages(const int *list, int n)
     chrome_changed();
 }
 
+#ifdef __x86_64__
+/* layouts of one language: the first is the usual one, the others are offered as its layouts, not as
+ * languages */
+static const char *const families[][5] = {{"us", "gb", "dvorak", "colemak", NULL}, {"ru", "ruphon", NULL}};
+static const char *const family_labels[][4] = {{"US", "British", "Dvorak", "Colemak"},
+                                               {"Standard", "Phonetic"}};
+
+static int family_of(int layout, int *pos)
+{
+    const char *name = keymap_layout_name(layout, NULL);
+    for (int f = 0; f < (int)ARRAY_SIZE(families); f++)
+        for (int k = 0; families[f][k]; k++)
+            if (!strcmp(families[f][k], name)) {
+                *pos = k;
+                return f;
+            }
+    return -1;
+}
+
+static int layout_index(const char *name)
+{
+    for (int i = 0; i < keymap_count(); i++)
+        if (!strcmp(keymap_layout_name(i, NULL), name))
+            return i;
+    return -1;
+}
+#endif
+
 static void pane_language(struct page *p)
 {
     struct settings *s = p->s;
@@ -2366,6 +2394,25 @@ static void pane_language(struct page *p)
         }
         struct rect up = ctl(r, 26, 26);
         up.x -= 64;
+#ifdef __x86_64__
+        int pos, fam = family_of(list[i], &pos);
+        if (fam >= 0) { /* the layout of this language: a click moves to the next one */
+            char label[48];
+            ksnprintf(label, sizeof(label), "Layout: %s", family_labels[fam][pos]);
+            struct rect lb = {up.x - 160, up.y, 150, 26};
+            if (ui_button(p->ui, lb, label)) {
+                int next = families[fam][pos + 1] ? pos + 1 : 0, idx = layout_index(families[fam][next]);
+                bool taken = false;
+                for (int k = 0; k < n; k++)
+                    taken |= list[k] == idx;
+                if (idx >= 0 && !taken) {
+                    list[i] = idx;
+                    set_languages(list, n);
+                    return;
+                }
+            }
+        }
+#endif
         if (i && ui_symbol_button(p->ui, up, SYM_UP, false)) {
             int t = list[i - 1];
             list[i - 1] = list[i];
@@ -2388,8 +2435,9 @@ static void pane_language(struct page *p)
             return;
         }
     }
-    end(p, "You type in the first language after you log in; Super+Space or the letters in the menu bar move to the "
-           "next one. The arrows change the order.");
+    end(p, "You type in the first language after you log in; Super+Space or the letters in the menu bar move "
+           "to the "
+           "next one. The arrows change the order; Layout picks another keyboard layout for the language.");
     section(p, "Add a Language");
     field(p, "Search", NULL, &s->lang_filter, "Language", 220);
     int shown = 0;
@@ -2399,6 +2447,14 @@ static void pane_language(struct page *p)
         if (keymap_enabled(i) || (s->lang_filter.len && !found(s->lang_filter.buf, title) &&
                                   !found(s->lang_filter.buf, native) && str_casecmp(s->lang_filter.buf, name)))
             continue;
+#ifdef __x86_64__
+        int pos, fam = family_of(i, &pos);
+        bool family_in = false;
+        for (int k = 0; fam >= 0 && families[fam][k]; k++)
+            family_in |= keymap_enabled(layout_index(families[fam][k]));
+        if (!s->lang_filter.len && fam >= 0 && (pos || family_in))
+            continue; /* another layout of a language: chosen in the list above, or found by searching */
+#endif
         shown++;
         char label[64];
         ksnprintf(label, sizeof(label), strcmp(title, native) ? "%s  (%s)" : "%s", title, native);
