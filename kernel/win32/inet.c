@@ -171,6 +171,10 @@ static BOOL perform(struct inet *h)
         .flags = (h->flags & FLAG_IGNORE_CERT) ? HTTP_INSECURE : 0,
         .progress = turn,
     };
+    if (!w32_net_allowed()) {
+        w32_set_error(12029); /* ERROR_INTERNET_CANNOT_CONNECT */
+        return FALSE;
+    }
     int err = http_fetch(&req, &h->resp);
     if (err) {
         w32_set_error(map_error(err));
@@ -805,7 +809,7 @@ static int download(const char *url, const char *file)
 {
     struct http_request req = {.url = url, .progress = turn};
     struct http_response resp;
-    if (http_fetch(&req, &resp) != 0)
+    if (!w32_net_allowed() || http_fetch(&req, &resp) != 0)
         return -1;
     int rc = -1;
     char path[PATH_MAX_LEN];

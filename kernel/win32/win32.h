@@ -604,6 +604,7 @@ bool w32_is_pe64(const uint8_t *file, size_t size);
 void *w64_stub(const char *module, const char *symbol, uint32_t ordinal);
 void *w64_lookup(const char *module, const char *symbol, uint32_t ordinal, bool create_missing);
 void *w32_builtin_lookup(const char *module, const char *symbol);
+bool w32_net_allowed(void);
 
 /* What a 32-bit program may call: a built-in function's address as the program sees it. On the 64-bit kernel that
    is a stub into the call gate (w32gate.c), described by the generated signature tables; otherwise the function. */

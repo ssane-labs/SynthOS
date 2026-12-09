@@ -1,8 +1,9 @@
-#include <synth/fmt.h>
+#include <synth/appperm.h>
 #include <synth/error.h>
+#include <synth/fmt.h>
 #include <synth/hal.h>
-#include <synth/net.h>
 #include <synth/log.h>
+#include <synth/net.h>
 #include <synth/string.h>
 
 #include "win32.h"
@@ -152,6 +153,14 @@ static int fail(int err)
     w32_set_error((DWORD)wsa_error(err));
     return SOCKET_ERROR;
 }
+
+/* the firewall by program: Settings, Privacy & Security can block a program's network */
+bool w32_net_allowed(void)
+{
+    return appperm_allowed(w32 && w32->main ? w32->main->name : NULL, "network");
+}
+
+#define BLOCKED() (!w32_net_allowed() ? (w32_set_error(10013), true) : false) /* WSAEACCES */
 
 static struct wsock *sock_of(UINT s)
 {
@@ -355,7 +364,7 @@ static int WINAPI bind(UINT s, const struct sockaddr_in *addr, int len)
 static int WINAPI listen(UINT s, int backlog)
 {
     struct wsock *w = sock_of(s);
-    if (!w)
+    if (!w || BLOCKED())
         return SOCKET_ERROR;
     int err = net_listen(w->id, backlog);
     return err ? fail(err) : 0;
@@ -393,7 +402,7 @@ static int WINAPI connect(UINT s, const struct sockaddr_in *addr, int len)
 {
     struct wsock *w = sock_of(s);
     struct sockaddr_in tmp;
-    if (!w)
+    if (!w || BLOCKED())
         return SOCKET_ERROR;
     if (addr && len >= 2 && !(addr = v4_addr(addr, len, &tmp))) {
         w32_set_error(10051);
@@ -477,6 +486,8 @@ static int WINAPI sendto(UINT s, const char *buf, int len, int flags, const stru
         return SOCKET_ERROR;
     if (w->type == SOCK_STREAM || !to)
         return send(s, buf, len, flags);
+    if (BLOCKED())
+        return SOCKET_ERROR;
     struct sockaddr_in tmp;
     if ((to = v4_addr(to, tolen, &tmp)) == &tmp)
         tolen = sizeof(tmp);

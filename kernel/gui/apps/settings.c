@@ -1,3 +1,4 @@
+#include <synth/appperm.h>
 #include <synth/bundle.h>
 #include <synth/codepage.h>
 #include <synth/config.h>
@@ -2047,6 +2048,17 @@ static void pane_privacy(struct page *p)
     end(p, NULL);
 #ifdef __x86_64__
     vault_section(p);
+    static struct appperm list[64];
+    int n = appperm_list(list, 64);
+    section(p, "Network Access by Program");
+    for (int i = 0; i < n; i++) {
+        bool on = list[i].allow;
+        if (toggle(p, list[i].program, on ? "May use the network" : "Blocked", &on))
+            appperm_set(list[i].program, list[i].what, on);
+    }
+    if (!n)
+        row(p, "No Windows program has used the network yet", NULL, 0, 0);
+    end(p, "A program shows up here the first time it connects. Turn it off to block it.");
 #endif
 }
 
