@@ -983,7 +983,8 @@ static struct rect ghost_rect(const struct ghost *g, int t, int *alpha)
     int m = g->margin;
     struct rect full = {f.x - m, f.y - m, f.w + 2 * m, f.h + 2 * m};
     if (g->kind == ANIM_MORPH) {
-        int e = ease_spring(t);
+        /* no spring here: growing past the screen and springing back reads as a stretch and a jolt */
+        int e = ease_out(t);
         struct rect a = g->target;
         struct rect now = {lerp_i(a.x, f.x, e), lerp_i(a.y, f.y, e), lerp_i(a.w, f.w, e), lerp_i(a.h, f.h, e)};
         *alpha = 255;
