@@ -5,6 +5,7 @@
 #include <synth/path.h>
 #include <synth/picture.h>
 #include <synth/shell.h>
+#include <synth/store.h>
 #include <synth/string.h>
 #include <synth/users.h>
 #include <synth/vfs.h>
@@ -26,6 +27,7 @@ enum result_kind {
     R_FOLDER,
     R_WEB,
     R_ACTION,
+    R_STORE,
 };
 
 struct result {
@@ -73,6 +75,30 @@ static void match_app(const struct gui_app *app, void *ctx)
     str_copy(r->label, app->name, sizeof(r->label));
     str_copy(r->detail, "Application", sizeof(r->detail));
 }
+
+#ifdef __x86_64__
+/* an app of the App Store not on this computer yet (Notes, Mail...): Enter shows its page there */
+static void match_store(struct spot *s)
+{
+    if (s->query.len < 2 || (!store_count() && store_load() <= 0))
+        return;
+    for (int i = 0; i < store_count() && s->count < MAX_RESULTS - 2; i++) {
+        const struct store_app *a = store_app(i);
+        if (!contains_ci(a->name, s->query.buf) || store_state(a) == STORE_INSTALLED)
+            continue;
+        bool shown = false;
+        for (int k = 0; k < s->count; k++)
+            shown |= s->res[k].kind == R_APP && !str_casecmp(s->res[k].label, a->name);
+        if (shown)
+            continue;
+        struct result *r = &s->res[s->count++];
+        *r = (struct result){.kind = R_STORE, .icon = ICON_STORE};
+        str_copy(r->label, a->name, sizeof(r->label));
+        str_copy(r->path, a->id, sizeof(r->path));
+        str_copy(r->detail, "Get in App Store", sizeof(r->detail));
+    }
+}
+#endif
 
 static enum icon_id file_icon(const char *name, bool dir)
 {
@@ -322,6 +348,9 @@ static void update(struct spot *s)
     if (s->query.len >= 3)
         match_actions(s);
     gui_app_foreach(match_app, s);
+#ifdef __x86_64__
+    match_store(s);
+#endif
     if (s->query.len >= 2)
         settings_foreach_pane(match_pane, s);
     search_dir(s, "/home", 0);
@@ -366,6 +395,8 @@ static void open_result(struct spot *s, int i)
         vfs_is_dir(r.path) ? gui_app_launch(gui_app_find("Files"), r.path) : gui_open_file(r.path);
     else if (r.kind == R_WEB)
         gui_app_launch(gui_default_browser(), r.path);
+    else if (r.kind == R_STORE)
+        gui_app_launch(gui_app_find("App Store"), r.path);
     else if (r.kind == R_ACTION)
         run_action((int)str_to_long(r.path, NULL, 10));
     else
