@@ -803,6 +803,28 @@ static void system_page(struct ui *ui, struct setup *s)
         go(s, SP_EFFECTS);
 }
 
+/* Setup runs before the account exists, so the look, the widgets and the Dock it chose were kept in /home:
+   they move to the new account's own home, which is what it reads after logging in. */
+static void carry_choices(const char *name)
+{
+    static const char *const files[] = {".looks", ".widgets", ".dock", ".desktop-layout", ".autostart"};
+    const struct user *u = user_find(name);
+    if (!u || !strcmp(u->home, "/home"))
+        return;
+    vfs_mkdirs(u->home);
+    for (size_t i = 0; i < ARRAY_SIZE(files); i++) {
+        char from[PATH_MAX_LEN], to[PATH_MAX_LEN];
+        path_join("/home", files[i], from, sizeof(from));
+        path_join(u->home, files[i], to, sizeof(to));
+        char *data;
+        size_t len;
+        if (vfs_read_all(from, &data, &len) != 0)
+            continue;
+        vfs_write_all(to, data, len);
+        kfree(data);
+    }
+}
+
 static bool finish(struct setup *s)
 {
     int err = user_add(s->name.buf, s->full.buf, s->pass.buf, true);
@@ -810,6 +832,7 @@ static bool finish(struct setup *s)
         ksnprintf(s->error, sizeof(s->error), "The account cannot be made: %s", err_str(err));
         return false;
     }
+    carry_choices(s->name.buf);
     char list[160] = "";
     for (int i = 0; i < s->norder; i++) {
         if (list[0])
