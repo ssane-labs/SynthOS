@@ -61,6 +61,37 @@ static void layout(void)
         cy = text_rows - 1;
 }
 
+#ifdef __x86_64__
+/* What a narrower window cut off the right of each line, kept so widening it again brings the text back: the
+   whole grid as it was, and the number of the line at its top (lines count up as the grid scrolls). */
+static struct cell *wide;
+static int wide_cols, wide_rows;
+static uint32_t wide_top, shifted;
+
+static void wide_drop(void)
+{
+    kfree(wide);
+    wide = NULL;
+}
+
+/* a line keeps its old right part only while the part still shown is as it was */
+static void wide_restore(struct cell *fresh, int c, int r, int shown)
+{
+    for (int y = 0; y < r; y++) {
+        long wy = (long)(y + scrolls + shifted) - (long)wide_top;
+        if (wy < 0 || wy >= wide_rows)
+            continue;
+        const struct cell *old = &wide[wy * wide_cols];
+        if (memcmp(old, &fresh[y * c], (size_t)shown * sizeof(struct cell)))
+            continue;
+        for (int x = shown; x < MIN(c, wide_cols); x++)
+            fresh[y * c + x] = old[x];
+    }
+    if (c >= wide_cols)
+        wide_drop();
+}
+#endif
+
 static bool alloc_cells(int c, int r)
 {
     struct cell *fresh = kmalloc((size_t)c * (size_t)r * sizeof(struct cell));
@@ -71,9 +102,26 @@ static bool alloc_cells(int c, int r)
         fresh[i] = (struct cell){' ', a};
     if (cells) {
         int keep_top = MAX(0, cy - (r - 1));
+#ifdef __x86_64__
+        if (c < cols && (!wide || cols >= wide_cols)) { /* narrower: keep the whole grid for later */
+            wide_drop();
+            wide = kmalloc((size_t)cols * (size_t)rows * sizeof(struct cell));
+            if (wide) {
+                memcpy(wide, cells, (size_t)cols * (size_t)rows * sizeof(struct cell));
+                wide_cols = cols;
+                wide_rows = rows;
+                wide_top = scrolls + shifted;
+            }
+        }
+#endif
         for (int y = 0; y < MIN(rows - keep_top, r); y++)
             memcpy(&fresh[y * c], &cells[(y + keep_top) * cols], (size_t)MIN(cols, c) * sizeof(struct cell));
         cy -= keep_top;
+#ifdef __x86_64__
+        shifted += (uint32_t)keep_top;
+        if (wide && c > cols)
+            wide_restore(fresh, c, r, cols);
+#endif
         kfree(cells);
     }
     cells = fresh;
@@ -651,6 +699,9 @@ void con_clear(void)
         return;
     }
     con_fill(0, 0, cols, text_rows, ' ', attr);
+#ifdef __x86_64__
+    wide_drop();
+#endif
     cx = cy = 0;
     wrap_pending = false;
     con_flush();
@@ -736,6 +787,9 @@ void con_set_statusbar(bool on)
         return;
     statusbar = on;
     if (on && cy >= rows - 1) {
+#ifdef __x86_64__
+        shifted++;
+#endif
         memmove(cells, cells + cols, (size_t)cols * (size_t)(rows - 1) * sizeof(struct cell));
         cy = rows - 2;
     }

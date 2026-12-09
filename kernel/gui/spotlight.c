@@ -594,7 +594,7 @@ static void pad_frame(struct ui *ui, void *data)
 #ifdef __x86_64__
     } else if (e->type == EV_WHEEL && e->wheel) {
         ui->consumed = true;
-        p->scroll -= e->wheel * PAD_CELL_H / 2;
+        p->scroll += e->wheel * PAD_CELL_H / 2;
         if (p->count)
             pad_cell(w, p, 0);
         ui->changed = true;
