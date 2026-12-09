@@ -1727,6 +1727,12 @@ static void pane_displays(struct page *p)
         static const char *const labels[] = {"Right", "Left", "Above", "Below", "Off"};
         static const char *const values[] = {"right", "left", "above", "below", "off"};
         choice(p, "Second display", NULL, "arrange", labels, values, 5, 320);
+#ifdef __x86_64__
+        static const char *const mains[] = {"Display 1", "Display 2", "Display 3", "Display 4"};
+        static const char *const main_values[] = {"1", "2", "3", "4"};
+        choice(p, "Main display", "Dock and menu bar", "maindisplay", mains, main_values,
+               MIN(hal_screen_count(), 4), 320);
+#endif
     }
 #ifdef __x86_64__
     char how[200];
@@ -1747,8 +1753,8 @@ static void pane_displays(struct page *p)
         ksnprintf(title, sizeof(title), "Display %d - %s", i + 1, hal_screen_name(hal));
         section(p, title);
         struct rect a = wm_screen_rect(i);
-        int factor = a.w >= 2400 ? 2 : 1;
-        ksnprintf(res, sizeof(res), "%d x %d", a.w * factor, a.h * factor);
+        int factor = wm_screen_scale(i);
+        ksnprintf(res, sizeof(res), "%d x %d", (a.w * factor + 50) / 100, (a.h * factor + 50) / 100);
         struct rect r = row(p, "Resolution", NULL, 0, 160);
         if (!p->measure) {
             struct rect b = ctl(r, 160, 24);

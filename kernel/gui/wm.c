@@ -636,6 +636,11 @@ struct rect wm_screen_rect(int index)
     return screens[index].area;
 }
 
+int wm_screen_scale(int index)
+{
+    return index >= 0 && index < screen_count ? screens[index].scale : 100;
+}
+
 int wm_screen_at(int x, int y)
 {
     for (int i = 0; i < screen_count; i++)

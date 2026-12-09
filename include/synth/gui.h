@@ -519,6 +519,7 @@ struct window *wm_popup(int x, int y, int w, int h, const struct window_ops *ops
 void wm_screen_size(int *w, int *h);
 int wm_screen_count(void);
 struct rect wm_screen_rect(int index);
+int wm_screen_scale(int index); /* percent */
 struct rect wm_work_area(int index);
 int wm_screen_at(int x, int y);
 void wm_damage(struct rect r);
