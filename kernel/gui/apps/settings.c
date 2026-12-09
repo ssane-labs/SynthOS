@@ -1683,6 +1683,18 @@ static void pane_displays(struct page *p)
         static const char *const values[] = {"right", "left", "above", "below", "off"};
         choice(p, "Second display", NULL, "arrange", labels, values, 5, 320);
     }
+#ifdef __x86_64__
+    char how[200];
+    uint32_t ip = 0, mask;
+    char addr[20] = "this computer";
+    if (net_interface_addr(0, &ip, &mask))
+        net_format_ip(ip, addr, sizeof(addr));
+    ksnprintf(how, sizeof(how), "A tablet or another computer as a second screen: a VNC viewer to %s:5901%s",
+              addr,
+              remote_has_password() ? ", with the Sharing password"
+                                    : ". Set a password in General > Sharing first");
+    toggle_setting(p, "Virtual Display", how, "virtualdisplay");
+#endif
     end(p, NULL);
     for (int i = 0; i < n; i++) {
         int hal = gui_display_hal(i);

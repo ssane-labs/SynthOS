@@ -1,6 +1,7 @@
 #include <synth/fbcon.h>
 #include <synth/fmt.h>
 #include <synth/hal.h>
+#include <synth/heap.h>
 #include <synth/log.h>
 #include <synth/string.h>
 #include <synth/vmm.h>
@@ -35,6 +36,7 @@ enum kind {
     K_GOP,
     K_BOCHS,
     K_VIRTIO,
+    K_VIRTUAL,
 };
 
 struct output {
@@ -200,6 +202,47 @@ static uint32_t max_pixels(struct output *o)
     return MIN(o->vram, MAX_MAP) / 4;
 }
 
+#ifdef __x86_64__
+/* A Virtual Display: a screen that is only memory. The desktop extends onto it like onto a monitor, and
+   another computer or a tablet shows it with a VNC viewer (port 5901, remote.c): a second screen with no
+   driver. */
+void hal_virtual_display(bool on)
+{
+    probe();
+    int at = -1;
+    for (int i = 0; i < output_count; i++)
+        if (outputs[i].kind == K_VIRTUAL)
+            at = i;
+    if (on && at < 0 && output_count < MAX_OUTPUTS) {
+        struct output o = {.kind = K_VIRTUAL, .vram = 1920 * 1200 * 4};
+        str_copy(o.name, "Virtual Display", sizeof(o.name));
+        outputs[output_count++] = o;
+    } else if (!on && at >= 0) {
+        kfree(outputs[at].fb_virt);
+        memmove(&outputs[at], &outputs[at + 1], sizeof(outputs[0]) * (size_t)(output_count - at - 1));
+        output_count--;
+    }
+}
+
+bool hal_screen_virtual(int index)
+{
+    return index >= 0 && index < output_count && outputs[index].kind == K_VIRTUAL;
+}
+
+static bool virtual_set(struct output *o, int w, int h, struct framebuffer *fb)
+{
+    w = w >= 640 && w <= 1920 ? w : 1280;
+    h = h >= 480 && h <= 1200 ? h : 800;
+    if (!o->fb_virt || o->fb.width != (uint32_t)w || o->fb.height != (uint32_t)h) {
+        kfree(o->fb_virt);
+        if (!(o->fb_virt = kzalloc((size_t)w * (size_t)h * 4)))
+            return false;
+    }
+    *fb = (struct framebuffer){o->fb_virt, (uint32_t)w, (uint32_t)h, (uint32_t)w * 4, 32, 16, 8, 0};
+    return true;
+}
+#endif
+
 int hal_screen_modes(int index, struct display_mode *out, int max)
 {
     probe();
@@ -287,6 +330,11 @@ bool hal_screen_open(int index, int width, int height, struct framebuffer *fb)
 #endif
         break;
     }
+    case K_VIRTUAL:
+#ifdef __x86_64__
+        ok = virtual_set(o, width, height, fb);
+#endif
+        break;
     case K_BOCHS: {
         int w = width, h = height;
         if (!w || !bochs_set(o, w, h, fb)) {
@@ -312,6 +360,8 @@ void hal_screen_close(int index)
         return;
     struct output *o = &outputs[index];
     o->active = false;
+    if (o->kind == K_VIRTUAL)
+        return;
     if (o->kind == K_GOP) {
         if (!o->more)
             fbcon_invalidate();

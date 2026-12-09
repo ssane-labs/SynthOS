@@ -119,8 +119,10 @@ struct pixfmt {
     uint8_t rs, gs, bs;
 };
 
-static struct {
-    int listen, sock;
+/* Two servers: port 5900 shows the first screen, port 5901 the Virtual Display (when on); rs is the one at
+ * work */
+struct rfb {
+    int listen, sock, which;
     int state; /* 0 version, 1 security choice, 2 password, 3 shared flag, 4 running */
     uint8_t in[4096];
     size_t in_n;
@@ -134,49 +136,57 @@ static struct {
     uint64_t sent_at;
     unsigned buttons;
     uint32_t peer;
-} rs = {.listen = -1, .sock = -1};
+};
+static struct rfb servers[2] = {{.listen = -1, .sock = -1, .which = 0},
+                                {.listen = -1, .sock = -1, .which = 1}};
+static struct rfb *cur = &servers[0];
+
+static int served_screen(void)
+{
+    return cur->which ? gui_virtual_screen() : 0;
+}
 
 static void out_free(void)
 {
-    kfree(rs.out);
-    rs.out = NULL;
-    rs.out_n = rs.out_sent = 0;
+    kfree(cur->out);
+    cur->out = NULL;
+    cur->out_n = cur->out_sent = 0;
 }
 
 static void drop(void)
 {
-    if (rs.sock >= 0) {
-        net_close(rs.sock);
+    if (cur->sock >= 0) {
+        net_close(cur->sock);
         gui_notify("Remote Management", "The remote viewer disconnected.");
     }
-    rs.sock = -1;
+    cur->sock = -1;
     out_free();
-    canvas_free(&rs.last);
-    rs.in_n = 0;
+    canvas_free(&cur->last);
+    cur->in_n = 0;
 }
 
 static bool queue(const void *p, size_t n)
 {
-    uint8_t *b = krealloc(rs.out, rs.out_n + n);
+    uint8_t *b = krealloc(cur->out, cur->out_n + n);
     if (!b)
         return false;
-    memcpy(b + rs.out_n, p, n);
-    rs.out = b;
-    rs.out_n += n;
+    memcpy(b + cur->out_n, p, n);
+    cur->out = b;
+    cur->out_n += n;
     return true;
 }
 
 static void flush(void)
 {
-    while (rs.out && rs.out_sent < rs.out_n) {
-        long n = net_send(rs.sock, rs.out + rs.out_sent, rs.out_n - rs.out_sent);
+    while (cur->out && cur->out_sent < cur->out_n) {
+        long n = net_send(cur->sock, cur->out + cur->out_sent, cur->out_n - cur->out_sent);
         if (n == E_AGAIN || n == 0)
             return;
         if (n < 0) {
             drop();
             return;
         }
-        rs.out_sent += (size_t)n;
+        cur->out_sent += (size_t)n;
     }
     out_free();
 }
@@ -219,18 +229,18 @@ static void read_fmt(struct pixfmt *f, const uint8_t *p)
 
 static void server_init(void)
 {
-    rs.screen = wm_screen_rect(0);
-    rs.fmt = (struct pixfmt){32, 24, 0, 1, 255, 255, 255, 16, 8, 0};
+    cur->screen = wm_screen_rect(served_screen());
+    cur->fmt = (struct pixfmt){32, 24, 0, 1, 255, 255, 255, 16, 8, 0};
     uint8_t m[24 + 7] = {0};
-    put16(m, (unsigned)rs.screen.w);
-    put16(m + 2, (unsigned)rs.screen.h);
+    put16(m, (unsigned)cur->screen.w);
+    put16(m + 2, (unsigned)cur->screen.h);
     m[4] = 32, m[5] = 24, m[6] = 0, m[7] = 1;
     put16(m + 8, 255), put16(m + 10, 255), put16(m + 12, 255);
     m[14] = 16, m[15] = 8, m[16] = 0;
     put32(m + 20, 7);
     memcpy(m + 24, "SynthOS", 7);
     queue(m, sizeof(m));
-    rs.full = true;
+    cur->full = true;
 }
 
 /* The settings: "remote" turns the server on; "remotepass" is the password, kept only as the VNC key (the
@@ -314,11 +324,11 @@ static void pointer_event(unsigned mask, int x, int y)
     struct rect all = wm_screen_rect(0);
     for (int i = 1; i < wm_screen_count(); i++)
         all = rect_union(all, wm_screen_rect(i));
-    x = rs.screen.x + CLAMP(x, 0, rs.screen.w - 1) - all.x;
-    y = rs.screen.y + CLAMP(y, 0, rs.screen.h - 1) - all.y;
+    x = cur->screen.x + CLAMP(x, 0, cur->screen.w - 1) - all.x;
+    y = cur->screen.y + CLAMP(y, 0, cur->screen.h - 1) - all.y;
     unsigned buttons = (mask & 1) | (mask & 4 ? 2 : 0) | (mask & 2 ? 4 : 0); /* VNC: left, middle, right */
-    int wheel = mask & 8 && !(rs.buttons & 8) ? -1 : mask & 16 && !(rs.buttons & 16) ? 1 : 0;
-    rs.buttons = mask;
+    int wheel = mask & 8 && !(cur->buttons & 8) ? -1 : mask & 16 && !(cur->buttons & 16) ? 1 : 0;
+    cur->buttons = mask;
     hal_pointer_absolute((int)((int64_t)x * 65535 / MAX(all.w - 1, 1)),
                          (int)((int64_t)y * 65535 / MAX(all.h - 1, 1)), wheel, buttons);
 }
@@ -326,7 +336,7 @@ static void pointer_event(unsigned mask, int x, int y)
 /* one message from the viewer, if all of it is in: the bytes it took, or 0 to wait for more */
 static size_t message(const uint8_t *p, size_t n)
 {
-    switch (rs.state) {
+    switch (cur->state) {
     case 0:
         if (n < 12)
             return 0;
@@ -334,7 +344,7 @@ static size_t message(const uint8_t *p, size_t n)
             uint8_t types[2] = {1, 2}; /* one type: VNC authentication */
             queue(types, 2);
         }
-        rs.state = 1;
+        cur->state = 1;
         return 12;
     case 1:
         if (n < 1)
@@ -344,17 +354,17 @@ static size_t message(const uint8_t *p, size_t n)
             return 0;
         }
         for (int i = 0; i < 16; i++)
-            rs.challenge[i] = (uint8_t)hal_entropy();
-        queue(rs.challenge, 16);
-        rs.state = 2;
+            cur->challenge[i] = (uint8_t)hal_entropy();
+        queue(cur->challenge, 16);
+        cur->state = 2;
         return 1;
     case 2: {
         if (n < 16)
             return 0;
         uint8_t want[16];
         const uint8_t *key = vnc_key_bytes;
-        des_encrypt(key, rs.challenge, want);
-        des_encrypt(key, rs.challenge + 8, want + 8);
+        des_encrypt(key, cur->challenge, want);
+        des_encrypt(key, cur->challenge + 8, want + 8);
         bool ok = !memcmp(want, p, 16);
         uint8_t res[4] = {0, 0, 0, ok ? 0 : 1};
         queue(res, 4);
@@ -365,17 +375,17 @@ static size_t message(const uint8_t *p, size_t n)
             drop();
             return 0;
         }
-        rs.state = 3;
+        cur->state = 3;
         return 16;
     }
     case 3:
         if (n < 1)
             return 0;
         server_init();
-        rs.state = 4;
+        cur->state = 4;
         {
             char ip[16], text[64];
-            net_format_ip(rs.peer, ip, sizeof(ip));
+            net_format_ip(cur->peer, ip, sizeof(ip));
             ksnprintf(text, sizeof(text), "%s is viewing and controlling this screen.", ip);
             gui_notify("Remote Management", text);
         }
@@ -385,10 +395,10 @@ static size_t message(const uint8_t *p, size_t n)
     case 0: /* SetPixelFormat */
         if (n < 20)
             return 0;
-        read_fmt(&rs.fmt, p + 4);
-        if (!rs.fmt.truecolor || (rs.fmt.bpp != 8 && rs.fmt.bpp != 16 && rs.fmt.bpp != 32))
+        read_fmt(&cur->fmt, p + 4);
+        if (!cur->fmt.truecolor || (cur->fmt.bpp != 8 && cur->fmt.bpp != 16 && cur->fmt.bpp != 32))
             drop();
-        rs.full = true;
+        cur->full = true;
         return 20;
     case 2: /* SetEncodings: raw is all this server sends, which every viewer takes */
         if (n < 4 || n < 4 + 4 * (size_t)get16(p + 2))
@@ -397,9 +407,9 @@ static size_t message(const uint8_t *p, size_t n)
     case 3: /* FramebufferUpdateRequest */
         if (n < 10)
             return 0;
-        rs.want = true;
+        cur->want = true;
         if (!p[1])
-            rs.full = true;
+            cur->full = true;
         return 10;
     case 4: /* KeyEvent */
         if (n < 8)
@@ -415,7 +425,7 @@ static size_t message(const uint8_t *p, size_t n)
         if (n < 8)
             return 0;
         size_t len = get32(p + 4);
-        if (len > sizeof(rs.in) - 8) {
+        if (len > sizeof(cur->in) - 8) {
             drop();
             return 0;
         }
@@ -429,27 +439,27 @@ static size_t message(const uint8_t *p, size_t n)
 
 static size_t pixel_bytes(void)
 {
-    return rs.fmt.bpp / 8;
+    return cur->fmt.bpp / 8;
 }
 
 static void encode(uint8_t *o, uint32_t px)
 {
     unsigned r = px >> 16 & 255, g = px >> 8 & 255, b = px & 255;
-    uint32_t v = (r * rs.fmt.rmax / 255) << rs.fmt.rs | (g * rs.fmt.gmax / 255) << rs.fmt.gs |
-                 (b * rs.fmt.bmax / 255) << rs.fmt.bs;
+    uint32_t v = (r * cur->fmt.rmax / 255) << cur->fmt.rs | (g * cur->fmt.gmax / 255) << cur->fmt.gs |
+                 (b * cur->fmt.bmax / 255) << cur->fmt.bs;
     size_t k = pixel_bytes();
     for (size_t i = 0; i < k; i++)
-        o[i] = (uint8_t)(rs.fmt.big ? v >> (8 * (k - 1 - i)) : v >> (8 * i));
+        o[i] = (uint8_t)(cur->fmt.big ? v >> (8 * (k - 1 - i)) : v >> (8 * i));
 }
 
 /* the tiles that differ from the last frame sent, as raw rectangles */
 static void send_frame(void)
 {
     struct canvas now;
-    if (!wm_capture(rs.screen, &now))
+    if (!wm_capture(cur->screen, &now))
         return;
-    bool full = rs.full || !rs.last.px;
-    int tw = (rs.screen.w + TILE - 1) / TILE, th = (rs.screen.h + TILE - 1) / TILE;
+    bool full = cur->full || !cur->last.px;
+    int tw = (cur->screen.w + TILE - 1) / TILE, th = (cur->screen.h + TILE - 1) / TILE;
     size_t k = pixel_bytes(), count = 0, size = 4;
     uint8_t *dirty = kzalloc((size_t)(tw * th));
     if (!dirty) {
@@ -459,10 +469,10 @@ static void send_frame(void)
     for (int ty = 0; ty < th; ty++)
         for (int tx = 0; tx < tw; tx++) {
             struct rect t = rect_intersect((struct rect){tx * TILE, ty * TILE, TILE, TILE},
-                                           (struct rect){0, 0, rs.screen.w, rs.screen.h});
+                                           (struct rect){0, 0, cur->screen.w, cur->screen.h});
             bool d = full;
             for (int y = t.y; !d && y < t.y + t.h; y++)
-                d = memcmp(now.px + y * now.stride + t.x, rs.last.px + y * rs.last.stride + t.x,
+                d = memcmp(now.px + y * now.stride + t.x, cur->last.px + y * cur->last.stride + t.x,
                            (size_t)t.w * 4);
             if (d) {
                 dirty[ty * tw + tx] = 1;
@@ -489,7 +499,7 @@ static void send_frame(void)
             if (!dirty[ty * tw + tx])
                 continue;
             struct rect t = rect_intersect((struct rect){tx * TILE, ty * TILE, TILE, TILE},
-                                           (struct rect){0, 0, rs.screen.w, rs.screen.h});
+                                           (struct rect){0, 0, cur->screen.w, cur->screen.h});
             put16(o, (unsigned)t.x), put16(o + 2, (unsigned)t.y), put16(o + 4, (unsigned)t.w);
             put16(o + 6, (unsigned)t.h), put32(o + 8, 0);
             o += 12;
@@ -499,58 +509,60 @@ static void send_frame(void)
         }
     kfree(dirty);
     out_free();
-    rs.out = buf;
-    rs.out_n = size;
-    canvas_free(&rs.last);
-    rs.last = now;
-    rs.full = rs.want = false;
-    rs.sent_at = hal_ticks_ms();
+    cur->out = buf;
+    cur->out_n = size;
+    canvas_free(&cur->last);
+    cur->last = now;
+    cur->full = cur->want = false;
+    cur->sent_at = hal_ticks_ms();
 }
 
-bool remote_tick(void)
+static bool serve(void)
 {
-    if (!remote_on || !has_key) {
-        if (rs.sock >= 0)
+    if (!(cur->which ? served_screen() >= 0 : remote_on) || !has_key) {
+        if (cur->sock >= 0)
             drop();
-        if (rs.listen >= 0)
-            net_close(rs.listen);
-        rs.listen = -1;
+        if (cur->listen >= 0)
+            net_close(cur->listen);
+        cur->listen = -1;
         return false;
     }
-    if (rs.listen < 0) {
+    if (cur->listen < 0) {
         int s = net_socket(NET_TCP);
         if (s < 0)
             return false;
-        if (net_bind(s, 0, PORT) || net_listen(s, 1)) {
+        if (net_bind(s, 0, (uint16_t)(PORT + cur->which)) || net_listen(s, 1)) {
             net_close(s);
             return false;
         }
-        rs.listen = s;
+        cur->listen = s;
     }
     uint32_t ip;
     uint16_t port;
-    int c = net_accept(rs.listen, &ip, &port);
+    int c = net_accept(cur->listen, &ip, &port);
     if (c >= 0) {
-        if (rs.sock >= 0) { /* one viewer at a time */
+        if (cur->sock >= 0) { /* one viewer at a time */
             net_close(c);
         } else {
-            rs.sock = c;
-            rs.peer = ip;
-            rs.state = 0;
-            rs.in_n = 0;
-            rs.want = false;
+            cur->sock = c;
+            cur->peer = ip;
+            cur->state = 0;
+            cur->in_n = 0;
+            cur->want = false;
             queue("RFB 003.008\n", 12);
         }
     }
-    if (rs.sock < 0)
+    if (cur->sock < 0)
         return false;
     flush();
-    if (rs.sock < 0)
+    if (cur->sock < 0)
         return false;
     for (;;) {
-        long n = rs.in_n < sizeof(rs.in) ? net_recv(rs.sock, rs.in + rs.in_n, sizeof(rs.in) - rs.in_n) : 0;
+        long n = cur->in_n < sizeof(cur->in)
+                     ? net_recv(cur->sock, cur->in + cur->in_n, sizeof(cur->in) - cur->in_n)
+                     : 0;
         if (n == E_AGAIN || n == 0) {
-            if (n == 0 && !net_connected(rs.sock)) {
+            if (n == 0 && !net_connected(cur->sock)) {
                 drop();
                 return false;
             }
@@ -560,31 +572,43 @@ bool remote_tick(void)
             drop();
             return false;
         }
-        rs.in_n += (size_t)n;
+        cur->in_n += (size_t)n;
         size_t used;
-        while (rs.sock >= 0 && rs.in_n && (used = message(rs.in, rs.in_n)) > 0) {
-            memmove(rs.in, rs.in + used, rs.in_n - used);
-            rs.in_n -= used;
+        while (cur->sock >= 0 && cur->in_n && (used = message(cur->in, cur->in_n)) > 0) {
+            memmove(cur->in, cur->in + used, cur->in_n - used);
+            cur->in_n -= used;
         }
-        if (rs.sock < 0)
+        if (cur->sock < 0)
             return false;
     }
-    if (rs.state == 4) {
-        struct rect s = wm_screen_rect(0);
-        if (s.w != rs.screen.w || s.h != rs.screen.h) { /* a new resolution: the viewer reconnects */
+    if (cur->state == 4) {
+        struct rect s = wm_screen_rect(served_screen());
+        if (s.w != cur->screen.w || s.h != cur->screen.h || s.x != cur->screen.x ||
+            s.y != cur->screen.y) { /* a new resolution: the viewer reconnects */
             drop();
             return false;
         }
-        if (rs.want && !rs.out && hal_ticks_ms() - rs.sent_at >= FRAME_MS)
+        if (cur->want && !cur->out && hal_ticks_ms() - cur->sent_at >= FRAME_MS)
             send_frame();
     }
     flush();
     return true;
 }
 
+bool remote_tick(void)
+{
+    bool busy = false;
+    for (int i = 0; i < 2; i++) {
+        cur = &servers[i];
+        busy |= serve();
+    }
+    cur = &servers[0];
+    return busy;
+}
+
 bool remote_active(void)
 {
-    return rs.sock >= 0 && rs.state == 4;
+    return servers[0].sock >= 0 && servers[0].state == 4;
 }
 
 /* ---- keys: X keysyms to the keyboard's own scancodes (set 1), so layouts and shortcuts work as typed */

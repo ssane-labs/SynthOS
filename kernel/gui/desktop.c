@@ -3109,6 +3109,46 @@ static const struct setting s_arrange = {"arrange", "right|left|above|below|off"
                                          set_arrange};
 SETTING(s_arrange);
 
+#ifdef __x86_64__
+/* The Virtual Display: one more screen, of memory only, that a VNC viewer on another computer or a tablet
+   shows (port 5901 with the Remote Management password); the desktop extends onto it as onto a monitor */
+static bool virtual_on;
+
+int gui_virtual_screen(void)
+{
+    for (int i = 0; virtual_on && i < display_count; i++)
+        if (hal_screen_virtual(display_hal[i]))
+            return i;
+    return -1;
+}
+
+static void get_virtual(char *buf, size_t cap)
+{
+    setting_flag_get(virtual_on, buf, cap);
+}
+
+static int set_virtual(struct shell *sh, const char *value)
+{
+    UNUSED(sh);
+    bool on;
+    int err = setting_flag(value, &on);
+    if (err || on == virtual_on)
+        return err;
+    virtual_on = on;
+    hal_virtual_display(on);
+    if (active)
+        gui_displays_changed();
+    return 0;
+}
+
+static const struct setting s_virtual = {
+    "virtualdisplay", "on|off",
+    "a second screen shown on another computer or tablet with a VNC viewer "
+    "(port 5901, the Remote Management password)",
+    get_virtual, set_virtual};
+SETTING(s_virtual);
+#endif
+
 static void get_locktime(char *buf, size_t cap)
 {
     ksnprintf(buf, cap, "%d", lock_minutes);
