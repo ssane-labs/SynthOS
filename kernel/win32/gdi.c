@@ -2088,7 +2088,7 @@ static DWORD WINAPI GetGlyphOutlineW(HANDLE h, UINT ch, UINT format, uint8_t *gm
         uint8_t *bits = buf;
         for (int y = 0; y < rows; y++)
             for (int x = 0; x < w; x++)
-                if (gray[y * w + x] >= 128)
+                if (gray[y * w + x] >= 96) /* thin stems stay whole */
                     bits[y * pitch + x / 8] |= (uint8_t)(0x80 >> (x & 7));
         w32_free(gray);
     }

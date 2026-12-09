@@ -725,10 +725,17 @@ static void full_frame(struct ui *ui, struct control *cc)
 
 /* ---- the modules of the menu bar */
 
+#ifdef __x86_64__
+#define SOUND_EXTRA (hal_audio_output_present(HAL_INPUT_USB, NULL) ? 34 : 0)
+#else
+#define SOUND_EXTRA 0
+#endif
+
 static int module_height(enum control_module m, bool editing)
 {
     switch (m) {
-    case CONTROL_SOUND: return 214;
+    case CONTROL_SOUND:
+        return 214 + SOUND_EXTRA;
     case CONTROL_NETWORK: return 100 + MAX(net_interface_count(), 1) * 44;
     case CONTROL_DISPLAY: return 196;
     case CONTROL_FOCUS: return 122;
@@ -747,6 +754,40 @@ static void sound_frame(struct ui *ui, int W)
     sound_slider(ui, (struct rect){16, 40, W - 32, 24});
     separator(ui, 78, W);
     ui_label(ui, (struct rect){18, 86, 200, 16}, "Output", &font_small, style.secondary, ALIGN_LEFT);
+    int y = 106;
+#ifdef __x86_64__
+    /* each speaker there is, the one playing marked; a click picks it (Automatic again when it is the USB one
+       and it goes away) */
+    for (int k = HAL_INPUT_BUILTIN; k <= HAL_INPUT_USB; k++) {
+        const char *name = NULL;
+        if (!hal_audio_output_present(k, &name) && k == HAL_INPUT_USB)
+            continue;
+        struct rect r = {8, y - 2, W - 16, 32};
+        bool on = k == HAL_INPUT_USB ? hal_audio_output_present(HAL_INPUT_USB, NULL) &&
+                                           hal_audio_output_selected() != HAL_INPUT_BUILTIN
+                                     : hal_audio_output_selected() == HAL_INPUT_BUILTIN ||
+                                           !hal_audio_output_present(HAL_INPUT_USB, NULL);
+        if (ui->c) {
+            if (ui_hover(ui, r))
+                gfx_round(ui->c, r, 8, style.hover);
+            gfx_circle(ui->c, 34, y + 14, 13, on ? style.accent : style.separator);
+            gfx_symbol(ui->c, 26, y + 6, SYM_VOLUME, 16, on ? RGB(255, 255, 255) : style.text);
+            gfx_text_box(ui->c, (struct rect){56, y, W - 72, 28}, &font_sans,
+                         name && *name        ? name
+                         : k == HAL_INPUT_USB ? "USB Audio"
+                                              : "Built-in Output",
+                         style.text, ALIGN_LEFT);
+        }
+        if (ui->e && ui->e->type == EV_MOUSE_DOWN && rect_contains(r, ui->e->x, ui->e->y)) {
+            gui_setting("audioout", k == HAL_INPUT_USB ? "auto" : "builtin");
+            ui->consumed = true;
+            if (ui->win)
+                wm_invalidate(ui->win);
+        }
+        y += 34;
+    }
+    y -= 34;
+#else
     const char *dev = hal_audio_name();
     if (ui->c) {
         gfx_circle(ui->c, 34, 120, 13, style.accent);
@@ -754,12 +795,14 @@ static void sound_frame(struct ui *ui, int W)
         gfx_text_box(ui->c, (struct rect){56, 106, W - 72, 28}, &font_sans, dev && *dev ? dev : "Built-in Output",
                      style.text, ALIGN_LEFT);
     }
+#endif
+    int d = y - 106;
     bool muted = gui_setting_on("mute");
-    ui_label(ui, (struct rect){18, 140, 120, 28}, "Mute", &font_sans, style.text, ALIGN_LEFT);
-    if (ui_switch(ui, (struct rect){W - 52, 144, 36, 21}, &muted))
+    ui_label(ui, (struct rect){18, 140 + d, 120, 28}, "Mute", &font_sans, style.text, ALIGN_LEFT);
+    if (ui_switch(ui, (struct rect){W - 52, 144 + d, 36, 21}, &muted))
         gui_setting("mute", muted ? "on" : "off");
-    separator(ui, 176, W);
-    if (settings_row(ui, 182, W, "Sound Settings…"))
+    separator(ui, 176 + d, W);
+    if (settings_row(ui, 182 + d, W, "Sound Settings…"))
         open_settings(ui, "sound");
 }
 

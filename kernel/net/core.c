@@ -176,14 +176,63 @@ bool net_is_local(uint32_t ip)
     return false;
 }
 
+#ifdef __x86_64__
+/* Which network the internet goes through when there are both: auto (the first that has a router), ethernet
+   or wifi. A preferred one with no address yet leaves the other in use. */
+static const char *const net_uses[] = {"auto", "ethernet", "wifi"};
+static int net_use;
+
+static void get_netuse(char *buf, size_t cap)
+{
+    str_copy(buf, net_uses[net_use], cap);
+}
+
+static int set_netuse(struct shell *sh, const char *value)
+{
+    UNUSED(sh);
+    for (int i = 0; i < (int)ARRAY_SIZE(net_uses); i++)
+        if (!strcmp(value, net_uses[i])) {
+            net_use = i;
+            for (int k = 0; k < ARP_SIZE; k++)
+                arp[k].valid = false;
+            return 0;
+        }
+    return E_INVAL;
+}
+
+static const struct setting s_netuse = {
+    "netuse", "auto|ethernet|wifi",
+    "the network the internet goes through when there is a wired and a Wi-Fi one", get_netuse, set_netuse};
+SETTING(s_netuse);
+#endif
+
+/* The interface with a router that the internet goes through: the one 'netuse' prefers while it has an
+ * address */
+struct net_iface *net_primary(void)
+{
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < iface_count; i++) {
+#ifdef __x86_64__
+            if (!pass && (!net_use || ifaces[i].dev->wireless != (net_use == 2)))
+                continue;
+#else
+            if (!pass)
+                continue;
+#endif
+            if (ifaces[i].configured && ifaces[i].gateway)
+                return &ifaces[i];
+        }
+    return NULL;
+}
+
 static struct net_iface *route(uint32_t dst)
 {
     for (int i = 0; i < iface_count; i++)
         if (ifaces[i].configured && (dst & ifaces[i].mask) == (ifaces[i].ip & ifaces[i].mask))
             return &ifaces[i];
-    for (int i = 0; i < iface_count; i++)
-        if (ifaces[i].configured && ifaces[i].gateway)
-            return &ifaces[i];
+    struct net_iface *up = net_primary();
+    if (up)
+        return up;
     return iface_count ? &ifaces[0] : NULL;
 }
 

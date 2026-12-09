@@ -644,10 +644,20 @@ static void destroy(struct window *win)
 
 static const struct window_ops ops = {paint, event, NULL, destroy};
 
+static void launch(const char *arg);
+
+static void picked(void *ctx, const char *path)
+{
+    UNUSED(ctx);
+    if (path)
+        launch(path);
+}
+
 static void launch(const char *arg)
 {
-    if (!arg || !arg[0]) {
-        gui_terminal_run("appx list");
+    if (!arg || !arg[0]) { /* opened by itself: ask for the package to install */
+        struct gui_picker o = {.title = "Install a Package", .dir = "/home/Downloads", .button = "Open"};
+        gui_file_picker(NULL, &o, picked, NULL);
         return;
     }
     if (open_win && wm_window_alive(open_win))

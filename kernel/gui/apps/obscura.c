@@ -198,7 +198,11 @@ static struct browser {
     /* Dia's layouts: tabs in a sidebar, focus mode (no tabs until the pointer asks), two pages side by side */
     bool sidebar, focus_mode, peek, side_drag;
     int split_a, split_b, split_pct, side_off, side_end, tab_ids, tip_pic_id, last_id;
-    bool split_drag, alt_click;
+    /* the line between the sides glides to its place when a split opens: from split_from (tenths of a
+     * percent) */
+    int split_from;
+    uint64_t split_t0;
+    bool split_drag, alt_click, split_moving;
     /* recently used tabs for Ctrl+Tab, the bookmarks bar, private browsing */
     int mru[MAX_TABS], nmru, switch_sel, bar_off;
     bool switching, private_mode, bar;
@@ -222,7 +226,7 @@ static const struct menu_item file_items[] = {
     {"Open Location", KEY_COMMAND(CMD_LOCATION), "Ctrl+L"},
     {"Open File...", KEY_COMMAND(CMD_OPEN_FILE), "Ctrl+O"},
     {"Reopen Closed Tab", KEY_COMMAND(CMD_REOPEN), "Ctrl+Shift+T"},
-    {"Private Browsing", KEY_COMMAND(CMD_PRIVATE), "Ctrl+Shift+N"},
+    {"New Private Window", KEY_COMMAND(CMD_PRIVATE), "Ctrl+Shift+N"},
     {"Profiles...", KEY_COMMAND(CMD_PROFILES), NULL},
     {"Next Profile", KEY_COMMAND(CMD_NEXT_PROFILE), "Ctrl+Shift+M"},
     {"Close Tab", KEY_COMMAND(CMD_CLOSE_TAB), "Ctrl+W"},
@@ -456,13 +460,27 @@ static bool in_split(int i)
     return i >= 0 && i < br->ntabs && br->tabs[i].id && (br->tabs[i].id == br->split_a || br->tabs[i].id == br->split_b);
 }
 
+#define SPLIT_MS 260
+
+/* a split has just opened: the side shown so far starts at the whole width and makes room for the other */
+static void split_glide(void)
+{
+    bool cur_left = br->tabs[br->cur].id == br->split_a;
+    br->split_from = cur_left ? 1000 : 0;
+    br->split_t0 = hal_ticks_ms();
+    br->split_moving = true;
+}
+
 /* the place of one side of the split, or the whole view */
 static struct rect pane_rect(const struct window *w, int side)
 {
     struct rect v = view_rect(w);
     if (!split_on())
         return v;
-    int pct = br->split_pct ? br->split_pct : 50, left = (v.w - SPLIT_GAP) * pct / 100;
+    int pct10 = (br->split_pct ? br->split_pct : 50) * 10;
+    if (br->split_moving)
+        pct10 = lerp_i(br->split_from, pct10, ease_out(anim_progress(br->split_t0, SPLIT_MS)));
+    int left = (v.w - SPLIT_GAP) * pct10 / 1000;
     return side == 0 ? (struct rect){v.x, v.y, left, v.h}
                      : (struct rect){v.x + left + SPLIT_GAP, v.y, v.w - left - SPLIT_GAP, v.h};
 }
@@ -494,6 +512,8 @@ static void host_of(const char *url, char *out, size_t cap)
 
 static uint32_t chrome_back(void)
 {
+    if (br && br->private_mode) /* a private window wears violet, as it is another window of the browser */
+        return style.dark ? RGB(34, 22, 52) : RGB(214, 204, 236);
     return style.dark ? RGB(9, 10, 10) : RGB(222, 223, 226);
 }
 
@@ -1441,9 +1461,12 @@ static void select_tab(int i)
         return;
     /* a page out of sight keeps no picture, except the other side of a split */
     if (br->cur >= 0 && br->cur < br->ntabs && br->cur != i) {
+        /* the tab left keeps its picture while it is the last one: dropping it next to this one makes a split
+           whose both sides show at once */
+        int before = tab_index(br->last_id);
+        if (before >= 0 && before != i && before != br->cur && !in_split(before))
+            picture_free(&br->tabs[before].shot);
         br->last_id = tab()->id;
-        if (!in_split(br->cur))
-            picture_free(&tab()->shot);
     }
     br->cur = i;
     mru_touch(tab()->id);
@@ -1492,6 +1515,7 @@ static void split_with(int other, bool right)
     br->split_b = right ? them : me;
     if (!br->split_pct)
         br->split_pct = 50;
+    split_glide();
     select_tab(other);
 }
 
@@ -1503,6 +1527,7 @@ static void split_open(const char *url)
     br->split_b = br->tab_ids + 1;
     if (!br->split_pct)
         br->split_pct = 50;
+    split_glide();
     new_tab(url);
 }
 
@@ -2445,6 +2470,42 @@ static void profile_use(const char *name)
         navigate(tab()->url);
 }
 
+/* Private browsing is a window of its own: the tabs open so far are kept aside (in the saved session) and a
+   fresh violet window with one empty tab takes their place; leaving it forgets its tabs, cookies and closed
+   tabs, and the tabs kept aside come back. */
+static void private_switch(void)
+{
+    bool on = !br->private_mode;
+    session_save();
+    br->split_a = br->split_b = 0;
+    for (int i = 0; i < br->ntabs; i++) {
+        picture_free(&br->tabs[i].shot);
+        picture_free(&br->tabs[i].icon);
+    }
+    memset(br->tabs, 0, sizeof(br->tabs));
+    memset(br->groups, 0, sizeof(br->groups));
+    br->ntabs = 1;
+    br->cur = 0;
+    br->nmru = br->nclosed = 0;
+    br->tabs[0].id = ++br->tab_ids;
+    br->private_mode = on;
+#ifdef __x86_64__
+    http_cookies_private(on);
+#endif
+    if (!on)
+        session_load();
+    mru_touch(tab()->id);
+    br->cards_key = 0;
+    br->focus = tab()->url[0] ? F_NONE : F_ASK;
+    str_copy(br->status,
+             on ? "Private window: pages are not kept in history, cookies, pictures or the saved tabs."
+                : "The private window is closed and everything in it forgotten.",
+             sizeof(br->status));
+    wm_set_title(br->win, on ? "Obscura — Private" : tab()->title[0] ? tab()->title : "Obscura");
+    if (!on && tab()->url[0] && !internal(tab()->url) && vfs_exists(ENGINE))
+        navigate(tab()->url);
+}
+
 static void profile_new_done(struct window *owner, const char *value)
 {
     UNUSED(owner);
@@ -2779,11 +2840,7 @@ static void command(int cmd)
         }
         break;
     case CMD_PRIVATE:
-        br->private_mode = !br->private_mode;
-        str_copy(br->status,
-                 br->private_mode ? "Private browsing: pages are not kept in history, pictures or the saved tabs."
-                                  : "Private browsing is off.",
-                 sizeof(br->status));
+        private_switch();
         break;
     case CMD_BAR:
         br->bar = !br->bar;
@@ -4905,6 +4962,7 @@ static void split_view(struct ui *ui, struct rect v)
     struct rect grip = {gap.x - 3, gap.y, gap.w + 6, gap.h};
     if (e && e->type == EV_MOUSE_DOWN && e->button == BUTTON_LEFT && rect_contains(grip, e->x, e->y)) {
         br->split_drag = true;
+        br->split_moving = false;
         ui->consumed = true;
     } else if (e && e->type == EV_MOUSE_MOVE && br->split_drag) {
         br->split_pct = CLAMP((e->x - v.x) * 100 / MAX(v.w, 1), 20, 80);
@@ -4962,6 +5020,7 @@ static void frame(struct ui *ui, void *data)
         br->split_b = right ? tab()->id : br->last_id;
         if (!br->split_pct)
             br->split_pct = 50;
+        split_glide();
         if (br->link && tab()->url[0] && !internal(tab()->url))
             push_shot();
         ui->consumed = true;
@@ -5237,6 +5296,14 @@ static void event(struct window *w, struct gui_event *e)
             return;
         if (busy() || br->queued)
             wm_invalidate(w);
+        if (br->split_moving) {
+            wm_invalidate(w);
+            if (anim_progress(br->split_t0, SPLIT_MS) >= 1024) {
+                br->split_moving = false;
+                if (br->link && tab()->url[0] && !internal(tab()->url))
+                    push_shot(); /* the page laid out again for its side's width */
+            }
+        }
         if (busy() && hal_ticks_ms() - br->sent_at > 60000) {
             str_copy(br->status, "The page took too long.", sizeof(br->status));
             br->wait_kind = R_NONE;
@@ -5301,6 +5368,9 @@ static void event(struct window *w, struct gui_event *e)
 
 static void destroy(struct window *w)
 {
+#ifdef __x86_64__
+    http_cookies_private(false); /* closing a private window forgets its cookies */
+#endif
     session_save();
     if (!(w->flags & (WIN_MAXIMIZED | WIN_FULLSCREEN))) {
         app_state_set_number("obscura", "x", w->frame.x);

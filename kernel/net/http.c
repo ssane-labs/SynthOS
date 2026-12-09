@@ -431,6 +431,31 @@ void http_cookies_clear(void)
     }
 }
 
+#ifdef __x86_64__
+/* Private browsing: a jar of its own, started empty and thrown away when private browsing ends; the usual one
+   is kept aside meanwhile, untouched */
+void http_cookies_private(bool on)
+{
+    static struct cookie *kept;
+    static int kept_next;
+    static bool private_on;
+    if (on == private_on)
+        return;
+    private_on = on;
+    if (on) {
+        kept = jar;
+        kept_next = jar_next;
+        jar = NULL;
+        jar_next = 0;
+        return;
+    }
+    http_cookies_clear();
+    kfree(jar);
+    jar = kept;
+    jar_next = kept_next;
+}
+#endif
+
 int http_cookie_count(void)
 {
     int n = 0;

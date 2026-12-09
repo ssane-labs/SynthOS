@@ -841,6 +841,16 @@ static void pane_network(struct page *p)
     }
     end(p, NULL);
 #ifdef __x86_64__
+    bool wired = false, wireless = false;
+    for (int i = 0; i < net_interface_count(); i++)
+        *(net_interface(i)->dev->wireless ? &wireless : &wired) = true;
+    if (wired && wireless) {
+        static const char *const labels[] = {"Automatic", "Ethernet", "Wi-Fi"};
+        static const char *const values[] = {"auto", "ethernet", "wifi"};
+        section(p, NULL);
+        choice(p, "Use for the internet", "When both are connected", "netuse", labels, values, 3, 260);
+        end(p, NULL);
+    }
     wifi_section(p);
 #endif
     vpn_section(p);
@@ -893,13 +903,28 @@ static void pane_sound(struct page *p)
     if (slider(p, "Output volume", NULL, &v, 0, 100, NULL, NULL))
         apply_number("volume", v);
     toggle_setting(p, "Mute", NULL, "mute");
-    const char *dev = hal_audio_name();
-    info(p, "Output device", dev && *dev ? dev : "Built-in sound");
-    end(p, "Sound plays through a USB headset or speaker while one is plugged in, else through Intel HD Audio or "
-           "AC'97.");
-    section(p, "Input");
     static const char *const in_labels[] = {"Automatic", "Built-in", "USB"};
     static const char *const in_values[] = {"auto", "builtin", "usb"};
+#ifdef __x86_64__
+    choice(p, "Play sound through", NULL, "audioout", in_labels, in_values, 3, 260);
+    const char *out_builtin = NULL, *out_usb = NULL;
+    bool has_out_builtin = hal_audio_output_present(HAL_INPUT_BUILTIN, &out_builtin);
+    bool has_out_usb = hal_audio_output_present(HAL_INPUT_USB, &out_usb);
+    info(p, "Built-in speakers",
+         has_out_builtin ? (out_builtin && *out_builtin ? out_builtin : "Ready") : "None found");
+    info(p, "USB speakers or headset",
+         has_out_usb ? (out_usb && *out_usb ? out_usb : "Ready") : "None plugged in");
+    const char *dev = hal_audio_name();
+    info(p, "Playing through", dev && *dev ? dev : "Nothing");
+    end(p, "Automatic plays through a USB headset or speaker while one is plugged in, else through Intel HD "
+           "Audio or "
+           "AC'97. The change takes effect when sound next starts.");
+#else
+    const char *dev = hal_audio_name();
+    info(p, "Output device", dev && *dev ? dev : "Built-in sound");
+    end(p, NULL);
+#endif
+    section(p, "Input");
     choice(p, "Microphone", NULL, "micinput", in_labels, in_values, 3, 260);
     const char *builtin = NULL, *usb = NULL;
     bool has_builtin = hal_audio_input_present(HAL_INPUT_BUILTIN, &builtin);
@@ -2587,6 +2612,28 @@ static void login_pick(struct window *owner, int index)
         wm_invalidate(owner);
 }
 
+#ifdef __x86_64__
+static bool login_skip(const struct gui_app *app, void *ctx)
+{
+    UNUSED(ctx);
+    if (!strcmp(app->name, "System Settings"))
+        return true;
+    char items[AUTOSTART_MAX][AUTOSTART_LEN];
+    int n = autostart_items(items, AUTOSTART_MAX);
+    for (int i = 0; i < n; i++)
+        if (!str_casecmp(items[i], app->name))
+            return true;
+    return false;
+}
+
+static void login_chosen(void *ctx, const struct gui_app *app)
+{
+    autostart_add(app->name);
+    if (wm_window_alive(ctx))
+        wm_invalidate(ctx);
+}
+#endif
+
 static void login_file(void *ctx, const char *path)
 {
     if (!path)
@@ -2628,6 +2675,11 @@ static void login_items(struct page *p)
     if (!p->measure && n < AUTOSTART_MAX) {
         struct rect a = {r.x + 14, r.y + 10, 110, 28}, f = {a.x + a.w + 10, a.y, 110, 28};
         if (ui_button(p->ui, a, "Add App...")) {
+#ifdef __x86_64__
+            if (gui_choose_app(p->ui->win, "Open at Login", "Choose an app to open when you log in.",
+                               login_skip, login_chosen, p->ui->win))
+                goto chosen;
+#endif
             int count = 0;
             GUI_APPS_FOREACH(app) {
                 if (count == (int)ARRAY_SIZE(login_apps))
@@ -2644,6 +2696,9 @@ static void login_items(struct page *p)
             if (count)
                 ui_menu_items(p->ui->win, a.x, a.y + a.h + 2, popup_items, count, login_pick);
         }
+#ifdef __x86_64__
+    chosen:
+#endif
         if (ui_button(p->ui, f, "Add File...")) {
             struct gui_picker o = {.title = "Open at Login", .dir = "/home", .button = "Add"};
             gui_file_picker(p->ui->win, &o, login_file, p->ui->win);

@@ -983,7 +983,8 @@ static struct rect ghost_rect(const struct ghost *g, int t, int *alpha)
     int m = g->margin;
     struct rect full = {f.x - m, f.y - m, f.w + 2 * m, f.h + 2 * m};
     if (g->kind == ANIM_MORPH) {
-        int e = ease_spring(t);
+        /* no spring here: growing past the screen and springing back reads as a stretch and a jolt */
+        int e = ease_out(t);
         struct rect a = g->target;
         struct rect now = {lerp_i(a.x, f.x, e), lerp_i(a.y, f.y, e), lerp_i(a.w, f.w, e), lerp_i(a.h, f.h, e)};
         *alpha = 255;
@@ -1485,6 +1486,9 @@ bool wm_capture_below(struct window *w, struct rect r, struct canvas *out)
     w->flags |= WIN_HIDDEN;
     bool was = rendering;
     rendering = true;
+    /* the back buffer holds a picture without w until the next frame: the pointer must not copy a square of it to
+       the screen, so its moves wait for that frame (wm_render clears fb_busy after drawing r again) */
+    fb_busy = true;
     for (int i = 0; i < screen_count; i++) {
         struct rect a = rect_intersect(r, screens[i].area);
         if (!rect_empty(a))
@@ -1492,7 +1496,9 @@ bool wm_capture_below(struct window *w, struct rect r, struct canvas *out)
     }
     rendering = was;
     w->flags = saved;
-    return wm_capture(r, out);
+    bool ok = wm_capture(r, out);
+    wm_damage_z(r, Z_CURSOR);
+    return ok;
 }
 #endif
 
@@ -3268,6 +3274,16 @@ void wm_animate_ghosts(void)
         wm_animate();
 }
 
+/* milliseconds until the next window timer is due (at most cap) */
+int wm_timer_wait(int cap)
+{
+    uint64_t now = hal_ticks_ms();
+    for (struct window *w = bottom; w; w = w->above)
+        if (w->timer_ms)
+            cap = MIN(cap, w->next_timer <= now ? 0 : (int)MIN(w->next_timer - now, (uint64_t)cap));
+    return cap;
+}
+
 void wm_timers(void)
 {
     if (ghosts || screen_count)
@@ -3276,7 +3292,11 @@ void wm_timers(void)
     for (struct window *w = bottom; w;) {
         struct window *next = w->above;
         if (w->timer_ms && now >= w->next_timer) {
-            w->next_timer = now + w->timer_ms;
+            /* on a steady beat: a 16 ms timer gives 60 frames a second, not one every 16 ms plus the wait for
+             * it */
+            w->next_timer += (uint64_t)w->timer_ms;
+            if (w->next_timer <= now || w->next_timer > now + (uint64_t)w->timer_ms)
+                w->next_timer = now + (uint64_t)w->timer_ms;
             send(w, &(struct gui_event){.type = EV_TIMER});
         }
         w = next;

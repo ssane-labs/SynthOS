@@ -145,8 +145,22 @@ static void tasks(struct ui *ui, struct monitor *m, struct rect area)
     if (ui_button(ui, (struct rect){area.x + area.w - 132, area.y + area.h - 44, 120, 28}, "Quit") && sel &&
         sel != ui->win)
         wm_close(sel);
+#ifdef __x86_64__
+    /* a program that does not answer: its process ends (a Windows program), or its window goes (the system's)
+     */
+    if (ui_button(ui, (struct rect){area.x + area.w - 264, area.y + area.h - 44, 120, 28}, "Force Quit") &&
+        sel && sel != ui->win) {
+#if CONFIG_WIN32
+        if (!w32_force_quit(sel))
+#endif
+            wm_destroy(sel);
+    }
+    if (ui_button(ui, (struct rect){area.x + area.w - 396, area.y + area.h - 44, 120, 28}, "Show") && sel)
+        wm_show(sel);
+#else
     if (ui_button(ui, (struct rect){area.x + area.w - 264, area.y + area.h - 44, 120, 28}, "Show") && sel)
         wm_show(sel);
+#endif
 }
 
 static void log_tab(struct ui *ui, struct monitor *m, struct rect area)

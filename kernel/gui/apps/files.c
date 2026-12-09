@@ -93,11 +93,14 @@ struct place {
     enum symbol_id sym;
 };
 
+/* Applications: where the App Store puts what it installs, not /apps (the system's own programs and
+ * libraries) */
+#define APPS_DIR "/home/apps"
 static char fav_paths[5][PATH_MAX_LEN];
 static struct place favorites[6] = {
-    {"Home", fav_paths[0], SYM_HOME},          {"Desktop", fav_paths[1], SYM_DESKTOP},
-    {"Documents", fav_paths[2], SYM_DOC},      {"Downloads", fav_paths[3], SYM_DOWNLOAD},
-    {"Pictures", fav_paths[4], SYM_PHOTO},     {"Applications", "/apps", SYM_APPS},
+    {"Home", fav_paths[0], SYM_HOME},      {"Desktop", fav_paths[1], SYM_DESKTOP},
+    {"Documents", fav_paths[2], SYM_DOC},  {"Downloads", fav_paths[3], SYM_DOWNLOAD},
+    {"Pictures", fav_paths[4], SYM_PHOTO}, {"Applications", APPS_DIR, SYM_APPS},
 };
 
 static void update_favorites(void)
@@ -343,6 +346,8 @@ static const char *display_name(const char *path)
 static void navigate(struct window *w, struct files *f, const char *path, bool remember)
 {
     char resolved[PATH_MAX_LEN];
+    if (!strcmp(path, APPS_DIR))
+        vfs_mkdirs(APPS_DIR);
     int err = is_pc(path)                   ? (str_copy(resolved, THIS_PC, sizeof(resolved)), 0)
               : (path[0] && path[1] == ':') ? winpath_to_vfs(f->path, path, resolved, sizeof(resolved))
                                             : path_resolve(f->path, path, resolved, sizeof(resolved));
@@ -563,6 +568,7 @@ static void open_terminal_here(struct files *f)
 enum {
     M_OPEN,
     M_EDIT,
+    M_WITH,
     M_RUN,
     M_SEP1,
     M_COPY,
@@ -575,9 +581,10 @@ enum {
     M_PUT_BACK,
 };
 
-static const char *const item_menu[] = {"Open", "Open with Notepad", "Run in Terminal", "", "Copy", "Cut",
-                                        "Rename…", "Move to Trash", "Earlier Versions…", "Compress",
-                                        "Extract Here", "Put Back"};
+static const char *const item_menu[] = {
+    "Open",    "Open with Notepad", "Open With…",    "Run in Terminal",   "",         "Copy",
+    "Cut",     "Rename…",           "Move to Trash", "Earlier Versions…", "Compress", "Extract Here",
+    "Put Back"};
 static int menu_map[ARRAY_SIZE(item_menu)];
 
 static bool is_archive(const char *name)
@@ -626,6 +633,19 @@ static void archive_run(struct window *w, struct files *f, const char *name)
 static const char *const space_menu[] = {"New Folder", "Paste", "", "Open in Terminal", "View as Icons",
                                          "View as List"};
 
+#ifdef __x86_64__
+#define WITH_ON true
+static char with_path[PATH_MAX_LEN];
+
+static void open_with(void *ctx, const struct gui_app *app)
+{
+    UNUSED(ctx);
+    gui_app_launch(app, with_path);
+}
+#else
+#define WITH_ON false
+#endif
+
 static void pick_item(struct window *w, int index)
 {
     index = menu_map[index];
@@ -638,6 +658,15 @@ static void pick_item(struct window *w, int index)
     switch (index) {
     case M_OPEN: open_entry(w, f, e); break;
     case M_EDIT: gui_app_launch(gui_app_find("Notepad"), p); break;
+#ifdef __x86_64__
+    case M_WITH: {
+        str_copy(with_path, p, sizeof(with_path));
+        char sub[96];
+        ksnprintf(sub, sizeof(sub), "Choose an app to open \"%s\".", e->name);
+        gui_choose_app(w, "Open With", sub, NULL, open_with, NULL);
+        break;
+    }
+#endif
     case M_RUN: {
         char line[PATH_MAX_LEN + 8];
         ksnprintf(line, sizeof(line), "'%s'", p);
@@ -711,7 +740,9 @@ static void command(struct window *w, struct files *f, int cmd)
     case CMD_GO_DESKTOP: update_favorites(); navigate(w, f, fav_paths[1], true); break;
     case CMD_GO_DOCS: update_favorites(); navigate(w, f, fav_paths[2], true); break;
     case CMD_GO_DOWNLOADS: update_favorites(); navigate(w, f, fav_paths[3], true); break;
-    case CMD_GO_APPS: navigate(w, f, "/apps", true); break;
+    case CMD_GO_APPS:
+        navigate(w, f, APPS_DIR, true);
+        break;
     case CMD_GO_COMPUTER: navigate(w, f, "/", true); break;
     case CMD_GO_TO: ui_prompt(w, "Go to Folder", "Type a path, for example C:\\Windows or /home:", f->path, go_to); break;
     case CMD_ICONS: f->icons = true; break;
@@ -1131,7 +1162,8 @@ static void frame(struct ui *ui, void *data)
             int n = 0;
             bool in_trash = str_starts(f->path, TRASH), archive = is_archive(selected(f)->name);
             for (int i = 0; i < (int)ARRAY_SIZE(item_menu); i++)
-                if ((i != M_PUT_BACK || in_trash) && (i != M_EXTRACT || archive) && (i != M_COMPRESS || !in_trash)) {
+                if ((i != M_PUT_BACK || in_trash) && (i != M_WITH || WITH_ON) &&
+                    (i != M_EXTRACT || archive) && (i != M_COMPRESS || !in_trash)) {
                     menu_map[n] = i;
                     labels[n++] = item_menu[i];
                 }

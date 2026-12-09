@@ -937,7 +937,8 @@ int ui_wrap_text_align(struct canvas *c, struct rect r, const struct ui_font *f,
     return y - r.y;
 }
 
-static int wrap_centered(struct canvas *c, struct rect r, const struct ui_font *f, const char *s, uint32_t color)
+static int wrap_lines(struct canvas *c, struct rect r, const struct ui_font *f, const char *s, uint32_t color,
+                      bool center)
 {
     int y = r.y;
     const char *p = s;
@@ -957,7 +958,7 @@ static int wrap_centered(struct canvas *c, struct rect r, const struct ui_font *
         if (line_end == p && *p && *p != '\n')
             utf8_next(&line_end);
         if (c) {
-            int w = gfx_text_width_n(f, p, (size_t)(line_end - p));
+            int w = center ? gfx_text_width_n(f, p, (size_t)(line_end - p)) : r.w;
             gfx_text_n(c, r.x + (r.w - w) / 2, y, f, p, (size_t)(line_end - p), color);
         }
         y += f->height + 2;
@@ -966,6 +967,60 @@ static int wrap_centered(struct canvas *c, struct rect r, const struct ui_font *
             p++;
         if (*p == '\n')
             p++;
+    }
+    return y - r.y;
+}
+
+static int wrap_centered(struct canvas *c, struct rect r, const struct ui_font *f, const char *s,
+                         uint32_t color)
+{
+    return wrap_lines(c, r, f, s, color, true);
+}
+
+static bool bullet_line(const char *p)
+{
+    return (p[0] == '-' || p[0] == '*') && p[1] == ' ' ? true : !strncmp(p, "\xe2\x80\xa2 ", 4);
+}
+
+/* A message longer than a sentence or two reads as a small document: paragraphs from blank lines, a line
+   ending in
+   ':' as a heading, "- " lines as a list, all from the left. A short one stays centered under the icon. */
+static bool rich_text(const char *s)
+{
+    if (strlen(s) > 160)
+        return true;
+    for (const char *p = s; *p; p++)
+        if (*p == '\n' && (bullet_line(p + 1) || p[1] == '\n'))
+            return true;
+    return bullet_line(s);
+}
+
+static int dialog_body(struct canvas *c, struct rect r, const char *s, uint32_t color)
+{
+    if (!rich_text(s))
+        return wrap_lines(c, r, &font_small, s, color, true);
+    int y = r.y;
+    char line[512];
+    for (const char *p = s; *p;) {
+        const char *end = strchr(p, '\n');
+        size_t n = end ? (size_t)(end - p) : strlen(p);
+        if (!n) {
+            y += 6;
+        } else if (bullet_line(p)) {
+            size_t skip = p[0] == '-' || p[0] == '*' ? 2 : 4;
+            str_copy(line, p + skip, MIN(n - skip + 1, sizeof(line)));
+            if (c)
+                gfx_circle(c, r.x + 5, y + font_small.height / 2 + 1, 2, style.secondary);
+            y +=
+                wrap_lines(c, (struct rect){r.x + 14, y, r.w - 14, r.h}, &font_small, line, color, false) + 2;
+        } else {
+            str_copy(line, p, MIN(n + 1, sizeof(line)));
+            bool head = p[n - 1] == ':' && n < 60;
+            y += wrap_lines(c, (struct rect){r.x, y, r.w, r.h}, head ? &font_bold : &font_small, line, color,
+                            false) +
+                 (head ? 2 : 0);
+        }
+        p = end ? end + 1 : p + n;
     }
     return y - r.y;
 }
@@ -1017,6 +1072,42 @@ static bool menu_on_separator(struct menu *m, int y)
     return false;
 }
 
+/* A menu's shortcut as the key set in use writes it: "⇧⌘5" stays as is for macOS, and with only the Windows
+   shortcuts on it reads "Ctrl+Shift+5", as the Command key's letters reach the apps with Ctrl there. */
+static const char *shortcut_text(const char *s, char *buf, size_t cap)
+{
+#ifndef __x86_64__ /* no room below 3.5 MiB in the 32-bit kernel */
+    UNUSED(buf);
+    UNUSED(cap);
+    return s;
+#else
+    if (!s || !gui_keys_windows())
+        return s;
+    static const struct {
+        const char *glyph, *name;
+    } mods[] = {{"\u2303", "Ctrl+"}, {"\u2325", "Alt+"}, {"\u21e7", "Shift+"}, {"\u2318", "Ctrl+"}};
+    char pre[32] = "";
+    const char *p = s;
+    for (bool more = true; more;) {
+        more = false;
+        for (size_t i = 0; i < ARRAY_SIZE(mods); i++) {
+            size_t n = strlen(mods[i].glyph);
+            if (!strncmp(p, mods[i].glyph, n)) {
+                if (!strstr(pre, mods[i].name))
+                    str_append(pre, mods[i].name, sizeof(pre));
+                p += n;
+                more = true;
+            }
+        }
+    }
+    if (p == s)
+        return s;
+    str_copy(buf, pre, cap);
+    str_append(buf, p, cap);
+    return buf;
+#endif
+}
+
 static void menu_paint(struct window *w, struct canvas *c)
 {
     struct menu *m = w->data;
@@ -1043,8 +1134,10 @@ static void menu_paint(struct window *w, struct canvas *c)
         int push = i == m->hover ? 2 : 0;
         gfx_text_box(c, (struct rect){row.x + 12 + push, row.y, row.w - 24, row.h}, &font_sans, m->items[i].label, ink,
                      ALIGN_LEFT);
+        char keys[40];
         if (m->items[i].shortcut)
-            gfx_text_box(c, (struct rect){row.x + 12, row.y, row.w - 24, row.h}, &font_sans, m->items[i].shortcut,
+            gfx_text_box(c, (struct rect){row.x + 12, row.y, row.w - 24, row.h}, &font_sans,
+                         shortcut_text(m->items[i].shortcut, keys, sizeof(keys)),
                          hot ? ALPHA(style.accent_text, 200) : style.tertiary, ALIGN_RIGHT);
     }
 }
@@ -1136,8 +1229,9 @@ struct window *ui_menu_items(struct window *owner, int x, int y, const struct me
     int width = 200, height = 2 * MENU_PAD;
     for (int i = 0; i < m->count; i++) {
         int w = gfx_text_width(&font_sans, items[i].label) + 40;
+        char keys[40];
         if (items[i].shortcut)
-            w += gfx_text_width(&font_sans, items[i].shortcut) + 30;
+            w += gfx_text_width(&font_sans, shortcut_text(items[i].shortcut, keys, sizeof(keys))) + 30;
         width = MAX(width, w);
         height += items[i].label[0] ? MENU_ITEM_H : MENU_SEP_H;
     }
@@ -1184,6 +1278,7 @@ struct dialog {
 };
 
 #define DIALOG_W 300
+#define DIALOG_W_RICH 420
 
 static void dialog_frame(struct ui *ui, void *data)
 {
@@ -1207,7 +1302,7 @@ static void dialog_frame(struct ui *ui, void *data)
         gfx_icon(ui->c, (area.w - 64) / 2, y, d->icon, 64);
     y += 76;
     y += wrap_centered(ui->c, (struct rect){20, y, area.w - 40, 200}, &font_bold, d->title, style.text) + 4;
-    y += wrap_centered(ui->c, (struct rect){20, y, area.w - 40, 400}, &font_small, d->text, style.text) + 8;
+    y += dialog_body(ui->c, (struct rect){20, y, area.w - 40, 400}, d->text, style.text) + 8;
     bool submit = false;
     if (d->has_input) {
         if (!ui->st->focus)
@@ -1299,12 +1394,12 @@ static struct dialog *open_dialog(struct window *owner, const char *title, const
     d->done = done;
     d->owner = owner;
     d->icon = icon;
-    int h = 22 + 76 + wrap_centered(NULL, (struct rect){0, 0, DIALOG_W - 40, 200}, &font_bold, title, 0) + 4 +
-            wrap_centered(NULL, (struct rect){0, 0, DIALOG_W - 40, 400}, &font_small, text, 0) + 8 +
-            (initial ? 40 : 6) + 52;
+    int dw = rich_text(text) ? DIALOG_W_RICH : DIALOG_W;
+    int h = 22 + 76 + wrap_centered(NULL, (struct rect){0, 0, dw - 40, 200}, &font_bold, title, 0) + 4 +
+            dialog_body(NULL, (struct rect){0, 0, dw - 40, 400}, text, 0) + 8 + (initial ? 40 : 6) + 52;
     if (owner)
         wm_focus(owner);
-    struct window *w = wm_open(title, icon, DIALOG_W, h, &dialog_ops, d, WIN_DIALOG | WIN_GLASS);
+    struct window *w = wm_open(title, icon, dw, h, &dialog_ops, d, WIN_DIALOG | WIN_GLASS);
     if (!w) {
         kfree(d);
         return NULL;

@@ -172,8 +172,11 @@ static void center_frame(struct ui *ui, void *data)
         gfx_round(ui->c, cal, 18, card);
         calendar_draw(ui->c, cal);
     }
-    if (ui->e && ui->e->type == EV_MOUSE_DOWN)
+    if (ui->e && ui->e->type == EV_MOUSE_DOWN) {
+        if (calendar_click(cal, ui->e->x, ui->e->y) && ui->win)
+            wm_invalidate(ui->win);
         ui->consumed = true;
+    }
 }
 
 static void center_paint(struct window *w, struct canvas *c)

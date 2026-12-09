@@ -256,7 +256,25 @@ static void calendar_paint(struct window *w, struct canvas *c)
     calendar_draw(c, (struct rect){0, 0, c->w, c->h});
 }
 
-/* The month with today marked, 66 + 6 * 30 pixels tall. */
+/* The month with today marked, 66 + 6 * 30 pixels tall. calendar_shift: months away from this one (the arrows
+   in Notification Center); calendar_click turns the pages and opens Calendar on a day. */
+static int calendar_shift;
+
+static void shown_month(int *y, int *m, int *today)
+{
+    struct rtc_time t;
+    time_local(&t);
+    int months = (int)t.year * 12 + CLAMP((int)t.month, 1, 12) - 1 + calendar_shift;
+    *y = months / 12;
+    *m = months % 12 + 1;
+    *today = calendar_shift ? 0 : (int)t.day;
+}
+
+static struct rect arrow_rect(struct rect at, int k)
+{
+    return (struct rect){at.w - 76 + k * 30, 12, 26, 26};
+}
+
 void calendar_draw(struct canvas *c, struct rect at)
 {
     struct canvas k = *c;
@@ -266,12 +284,15 @@ void calendar_draw(struct canvas *c, struct rect at)
     k.h = at.h;
     k.clip = (struct rect){k.clip.x - at.x, k.clip.y - at.y, k.clip.w, k.clip.h};
     c = &k;
-    struct rtc_time t;
-    time_local(&t);
-    int y = (int)t.year, m = CLAMP((int)t.month, 1, 12), d = (int)t.day;
+    int y, m, d;
+    shown_month(&y, &m, &d);
     char title[40];
     ksnprintf(title, sizeof(title), "%s %d", panel_month_name(m - 1), y);
-    gfx_text_box(c, (struct rect){18, 14, c->w - 36, 22}, &font_title, title, style.text, ALIGN_LEFT);
+    gfx_text_box(c, (struct rect){18, 14, c->w - 100, 22}, &font_title, title, style.text, ALIGN_LEFT);
+    for (int i = 0; i < 2; i++) {
+        struct rect a = arrow_rect(at, i);
+        gfx_symbol(c, a.x + 5, a.y + 5, i ? SYM_RIGHT : SYM_LEFT, 16, style.secondary);
+    }
     static const char *const heads[7] = {"M", "T", "W", "T", "F", "S", "S"};
     int cell = (c->w - 28) / 7;
     for (int i = 0; i < 7; i++)
@@ -291,11 +312,43 @@ void calendar_draw(struct canvas *c, struct rect at)
     }
 }
 
+/* x, y in the same space as at; true when the click did something (the caller redraws) */
+bool calendar_click(struct rect at, int x, int y)
+{
+    if (!rect_contains(at, x, y))
+        return false;
+    x -= at.x;
+    y -= at.y;
+    for (int i = 0; i < 2; i++)
+        if (rect_contains(arrow_rect(at, i), x, y)) {
+            calendar_shift += i ? 1 : -1;
+            return true;
+        }
+    if (rect_contains((struct rect){14, 10, at.w - 100, 30}, x, y) && calendar_shift) {
+        calendar_shift = 0;
+        return true;
+    }
+    int yy, m, d;
+    shown_month(&yy, &m, &d);
+    int cell = (at.w - 28) / 7, first = (panel_weekday(yy, m, 1) + 6) % 7;
+    if (cell <= 0 || x < 14 || y < 66)
+        return false;
+    int slot = (y - 66) / 30 * 7 + MIN((x - 14) / cell, 6), day = slot - first + 1;
+    if (day < 1 || day > month_days(yy, m))
+        return false;
+    char arg[16];
+    ksnprintf(arg, sizeof(arg), "%04d-%02d-%02d", yy, m, day);
+    gui_app_launch(gui_app_find("Calendar"), arg);
+    return true;
+}
+
 static void calendar_event(struct window *w, struct gui_event *e)
 {
-    if (e->type == EV_MOUSE_DOWN)
+    if (e->type == EV_MOUSE_DOWN) {
         e->handled = true;
-    else if (e->type == EV_KEY && e->key == 27)
+        if (calendar_click((struct rect){0, 0, w->surface.w, w->surface.h}, e->x, e->y) && wm_window_alive(w))
+            wm_invalidate(w);
+    } else if (e->type == EV_KEY && e->key == 27)
         wm_destroy(w);
 }
 

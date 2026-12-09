@@ -266,7 +266,9 @@ static void add_running(const struct gui_app *app, void *ctx)
 static void add_grid(const struct gui_app *app, void *ctx)
 {
     UNUSED(ctx);
-    if (grid_count < GRID_MAX && app->launch && strcmp(app->name, "Launchpad"))
+    /* App Installer only opens .msix files: it has nothing to show on its own */
+    if (grid_count < GRID_MAX && app->launch && strcmp(app->name, "Launchpad") &&
+        strcmp(app->name, "App Installer"))
         grid[grid_count++] = app;
 }
 
