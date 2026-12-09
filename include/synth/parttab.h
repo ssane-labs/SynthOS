@@ -47,6 +47,12 @@ int disk_map_read(struct blockdev *dev, struct disk_map *map);
 int disk_map_add(struct disk_map *map, uint32_t start, uint32_t count, enum part_kind kind, const char *name);
 int disk_map_remove(struct disk_map *map, int slot);
 int disk_map_init(struct blockdev *dev, enum part_scheme scheme);
+#ifdef __x86_64__
+/* the file system (FAT32, SynthOS) and the table entry of map->parts[index] to count sectors; max: the most
+   it could be, why: the reason when it cannot */
+int disk_map_resize(struct disk_map *map, int index, uint32_t count, uint32_t *max, char *why, size_t cap);
+int gpt_set_end(struct blockdev *dev, int slot, uint64_t last);
+#endif
 const char *part_kind_name(enum part_kind kind);
 const char *part_scheme_name(enum part_scheme scheme);
 

@@ -441,6 +441,26 @@ int disk_map_remove(struct disk_map *map, int slot)
     return err ? err : disk_map_read(dev, map);
 }
 
+#ifdef __x86_64__
+/* moves the last sector of the GPT entry in slot (disk_map_resize checks that it stays clear of the others)
+ */
+int gpt_set_end(struct blockdev *dev, int slot, uint64_t last)
+{
+    struct gpt g;
+    int err = gpt_load(dev, &g);
+    if (err)
+        return err;
+    if ((uint32_t)slot >= g.count || last > g.last || zero16(g.entries + slot * g.size)) {
+        gpt_free(&g);
+        return E_RANGE;
+    }
+    wr64(g.entries + slot * g.size + 40, last);
+    err = gpt_store(dev, &g);
+    gpt_free(&g);
+    return err;
+}
+#endif
+
 int disk_map_init(struct blockdev *dev, enum part_scheme scheme)
 {
     static uint8_t mbr[BLOCK_SIZE];
