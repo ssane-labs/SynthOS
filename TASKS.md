@@ -444,7 +444,7 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
     - [x] И13. Мастер переноса с Windows (`foreign.c`, `installed.c`). Сделано: модуль «Migration Assistant» и команда `migrate` находят `/mnt/*/Users/<имя>`, по частям копируют Desktop/Documents/Downloads/Pictures/Music/Videos (существующие файлы не трогают, desktop.ini и Thumbs.db пропускают), закладки Chrome/Edge превращают в `Documents/Bookmarks from Windows.html` для импорта в Obscura, обои Windows ставят обоями.
     - [x] И15. Проверка совместимости с USB до установки (`sysinfo`, `devices`). Сделано: страница Compatibility в Device Manager, `lsdev compat` и кнопка «Check This Computer…» на первой странице установщика: память, диски (контроллер без драйвера, диск от 2 ГБ), экран, сеть (Wi-Fi пока нет — кабель/USB/телефон), звук, USB и итог, можно ли ставить.
     - [x] И18. Снимок перед установкой программы (`restore.c`, `pkg.c`). Сделано: `store_restore_point` делает точку System Restore «Before installing …» перед установкой из App Store (zip, установщики, Chrome) и перед `msiexec /i` (проверено: точка появляется в `restore list`).
-    - [ ] И5. Таймлайн дня (`timeline.c`).
+    - [x] И5. Таймлайн дня (`timeline.c`). Сделано: в Timeline на «Today» и «Yesterday» — полоса по 24 часам (программы, открытые и сохранённые файлы, страницы цветом), сводка дня с самым занятым часом; щелчок по часу оставляет в списке только его.
     - [ ] И12. Передача файлов по локальной сети (`netutil`, `tls.c`).
     - [ ] И8. Отчёт совместимости для программ Windows (`tools/w32missing.py`).
     - [ ] И6, затем И7. Разрешения программ, потом файрвол по приложениям.
