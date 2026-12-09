@@ -2587,6 +2587,28 @@ static void login_pick(struct window *owner, int index)
         wm_invalidate(owner);
 }
 
+#ifdef __x86_64__
+static bool login_skip(const struct gui_app *app, void *ctx)
+{
+    UNUSED(ctx);
+    if (!strcmp(app->name, "System Settings"))
+        return true;
+    char items[AUTOSTART_MAX][AUTOSTART_LEN];
+    int n = autostart_items(items, AUTOSTART_MAX);
+    for (int i = 0; i < n; i++)
+        if (!str_casecmp(items[i], app->name))
+            return true;
+    return false;
+}
+
+static void login_chosen(void *ctx, const struct gui_app *app)
+{
+    autostart_add(app->name);
+    if (wm_window_alive(ctx))
+        wm_invalidate(ctx);
+}
+#endif
+
 static void login_file(void *ctx, const char *path)
 {
     if (!path)
@@ -2628,6 +2650,11 @@ static void login_items(struct page *p)
     if (!p->measure && n < AUTOSTART_MAX) {
         struct rect a = {r.x + 14, r.y + 10, 110, 28}, f = {a.x + a.w + 10, a.y, 110, 28};
         if (ui_button(p->ui, a, "Add App...")) {
+#ifdef __x86_64__
+            if (gui_choose_app(p->ui->win, "Open at Login", "Choose an app to open when you log in.",
+                               login_skip, login_chosen, p->ui->win))
+                goto chosen;
+#endif
             int count = 0;
             GUI_APPS_FOREACH(app) {
                 if (count == (int)ARRAY_SIZE(login_apps))
@@ -2644,6 +2671,9 @@ static void login_items(struct page *p)
             if (count)
                 ui_menu_items(p->ui->win, a.x, a.y + a.h + 2, popup_items, count, login_pick);
         }
+#ifdef __x86_64__
+    chosen:
+#endif
         if (ui_button(p->ui, f, "Add File...")) {
             struct gui_picker o = {.title = "Open at Login", .dir = "/home", .button = "Add"};
             gui_file_picker(p->ui->win, &o, login_file, p->ui->win);

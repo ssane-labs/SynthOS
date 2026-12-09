@@ -563,6 +563,7 @@ static void open_terminal_here(struct files *f)
 enum {
     M_OPEN,
     M_EDIT,
+    M_WITH,
     M_RUN,
     M_SEP1,
     M_COPY,
@@ -575,9 +576,10 @@ enum {
     M_PUT_BACK,
 };
 
-static const char *const item_menu[] = {"Open", "Open with Notepad", "Run in Terminal", "", "Copy", "Cut",
-                                        "Rename…", "Move to Trash", "Earlier Versions…", "Compress",
-                                        "Extract Here", "Put Back"};
+static const char *const item_menu[] = {
+    "Open",    "Open with Notepad", "Open With…",    "Run in Terminal",   "",         "Copy",
+    "Cut",     "Rename…",           "Move to Trash", "Earlier Versions…", "Compress", "Extract Here",
+    "Put Back"};
 static int menu_map[ARRAY_SIZE(item_menu)];
 
 static bool is_archive(const char *name)
@@ -626,6 +628,19 @@ static void archive_run(struct window *w, struct files *f, const char *name)
 static const char *const space_menu[] = {"New Folder", "Paste", "", "Open in Terminal", "View as Icons",
                                          "View as List"};
 
+#ifdef __x86_64__
+#define WITH_ON true
+static char with_path[PATH_MAX_LEN];
+
+static void open_with(void *ctx, const struct gui_app *app)
+{
+    UNUSED(ctx);
+    gui_app_launch(app, with_path);
+}
+#else
+#define WITH_ON false
+#endif
+
 static void pick_item(struct window *w, int index)
 {
     index = menu_map[index];
@@ -638,6 +653,15 @@ static void pick_item(struct window *w, int index)
     switch (index) {
     case M_OPEN: open_entry(w, f, e); break;
     case M_EDIT: gui_app_launch(gui_app_find("Notepad"), p); break;
+#ifdef __x86_64__
+    case M_WITH: {
+        str_copy(with_path, p, sizeof(with_path));
+        char sub[96];
+        ksnprintf(sub, sizeof(sub), "Choose an app to open \"%s\".", e->name);
+        gui_choose_app(w, "Open With", sub, NULL, open_with, NULL);
+        break;
+    }
+#endif
     case M_RUN: {
         char line[PATH_MAX_LEN + 8];
         ksnprintf(line, sizeof(line), "'%s'", p);
@@ -1131,7 +1155,8 @@ static void frame(struct ui *ui, void *data)
             int n = 0;
             bool in_trash = str_starts(f->path, TRASH), archive = is_archive(selected(f)->name);
             for (int i = 0; i < (int)ARRAY_SIZE(item_menu); i++)
-                if ((i != M_PUT_BACK || in_trash) && (i != M_EXTRACT || archive) && (i != M_COMPRESS || !in_trash)) {
+                if ((i != M_PUT_BACK || in_trash) && (i != M_WITH || WITH_ON) &&
+                    (i != M_EXTRACT || archive) && (i != M_COMPRESS || !in_trash)) {
                     menu_map[n] = i;
                     labels[n++] = item_menu[i];
                 }

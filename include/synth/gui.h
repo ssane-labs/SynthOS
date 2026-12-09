@@ -697,6 +697,10 @@ const struct gui_app *installed_for_program(const char *path);
 const char *installed_shortcut(const struct gui_app *app);
 void gui_app_foreach(void (*fn)(const struct gui_app *app, void *ctx), void *ctx);
 void gui_app_launch(const struct gui_app *app, const char *arg);
+/* a window to pick an app, with search and icons (64-bit; chooser.c); skip leaves apps out */
+typedef void (*gui_app_chosen_fn)(void *ctx, const struct gui_app *app);
+bool gui_choose_app(struct window *owner, const char *title, const char *subtitle,
+                    bool (*skip)(const struct gui_app *app, void *ctx), gui_app_chosen_fn done, void *ctx);
 bool gui_open_file(const char *path);
 bool gui_program_icon(const char *path, int size, struct canvas *out);
 void gui_message(const char *title, const char *text);
