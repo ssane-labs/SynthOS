@@ -312,7 +312,7 @@ static bool small_primes_init(void)
 {
     if (small_primes)
         return true;
-    uint16_t *t = kmalloc(sizeof(uint16_t) * SMALL_PRIMES);
+    uint16_t *t = kzalloc(sizeof(uint16_t) * SMALL_PRIMES);
     if (!t)
         return false;
     small_primes = t;
@@ -368,7 +368,7 @@ static bool probable_prime(const uint32_t *p, int n, int rounds)
 
 static bool random_prime(uint32_t *p, int n, uint32_t e)
 {
-    uint16_t *rest = small_primes_init() ? kmalloc(sizeof(uint16_t) * SMALL_PRIMES) : NULL;
+    uint16_t *rest = small_primes_init() ? kzalloc(sizeof(uint16_t) * SMALL_PRIMES) : NULL;
     if (!rest)
         return false;
     for (;;) {
