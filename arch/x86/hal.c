@@ -243,7 +243,7 @@ static uint32_t system_sectors = 4 * BOOT_AREA;
 
 /* The system area starts with a copy of the image's boot sector: the "SynthOS:" marker in the loader code and an
    install record with the id the loaders pass on, so the right copy is found when several disks carry one. */
-static bool is_system_area(struct blockdev *dev, uint32_t base)
+static bool is_system_area(struct blockdev *dev, uint32_t base, bool any_id)
 {
     static uint8_t sector[512];
     if (base >= dev->sectors || block_read(dev, base, 1, sector) != 0 || sector[510] != 0x55 || sector[511] != 0xaa)
@@ -254,7 +254,8 @@ static bool is_system_area(struct blockdev *dev, uint32_t base)
     if (!marker)
         return false;
     bool record = memcmp(sector + RECORD, "SYID", 4) == 0;
-    if ((bootinfo->flags & BOOT_SYSTEM) && (!record || memcmp(sector + RECORD + 4, bootinfo->id, 8)))
+    if ((bootinfo->flags & BOOT_SYSTEM) && !any_id &&
+        (!record || memcmp(sector + RECORD + 4, bootinfo->id, 8)))
         return false;
     uint32_t flags = 0;
     if (record)
@@ -270,10 +271,12 @@ static bool is_system_area(struct blockdev *dev, uint32_t base)
     return true;
 }
 
-/* Without an id from the loader the copy that was not installed (the boot stick) wins over installed ones. */
+/* Without an id from the loader the copy that was not installed (the boot stick) wins over installed ones.
+   The last pass takes the system where the loader said it is even when its id differs (a system installed
+   again over one whose SYSTEM.CFG stayed). */
 static bool is_boot_disk_candidate(struct blockdev *dev, uint32_t base, int pass)
 {
-    return is_system_area(dev, base) && (pass || (bootinfo->flags & BOOT_SYSTEM) || !installed);
+    return is_system_area(dev, base, pass == 2) && (pass || (bootinfo->flags & BOOT_SYSTEM) || !installed);
 }
 
 struct blockdev *hal_boot_disk(void)
@@ -321,10 +324,14 @@ uint32_t hal_bundle_sectors(void)
 static bool attach_boot_disk(void)
 {
     uint32_t base = bootinfo->flags & BOOT_SYSTEM ? bootinfo->system_lba : 0;
-    for (int pass = 0; pass < 2; pass++)
+    for (int pass = 0; pass < (base ? 3 : 2); pass++)
         for (struct blockdev *dev = block_list(); dev; dev = dev->next) {
             if (dev->parent || !bootinfo->kernel_lba || !is_boot_disk_candidate(dev, base, pass))
                 continue;
+#ifdef __x86_64__
+            if (pass == 2)
+                klog("disk: %s: another id", dev->name);
+#endif
             boot_disk = system_area = dev;
             if (base) {
                 uint32_t n = bootinfo->system_sectors ? bootinfo->system_sectors : dev->sectors - base;
@@ -347,13 +354,30 @@ static bool attach_boot_disk(void)
     return false;
 }
 
+#ifdef __x86_64__
+uint32_t hal_boot_system_lba(void)
+{
+    return bootinfo->flags & BOOT_SYSTEM ? bootinfo->system_lba : 0;
+}
+#endif
+
 void hal_fs_init(void)
 {
     ata_init();
     ahci_init();
     nvme_init();
     usb_init();
-    if (attach_boot_disk() || (bootinfo->flags & BOOT_UEFI) || !(bootinfo->drive & 0x80))
+    if (attach_boot_disk())
+        return;
+#ifdef __x86_64__
+    if (bootinfo->flags & BOOT_UEFI) {
+        klog("disk: the system at sector %u is on none of the disks found:", (unsigned)hal_boot_system_lba());
+        for (struct blockdev *dev = block_list(); dev; dev = dev->next)
+            if (!dev->parent)
+                klog("disk:   %s, %u sectors", dev->name, (unsigned)dev->sectors);
+    }
+#endif
+    if ((bootinfo->flags & BOOT_UEFI) || !(bootinfo->drive & 0x80))
         return;
     bios_init();
     biosdisk_init((uint8_t)bootinfo->drive);

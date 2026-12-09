@@ -351,6 +351,17 @@ bool gui_module_exists(const char *name)
     return vfs_exists(path);
 }
 
+#ifdef __x86_64__
+/* the app of a module the App Store installed (Mail, Calendar...), to open it from there */
+const struct gui_app *gui_module_app_named(const char *name)
+{
+    struct module *m = find(name);
+    if (!m && open_module(name, &m))
+        return NULL;
+    return m->app;
+}
+#endif
+
 /* the shown module apps after the built-in ones */
 const struct gui_app *gui_module_app(int index)
 {

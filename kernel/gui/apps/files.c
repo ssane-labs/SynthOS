@@ -22,6 +22,13 @@
 #define CELL_H 104
 #define HISTORY 16
 #define TRASH TRASH_DIR
+#define THIS_PC "::this-pc" /* Windows mode's "This PC": drive C: and every disk that is mounted */
+#define LOCAL_DISK "Local Disk (C:)"
+#ifdef __x86_64__
+#define is_pc(path) (!strcmp((path), THIS_PC))
+#else
+#define is_pc(path) ((void)(path), false)
+#endif
 
 enum {
     CMD_NEW_WINDOW,
@@ -137,8 +144,13 @@ static const struct place win_quick[] = {
     {"Music", "~Music", SYM_MUSIC},           {"Videos", "~Videos", SYM_VIDEO},
 };
 static const struct place win_pc[] = {
-    {"Local Disk (C:)", "/", SYM_DISK},         {"Users", "/home", SYM_USERS},
-    {"Program Files", "/home/apps", SYM_APPS}, {"Windows", "/system", SYM_FOLDER},
+#ifdef __x86_64__
+    {"This PC", THIS_PC, SYM_DISPLAY},
+#endif
+    {LOCAL_DISK, "/", SYM_DISK},
+    {"Users", "/home", SYM_USERS},
+    {"Program Files", "/home/apps", SYM_APPS},
+    {"Windows", "/system", SYM_FOLDER},
     {"Recycle Bin", TRASH, SYM_TRASH},
 };
 
@@ -157,6 +169,8 @@ static const struct app_menu menus[] = {
 
 static enum icon_id icon_for(const char *dir, const struct entry *e)
 {
+    if (is_pc(dir))
+        return !strcmp(e->name, LOCAL_DISK) ? ICON_DISKUTIL : ICON_USB;
     if (e->type == VN_DIR) {
         if (!strcmp(dir, "/home")) {
             if (!strcmp(e->name, "Desktop"))
@@ -198,6 +212,8 @@ static enum icon_id icon_for(const char *dir, const struct entry *e)
 
 static const char *kind_name(const char *dir, const struct entry *e)
 {
+    if (is_pc(dir))
+        return "Drive";
     switch (icon_for(dir, e)) {
     case ICON_FOLDER:
     case ICON_HOME:
@@ -258,7 +274,24 @@ static void load(struct files *f)
     f->all = NULL;
     f->all_count = 0;
     struct vdir d;
-    if (vfs_opendir(f->path, &d) == 0) {
+#ifdef __x86_64__
+    if (is_pc(f->path)) {
+        struct volume volumes[8];
+        int n = vfs_volumes(volumes, (int)ARRAY_SIZE(volumes));
+        if ((f->all = kzalloc(sizeof(struct entry) * (size_t)(n + 1))) != NULL) {
+            str_copy(f->all[0].name, LOCAL_DISK, sizeof(f->all[0].name));
+            f->all[0].type = VN_DIR;
+            for (int i = 0; i < n; i++) {
+                struct entry *e = &f->all[1 + i];
+                ksnprintf(e->name, sizeof(e->name), "%s (%s)", volumes[i].label,
+                          path_basename(volumes[i].path));
+                e->type = VN_DIR;
+            }
+            f->all_count = n + 1;
+        }
+    } else
+#endif
+        if (vfs_opendir(f->path, &d) == 0) {
         int cap = 0;
         struct vfs_dirent ent;
         while (vfs_readdir(&d, &ent) == 0) {
@@ -291,6 +324,8 @@ static bool windows_mode(void);
 
 static const char *display_name(const char *path)
 {
+    if (is_pc(path))
+        return "This PC";
     if (!strcmp(path, "/"))
         return windows_mode() ? "Local Disk (C:)" : "SynthOS HD";
     if (!strcmp(path, TRASH) && windows_mode())
@@ -308,11 +343,12 @@ static const char *display_name(const char *path)
 static void navigate(struct window *w, struct files *f, const char *path, bool remember)
 {
     char resolved[PATH_MAX_LEN];
-    int err = (path[0] && path[1] == ':') ? winpath_to_vfs(f->path, path, resolved, sizeof(resolved))
-                                          : path_resolve(f->path, path, resolved, sizeof(resolved));
+    int err = is_pc(path)                   ? (str_copy(resolved, THIS_PC, sizeof(resolved)), 0)
+              : (path[0] && path[1] == ':') ? winpath_to_vfs(f->path, path, resolved, sizeof(resolved))
+                                            : path_resolve(f->path, path, resolved, sizeof(resolved));
     if (!err && !strcmp(resolved, TRASH))
         vfs_mkdirs(TRASH);
-    if (err || !vfs_is_dir(resolved)) {
+    if (err || (!is_pc(resolved) && !vfs_is_dir(resolved))) {
         if (!err && vfs_exists(resolved)) {
             gui_open_file(resolved);
             return;
@@ -336,6 +372,19 @@ static void navigate(struct window *w, struct files *f, const char *path, bool r
     f->scroll = 0;
     load(f);
     wm_set_title(w, display_name(f->path));
+}
+
+/* the enclosing folder; in Windows mode drive C: and the other disks are in This PC */
+static void go_up(struct window *w, struct files *f)
+{
+#ifdef __x86_64__
+    if (is_pc(f->path))
+        return;
+    bool top = !strcmp(f->path, "/") || (!strncmp(f->path, "/mnt/", 5) && !strchr(f->path + 5, '/'));
+    navigate(w, f, top && f->windows ? THIS_PC : "..", true);
+#else
+    navigate(w, f, "..", true);
+#endif
 }
 
 static void go_back(struct window *w, struct files *f)
@@ -362,6 +411,18 @@ static void go_forward(struct window *w, struct files *f)
 
 static void child_path(struct files *f, const char *name, char *out)
 {
+#ifdef __x86_64__
+    if (is_pc(f->path)) { /* "Label (hdb)": the disk mounted at /mnt/hdb */
+        const char *open = strrchr(name, '(');
+        if (!strcmp(name, LOCAL_DISK) || !open) {
+            str_copy(out, "/", PATH_MAX_LEN);
+        } else {
+            ksnprintf(out, PATH_MAX_LEN, "/mnt/%s", open + 1);
+            out[strlen(out) - 1] = 0;
+        }
+        return;
+    }
+#endif
     path_join(f->path, name, out, PATH_MAX_LEN);
 }
 
@@ -643,7 +704,9 @@ static void command(struct window *w, struct files *f, int cmd)
     case CMD_TRASH: trash(w, f); break;
     case CMD_BACK: go_back(w, f); break;
     case CMD_FORWARD: go_forward(w, f); break;
-    case CMD_UP: navigate(w, f, "..", true); break;
+    case CMD_UP:
+        go_up(w, f);
+        break;
     case CMD_GO_HOME: navigate(w, f, user_home(), true); break;
     case CMD_GO_DESKTOP: update_favorites(); navigate(w, f, fav_paths[1], true); break;
     case CMD_GO_DOCS: update_favorites(); navigate(w, f, fav_paths[2], true); break;
@@ -1016,19 +1079,24 @@ static void frame(struct ui *ui, void *data)
         if (!f->forward_len)
             gfx_round(ui->c, (struct rect){bx + 30, by, 28, 28}, 6, ALPHA(style.content, 150));
         char shown[PATH_MAX_LEN];
-        if (f->windows)
+        if (is_pc(f->path))
+            shown[0] = 0;
+        else if (f->windows)
             winpath_from_vfs(f->path, shown, sizeof(shown));
         else
             str_copy(shown, f->path, sizeof(shown));
-        const char *name = !strcmp(f->path, "/") ? "Computer" : !strcmp(f->path, user_home()) ? "Home"
-                         : !strcmp(f->path, TRASH) ? "Trash" : path_basename(f->path);
+        const char *name = is_pc(f->path)                  ? "This PC"
+                           : !strcmp(f->path, "/")         ? "Computer"
+                           : !strcmp(f->path, user_home()) ? "Home"
+                           : !strcmp(f->path, TRASH)       ? "Trash"
+                                                           : path_basename(f->path);
         int tw = gfx_text_width(&font_bold, name);
         gfx_text_box(ui->c, (struct rect){bx + 70, 0, tw + 4, NAV_H}, &font_bold, name, style.text, ALIGN_LEFT);
         gfx_text_box(ui->c, (struct rect){bx + 84 + tw, 0, W - bx - 180 - tw, NAV_H}, &font_small, shown,
                      style.tertiary, ALIGN_LEFT);
     }
     if (ui_symbol_button(ui, (struct rect){W - 112, by, 28, 28}, SYM_UP, false))
-        navigate(w, f, "..", true);
+        go_up(w, f);
     if (ui_symbol_button(ui, (struct rect){W - 80, by, 28, 28}, f->icons ? SYM_LIST : SYM_GRID, false)) {
         f->icons = !f->icons;
         app_state_set_on("files", "icons", f->icons);
@@ -1115,7 +1183,7 @@ static void frame(struct ui *ui, void *data)
         f->search.buf[f->search.len] = 0;
         ui->changed = true;
     } else if (key == KEY_BACKSPACE)
-        navigate(w, f, "..", true);
+        go_up(w, f);
     else if (base == KEY_DELETE)
         trash(w, f);
     else if (base == KEY_F2 && selected(f))

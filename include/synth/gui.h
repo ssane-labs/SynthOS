@@ -680,6 +680,7 @@ const struct gui_app *gui_app_nth(int index);
 int gui_module_show(const char *name, bool shown);
 bool gui_module_shown(const char *name);
 bool gui_module_exists(const char *name);
+const struct gui_app *gui_module_app_named(const char *name);
 const struct gui_app *gui_module_app(int index);
 bool gui_module_owns(const struct gui_app *app);
 void gui_module_tick(void);

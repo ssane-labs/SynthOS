@@ -506,15 +506,16 @@ void spotlight_search(const char *text)
 struct pad {
     struct ui_state st;
     struct ui_text filter;
-    const struct gui_app *apps[48];
+    const struct gui_app *apps[256];
     int count;
     int hover;
+    int scroll; /* pixels the grid is moved up, when there are more apps than fit */
 };
 
 static void collect_app(const struct gui_app *app, void *ctx)
 {
     struct pad *p = ctx;
-    if (p->count >= 48 || (p->filter.len && !contains_ci(app->name, p->filter.buf)))
+    if (p->count >= (int)ARRAY_SIZE(p->apps) || (p->filter.len && !contains_ci(app->name, p->filter.buf)))
         return;
     int i = p->count++;
     while (i > 0 && strcmp(p->apps[i - 1]->name, app->name) > 0) {
@@ -544,7 +545,9 @@ static struct rect pad_cell(struct window *w, struct pad *p, int i)
     int W = w->surface.w, H = w->surface.h;
     int cols = pad_columns(W), rows = (p->count + cols - 1) / MAX(cols, 1);
     int gx = (W - cols * PAD_CELL_W) / 2, gy = MAX(110, (H - rows * PAD_CELL_H) / 2 - 20);
-    return (struct rect){gx + (i % cols) * PAD_CELL_W, gy + (i / cols) * PAD_CELL_H, PAD_CELL_W, PAD_CELL_H};
+    p->scroll = CLAMP(p->scroll, 0, MAX(0, gy + rows * PAD_CELL_H + 40 - H));
+    return (struct rect){gx + (i % cols) * PAD_CELL_W, gy + (i / cols) * PAD_CELL_H - p->scroll, PAD_CELL_W,
+                         PAD_CELL_H};
 }
 
 static void pad_frame(struct ui *ui, void *data)
@@ -563,6 +566,8 @@ static void pad_frame(struct ui *ui, void *data)
                      ALIGN_LEFT);
         for (int i = 0; i < p->count; i++) {
             struct rect cell = pad_cell(w, p, i);
+            if (cell.y < 90) /* scrolled under the search field */
+                continue;
             int size = i == p->hover ? PAD_ICON + 6 : PAD_ICON;
             gfx_icon(ui->c, cell.x + (cell.w - size) / 2, cell.y + 8 + (PAD_ICON - size) / 2, p->apps[i]->icon, size);
             struct rect label = {cell.x, cell.y + PAD_ICON + 16, cell.w, 18};
@@ -577,6 +582,8 @@ static void pad_frame(struct ui *ui, void *data)
     int at = -1;
     for (int i = 0; i < p->count; i++) {
         struct rect cell = pad_cell(w, p, i);
+        if (cell.y < 90)
+            continue;
         struct rect hit = {cell.x + (cell.w - PAD_ICON) / 2 - 10, cell.y, PAD_ICON + 20, PAD_ICON + 40};
         if (rect_contains(hit, e->x, e->y))
             at = i;
@@ -584,6 +591,14 @@ static void pad_frame(struct ui *ui, void *data)
     if (e->type == EV_MOUSE_MOVE && at != p->hover) {
         p->hover = at;
         ui->changed = true;
+#ifdef __x86_64__
+    } else if (e->type == EV_WHEEL && e->wheel) {
+        ui->consumed = true;
+        p->scroll -= e->wheel * PAD_CELL_H / 2;
+        if (p->count)
+            pad_cell(w, p, 0);
+        ui->changed = true;
+#endif
     } else if (e->type == EV_MOUSE_DOWN) {
         ui->consumed = true;
         const struct gui_app *app = at >= 0 ? p->apps[at] : NULL;
@@ -609,6 +624,7 @@ static void pad_frame(struct ui *ui, void *data)
         ui_text_edit(&p->filter, e->key);
         pad_collect(p);
         p->hover = -1;
+        p->scroll = 0;
     }
 }
 

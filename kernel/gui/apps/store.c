@@ -114,6 +114,16 @@ static void go(struct store_win *s, int page)
 static void open_app(const struct store_app *a)
 {
     char path[PATH_MAX_LEN];
+#ifdef __x86_64__
+    if (a->kind == STORE_MODULE) { /* an app that comes with SynthOS: it has no program file of its own */
+        const struct gui_app *app = gui_module_app_named(a->id);
+        if (app)
+            gui_app_launch(app, NULL);
+        else
+            gui_notify(a->name, "The app did not start.");
+        return;
+    }
+#endif
     if (a->bin[0] && !a->open[0]) {
         gui_app_launch(gui_app_find("Terminal"), NULL);
         return;

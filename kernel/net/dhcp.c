@@ -29,6 +29,14 @@ struct lease {
     int attempts;
 };
 
+#ifdef __x86_64__
+/* the link of each interface as last seen: a cable or a router that comes back may be another network */
+static struct {
+    bool down;
+    uint64_t at;
+} links[4];
+#endif
+
 static struct lease leases[4];
 
 static struct lease *lease_of(struct net_iface *ifc)
@@ -147,6 +155,7 @@ void dhcp_input(struct net_iface *ifc, const uint8_t *b, size_t length)
         send_dhcp(ifc, l, REQUEST);
     } else if (type == ACK && l->state == REQUESTING) {
         l->state = BOUND;
+        l->attempts = 0;
         l->mask = mask ? mask : 0xffffff00u;
         l->router = router;
         l->dns = dns;
@@ -169,6 +178,19 @@ void dhcp_tick(uint64_t now)
         struct lease *l = &leases[i];
         if (!ifc->dhcp)
             continue;
+#ifdef __x86_64__
+        if (ifc->dev->link && now >= links[i].at) {
+            links[i].at = now + 1000;
+            bool down = !ifc->dev->link(ifc->dev);
+            if (links[i].down && !down) {
+                klog("dhcp: %s has a link again, asking for the address anew", ifc->dev->name);
+                net_dhcp_start(ifc);
+            }
+            links[i].down = down;
+            if (down)
+                continue;
+        }
+#endif
         if (l->state == BOUND) {
             if (now >= l->renew_at) {
                 l->state = REQUESTING;
