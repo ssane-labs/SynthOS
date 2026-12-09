@@ -691,6 +691,7 @@ void gui_module_tick(void);
 void gui_module_load_all(void);
 
 const struct gui_app *gui_app_find(const char *name);
+bool gui_app_is_utility(const struct gui_app *app);
 const struct gui_app *gui_app_for_program(const char *path);
 const struct gui_app *gui_builtin_app_for_program(const char *path);
 void installed_refresh(void);

@@ -27,7 +27,7 @@
    as \SYNTHOS\WINDOWS.CFG); kept here until the first start is done */
 #define FROM_WINDOWS "/home/.from-windows"
 #ifdef __x86_64__
-#define WINDOWS(s) ((s)->windows)
+#define WINDOWS(s) ((s)->windows && !(s)->win_edit)
 #else /* the 32-bit kernel has no room for it; Windows PCs run the 64-bit one */
 #define WINDOWS(s) false
 #endif
@@ -89,6 +89,7 @@ struct setup {
     const struct gui_look *thumbs_look;
     bool thumbs_dark;
     bool windows;     /* installed from Windows: languages and region come from there */
+    bool win_edit;    /* ... and the user chose to change them anyway */
     char tz_text[64]; /* the time zone Windows had, as shown */
     char win_langs[120];
     uint64_t opened; /* when the assistant opened: the greeting starts from Hello */
@@ -366,6 +367,11 @@ static void hello_page(struct ui *ui, struct setup *s)
         y += 18;
         ui_label(ui, (struct rect){r.x + 20, y, r.w - 40, 18}, "Taken from Windows", &font_small,
                  style.secondary, ALIGN_LEFT);
+        if (ui_button(ui, (struct rect){r.x + r.w - 20 - 90, y - 8, 90, 24}, "Change...")) {
+            s->win_edit = true;
+            go(s, SP_LANGUAGE);
+            return;
+        }
         struct rect g = ui_group(ui, r.x + 20, y + 22, r.w - 40, 2, 36);
         ui_group_label(ui, (struct rect){g.x, g.y, g.w, 36}, "Keyboard", s->win_langs, false);
         ui_group_label(ui, (struct rect){g.x, g.y + 36, g.w, 36}, "Time zone", s->tz_text, true);

@@ -1226,6 +1226,31 @@ const struct gui_app *gui_app_find(const char *name)
     return NULL;
 }
 
+/* Tools seldom opened: Launchpad keeps them in its Utilities folder (as macOS does) and the Start menu after
+   the other apps (as Windows keeps its Tools); search finds them as before */
+bool gui_app_is_utility(const struct gui_app *app)
+{
+#ifdef __x86_64__
+    static const char *const names[] = {
+        "Local Share",     "Migration Assistant",
+        "Disk Utility",    "System Information",
+        "Console",         "Device Manager",
+        "Network Utility", "Task Scheduler",
+        "System Restore",  "Backups",
+        "Keyboard",        "App Installer",
+        "Fonts",           "System Monitor",
+        "Screenshot",      "Network Drives",
+        "3D Test",
+    };
+    for (size_t i = 0; app && i < ARRAY_SIZE(names); i++)
+        if (!strcmp(app->name, names[i]))
+            return true;
+#else
+    UNUSED(app);
+#endif
+    return false;
+}
+
 const struct gui_app *gui_app_nth(int index)
 {
     SYNTH_TABLE_FOREACH(synth_gui_apps, struct gui_app, app)

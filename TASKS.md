@@ -737,8 +737,14 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
 - [x] 47.A5. 64-битный crypt32: `CertGetCertificateChain`/`CertVerifyCertificateChainPolicy` были заглушками.
   Сделано: цепочка строится 32-битным кодом и копируется в 64-битную раскладку, проверка политики (BASE, SSL с
   именем сервера), освобождение; `CertGetNameStringA/W` отдаёт CN. Проверка: `/apps/cert64.exe` (5 из 5 корней).
-- [ ] 47.A6. Превью в Settings → Appearance — записанный ролик с датой «Wednesday, 18 November 19:32»; дату и
-  время в нём рисовать живыми.
+- [x] 47.A6. Превью в Settings → Appearance — записанный ролик с датой «Wednesday, 18 November 19:32»; дату и
+  время в нём рисовать живыми. Сделано: ролики панелей с записанной датой или версией (17 штук) убраны из
+  previews.pak, вместо них рисуются живые мини-сцены; оставлены Dock, AI, Privacy, Users, Update и ролики настроек.
+- [x] 47.A10. Первая настройка после перехода с Windows: языки и регион, взятые из Windows, можно поменять
+  (кнопка «Change...» на первой странице открывает страницы Languages и Region).
+- [x] 47.A11. Редко нужные программы (Local Share, Migration Assistant, Disk Utility, Console, Device Manager и
+  др.) собраны, как в macOS, в папку Utilities в Launchpad, а в меню «Пуск», как Windows Tools, идут после
+  остальных; поиск находит их как раньше.
 - [ ] 47.A7. Fonts показывает только DejaVu Sans: встроенные шрифты интерфейса (Inter, Outfit, моноширинный) не
   в списке.
 - [ ] 47.A8. Virtual Display по VNC: не виден указатель (нет псевдокодировки Cursor), нет буфера обмена.
