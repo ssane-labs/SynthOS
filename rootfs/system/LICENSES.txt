@@ -9,6 +9,8 @@ Component            Where in SynthOS                        License
 -------------------  --------------------------------------  -----------------------
 Inter (fonts)        desktop fonts (kernel/gui/uifont.c,     SIL Open Font License 1.1
                      /system/fonts/ui.lz), drawn from Inter
+Nunito (font)        the lock screen's clock digits          SIL Open Font License 1.1
+                     (/system/fonts/ui.lz)
 DejaVu (fonts)       /system/fonts/DejaVuSans.ttf (subset),  Bitstream Vera license,
                      the console font, the monospace font    DejaVu changes public domain
 Mozilla CA list      /etc/certs/mozilla.pem                  Mozilla Public License 2.0
@@ -40,6 +42,12 @@ Names such as Windows, macOS, Chrome, Firefox and Claude are trademarks of their
 owners. SynthOS runs programs made for Windows and offers shortcut sets like
 those of Windows and macOS; it is not made, approved or sold by those owners.
 
+
+========================================================================
+Nunito
+Copyright 2014 The Nunito Project Authors (https://github.com/googlefonts/nunito)
+Licensed under the SIL Open Font License, Version 1.1, the same terms as
+Inter's below.
 
 ========================================================================
 Inter

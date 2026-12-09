@@ -2890,6 +2890,15 @@ int gui_glass_effect(void)
     return glass_effect;
 }
 
+#ifdef __x86_64__
+static bool glass_frame = true; /* a clear line round every glass surface (setting "glassframe") */
+
+bool gui_glass_frame(void)
+{
+    return glass_frame;
+}
+#endif
+
 int gui_glass_edge(void)
 {
     return glass_edge;
@@ -2959,6 +2968,27 @@ static int set_edge(struct shell *sh, const char *value)
 static const struct setting s_edge = {
     "glassedge", "0..100", "brightness of the glass edges (0 none, 50 normal)", get_edge, set_edge};
 SETTING(s_edge);
+
+#ifdef __x86_64__
+static void get_frame(char *buf, size_t cap)
+{
+    setting_flag_get(glass_frame, buf, cap);
+}
+
+static int set_frame(struct shell *sh, const char *value)
+{
+    UNUSED(sh);
+    bool was = glass_frame;
+    int err = setting_flag(value, &glass_frame);
+    if (!err && was != glass_frame)
+        glass_changed();
+    return err;
+}
+
+static const struct setting s_frame = {"glassframe", "on|off", "a clear line round every glass surface",
+                                       get_frame, set_frame};
+SETTING(s_frame);
+#endif
 
 static void get_frost(char *buf, size_t cap)
 {

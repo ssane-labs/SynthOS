@@ -1350,6 +1350,10 @@ static void pane_appearance(struct page *p)
 #ifdef __x86_64__
         }
 #endif
+#ifdef __x86_64__
+        toggle_setting(p, "Clear frame", "A clear line round menus, panels, widgets and the Dock",
+                       "glassframe");
+#endif
         int f = (int)number("glassfrost", 50);
         picture(p, "glassfrost", f >= 50 ? "0" : "100");
         if (slider(p, "Frost", "How much the glass blurs what lies behind it", &f, 0, 100, "Sharp", "Frosted"))
@@ -1477,6 +1481,9 @@ static void pane_dock(struct page *p)
     choice(p, "Show the Dock", NULL, "dockmode", modes, mode_values, 3, 240);
     toggle_setting(p, "Animate opening applications", NULL, "dockbounce");
     toggle_setting(p, "Show indicators for open applications", NULL, "dockdots");
+#ifdef __x86_64__
+    toggle_setting(p, "Blur around the Dock with the Assistant", NULL, "dockfrost");
+#endif
     toggle_setting(p, "Show previews of open windows", "Rest the pointer on an app to see and pick its windows",
                    "dockpreviews");
     if (button(p, "Icons in the Dock", "Drag icons onto the Dock, along it or off it", "Reset Icons"))

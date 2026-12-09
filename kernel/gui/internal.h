@@ -179,6 +179,7 @@ struct settings_preview {
     void (*setup_page)(struct ui *ui, struct rect r, const char *page);
 };
 int gui_glass_edge(void);
+bool gui_glass_frame(void);
 int gui_glass_frost(void);
 #ifndef ABS
 #define ABS(v) ((v) < 0 ? -(v) : (v))

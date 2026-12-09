@@ -527,6 +527,9 @@ void widgets_layout(void)
 uint32_t widget_ink(const struct widget *w)
 {
 #ifdef __x86_64__
+    int ink = widget_opt_int(w, "ink", 0); /* chosen in the widget's inspector: 0 is the automatic one */
+    if (ink > 0 && ink < CLOCK_COLORS)
+        return ink == 3 ? style.accent : clock_colors[ink];
     if (lock_board) /* on the lock screen's wallpaper: one ink for every widget */
         return lock_ink();
 #endif
@@ -551,6 +554,13 @@ uint32_t widget_soft(const struct widget *w)
 void widget_text(struct canvas *c, const struct widget *w, struct rect r, const struct ui_font *f, const char *s,
                  uint32_t col, enum text_align a)
 {
+#ifdef __x86_64__
+    int face = widget_opt_int(w, "face", 0); /* the inspector's Text: 1 bold, 2 monospaced */
+    if (face == 1 && f == &font_sans)
+        f = &font_bold;
+    else if (face == 2 && (f == &font_sans || f == &font_bold || f == &font_small))
+        f = &font_mono;
+#endif
     if (w->style == ST_CLEAR)
         gfx_text_box(c, (struct rect){r.x + 1, r.y + 2, r.w, r.h}, f, s, ALPHA(0, style.dark ? 140 : 70), a);
     gfx_text_box(c, r, f, s, col, a);
@@ -589,6 +599,7 @@ static void card(struct canvas *c, struct widget *w, bool lifted)
         struct glass_look look;
         glass_look_for(&look, GLASS_DOCK, rad);
         look.pointer_light = 0;
+        look.blur = MIN(9, look.blur * 2 + 1); /* frosted more than the Dock: the text stays readable */
         glass_canvas(c, w->r, &look);
         return;
     }
@@ -839,6 +850,10 @@ bool widgets_mouse(int x, int y, unsigned button, bool down, int clicks)
         drag = -1;
         if (widget_at(x, y) == id && part_at(id, x, y) == widget_pressed_part && !editing)
             widget_click(w, widget_pressed_part, clicks);
+#ifdef __x86_64__
+        else if (editing && widget_at(x, y) == id) /* a click while editing: its font, colour and options */
+            inspector_open(w);
+#endif
     }
     widget_pressed_w = NULL;
     widget_pressed_part = -1;
@@ -1274,11 +1289,44 @@ static int inspector_height(const struct widget *w)
     case WK_ANALOG: extra = 40; break;
     default: break;
     }
+#ifdef __x86_64__
+    if (w->kind != WK_CLOCK && w->kind != WK_ANALOG)
+        extra += 36 + 40; /* Text and Color, which every widget has */
+#endif
     return 52 + 3 * 36 + extra + 56;
 }
 
 static void city_picked(struct window *owner, int index);
 static struct menu_item city_items[ARRAY_SIZE(world_labels)];
+
+/* a row of the colours a widget's text (or a clock's hands and digits) can take; returns the one picked, or
+ * -1 */
+static int color_row(struct ui *ui, int y, int W, int sel)
+{
+    int picked = -1, step = (W - 118) / CLOCK_COLORS;
+    ui_label(ui, (struct rect){18, y, 90, 26}, "Color", &font_sans, style.text, ALIGN_LEFT);
+    for (int i = 0; i < CLOCK_COLORS; i++) {
+        int cx = 100 + i * step + step / 2, cy = y + 13, rad = MIN(step / 2 - 2, 10);
+        uint32_t col = i == 0   ? (style.dark ? RGB(240, 240, 244) : RGB(40, 40, 44))
+                       : i == 3 ? style.accent
+                                : clock_colors[i];
+        if (ui->c) {
+            gfx_circle(ui->c, cx, cy, rad, col);
+            gfx_ring(ui->c, cx, cy, rad, ALPHA(0, 50));
+            if (i == 0)
+                gfx_text_box(ui->c, (struct rect){cx - rad, cy - rad, 2 * rad, 2 * rad}, &font_small, "A",
+                             style.dark ? RGB(30, 30, 30) : RGB(250, 250, 250), ALIGN_CENTER);
+            if (i == sel)
+                gfx_ring(ui->c, cx, cy, rad + 3, style.text);
+        }
+        if (ui->e && ui->e->type == EV_MOUSE_DOWN &&
+            ui_hover(ui, (struct rect){cx - rad - 2, cy - rad - 2, 2 * rad + 4, 2 * rad + 4})) {
+            ui->consumed = true;
+            picked = i;
+        }
+    }
+    return picked;
+}
 
 static void inspector_frame(struct ui *ui, void *data)
 {
@@ -1399,27 +1447,10 @@ static void inspector_frame(struct ui *ui, void *data)
     }
         /* fall through */
     case WK_ANALOG: {
-        ui_label(ui, (struct rect){18, y, 90, 26}, "Color", &font_sans, style.text, ALIGN_LEFT);
-        int sel = widget_opt_int(w, "color", 0), step = (W - 118) / CLOCK_COLORS;
-        for (int i = 0; i < CLOCK_COLORS; i++) {
-            int cx = 100 + i * step + step / 2, cy = y + 13, rad = MIN(step / 2 - 2, 10);
-            uint32_t col = i == 0 ? (style.dark ? RGB(240, 240, 244) : RGB(40, 40, 44)) : i == 3 ? style.accent
-                                                                                               : clock_colors[i];
-            if (ui->c) {
-                gfx_circle(ui->c, cx, cy, rad, col);
-                gfx_ring(ui->c, cx, cy, rad, ALPHA(0, 50));
-                if (i == 0)
-                    gfx_text_box(ui->c, (struct rect){cx - rad, cy - rad, 2 * rad, 2 * rad}, &font_small, "A",
-                                 style.dark ? RGB(30, 30, 30) : RGB(250, 250, 250), ALIGN_CENTER);
-                if (i == sel)
-                    gfx_ring(ui->c, cx, cy, rad + 3, style.text);
-            }
-            if (ui->e && ui->e->type == EV_MOUSE_DOWN &&
-                ui_hover(ui, (struct rect){cx - rad - 2, cy - rad - 2, 2 * rad + 4, 2 * rad + 4})) {
-                ui->consumed = true;
-                widget_opt_set(w, "color", i);
-                changed(w);
-            }
+        int i = color_row(ui, y, W, widget_opt_int(w, "color", 0));
+        if (i >= 0) {
+            widget_opt_set(w, "color", i);
+            changed(w);
         }
         break;
     }
@@ -1432,6 +1463,22 @@ static void inspector_frame(struct ui *ui, void *data)
     if (!ui->win)
         return;
     int H = ui->win->surface.h;
+#ifdef __x86_64__
+    if (w->kind != WK_CLOCK && w->kind != WK_ANALOG) { /* every widget: the font and colour of its text */
+        static const char *const faces[] = {"Default", "Bold", "Mono"};
+        int f = widget_opt_int(w, "face", 0), ty = H - 44 - 40 - 36 - 6;
+        ui_label(ui, (struct rect){18, ty, 90, 26}, "Text", &font_sans, style.text, ALIGN_LEFT);
+        if (ui_segmented(ui, (struct rect){100, ty, W - 118, 26}, faces, 3, &f)) {
+            widget_opt_set(w, "face", f);
+            changed(w);
+        }
+        int i = color_row(ui, ty + 36, W, widget_opt_int(w, "ink", 0));
+        if (i >= 0) {
+            widget_opt_set(w, "ink", i);
+            changed(w);
+        }
+    }
+#endif
     if (ui_button(ui, (struct rect){18, H - 44, (W - 48) / 2, 28}, "Remove")) {
         ui->win = NULL;
         wm_destroy(inspector);

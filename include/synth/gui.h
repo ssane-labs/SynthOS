@@ -39,6 +39,7 @@ extern const struct ui_font font_sans, font_bold, font_small, font_title, font_l
 extern const struct ui_font font_hero; /* 40 px headings: the greeting of the first setup */
 #endif
 extern const struct ui_font font_clock_light, font_clock_heavy, font_clock_mono, font_clock_serif;
+extern const struct ui_font font_clock_round; /* rounded and heavy: the lock screen (64-bit only) */
 
 enum icon_id {
     ICON_FOLDER,

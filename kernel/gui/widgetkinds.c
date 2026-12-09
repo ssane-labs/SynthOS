@@ -456,10 +456,25 @@ const uint32_t clock_colors[CLOCK_COLORS] = {0,
                                              RGB(191, 90, 242),
                                              RGB(255, 55, 95)};
 
+static bool on_lock(void)
+{
+#ifdef __x86_64__
+    return widgets_on_lock();
+#else
+    return false;
+#endif
+}
+
+/* a colour of a widget's text: on the lock screen every text has the one ink */
+static uint32_t text_color(const struct widget *w, uint32_t col)
+{
+    return on_lock() ? widget_ink(w) : col;
+}
+
 static uint32_t clock_color(const struct widget *w)
 {
     int i = CLAMP(widget_opt_int(w, "color", 0), 0, CLOCK_COLORS - 1);
-    return i == 0 ? widget_ink(w) : i == 3 ? style.accent : clock_colors[i];
+    return text_color(w, i == 0 ? widget_ink(w) : i == 3 ? style.accent : clock_colors[i]);
 }
 
 /* The time in the chosen face, drawn at the font's size and scaled to fill the box, so it suits any widget size. */
@@ -818,7 +833,8 @@ static void paint_calendar(struct canvas *c, struct widget *w, struct rect r)
         calendar_draw(c, (struct rect){r.x + 6, r.y + 20, r.w - 12, r.h - 30});
         return;
     }
-    widget_text(c, w, (struct rect){r.x + 18, r.y + 14, r.w - 36, 18}, &font_bold, weekday, style.accent, ALIGN_LEFT);
+    widget_text(c, w, (struct rect){r.x + 18, r.y + 14, r.w - 36, 18}, &font_bold, weekday,
+                text_color(w, style.accent), ALIGN_LEFT);
     widget_text(c, w, (struct rect){r.x + 14, r.y + 30, 120, 70}, &font_display, day, ink, ALIGN_LEFT);
     widget_text(c, w, (struct rect){r.x + 18, r.y + r.h - 34, r.w - 36, 20}, &font_sans, month, soft, ALIGN_LEFT);
     if (w->size != WS_MEDIUM)
@@ -845,15 +861,6 @@ static void paint_calendar(struct canvas *c, struct widget *w, struct rect r)
 }
 
 /* On the lock screen the list is the concept's: no heading and no adding, three rows filling the card */
-static bool on_lock(void)
-{
-#ifdef __x86_64__
-    return widgets_on_lock();
-#else
-    return false;
-#endif
-}
-
 static int task_rows(const struct widget *w, struct rect r)
 {
     UNUSED(w);
@@ -1020,8 +1027,8 @@ static void paint_notes(struct canvas *c, struct widget *w, struct rect r)
 {
     uint32_t ink = widget_ink(w);
     gfx_round(c, (struct rect){r.x + 18, r.y + 18, 20, 4}, 2, RGB(255, 204, 0));
-    widget_text(c, w, (struct rect){r.x + 44, r.y + 10, r.w - 60, 20}, &font_bold, "Notes", RGB(255, 204, 0),
-                ALIGN_LEFT);
+    widget_text(c, w, (struct rect){r.x + 44, r.y + 10, r.w - 60, 20}, &font_bold, "Notes",
+                text_color(w, RGB(255, 204, 0)), ALIGN_LEFT);
     ui_wrap_text(c, (struct rect){r.x + 18, r.y + 38, r.w - 36, r.h - 50}, w->size == WS_SMALL ? &font_small : &font_sans,
                  w->opt[0] ? w->opt : "Empty note", ink);
 }

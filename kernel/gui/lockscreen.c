@@ -275,7 +275,7 @@ static void digits_build(struct digits *g, const char *hh, const char *mm, int c
     kfree(g->d);
     g->d = NULL;
     str_copy(g->text, key, sizeof(g->text));
-    const struct ui_font *f = &font_clock;
+    const struct ui_font *f = &font_clock_round;
     int w1 = gfx_text_width(f, hh), w2 = gfx_text_width(f, mm);
     struct canvas m = {0}, s = {0};
     /* where the ink of the digits is in a line: its top and height */
@@ -298,11 +298,11 @@ static void digits_build(struct digits *g, const char *hh, const char *mm, int c
         return;
     int cap = bottom - top + 1, pad = 8;
     int pitch = cap * 71 / 62,
-        step = cap * 25 / 62; /* the concept: lines 71 apart, the minutes 25 to the right */
+        step = cap * 40 / 62; /* lines 71 apart as the concept, the minutes further right than its 25 */
     int mw = pad * 2 + MAX(w1, step + w2), mh = pad * 2 + pitch + cap;
     int k = MAX(64, cap_px * 256 / cap); /* the scale, in 256ths */
     int bold =
-        8 * k; /* the digits made heavier than the font: their field moved out by this, in 1/16 px * 16 */
+        2 * k; /* the digits a little heavier than the font: their field moved out by this, in 1/16 px * 16 */
     int sw = mw * k / 256, sh = mh * k / 256;
     if (!canvas_alloc(&m, mw, mh) || !canvas_alloc(&s, sw, sh)) {
         canvas_free(&m);
@@ -400,7 +400,7 @@ static void draw_clock(struct canvas *c, struct lockscreen *l, int x, int top, i
     g->x = x - g->pad;
     g->y = top - g->pad + (256 - a) * 30 / 256;
     /* the sparkle, top right of the hours */
-    struct sparkle k = {x + U(141), top + U(3), U(17)};
+    struct sparkle k = {x + cap * 112 / 62, top + U(2), cap * 15 / 62};
     struct rect kr = {k.cx - k.r - 1, k.cy - k.r - 1, k.r * 2 + 3, k.r * 2 + 3};
     gfx_shape(c, (struct rect){kr.x + 2, kr.y + 3, kr.w, kr.h}, sparkle_cover, &k, ALPHA(0, a * 30 / 256));
     gfx_shape(c, kr, sparkle_cover, &k, WHITE(a * 200 / 256));
@@ -622,6 +622,8 @@ static void users_list(struct ui *ui, struct lockscreen *l, int H, int a)
     struct canvas *c = a > 0 ? ui->c : NULL;
     int n = users_count(), top = V(84), bottom = V(250), step = CARD_H + 10;
     (void)H;
+    if (n <= 1) /* only one person: the password bar names them already */
+        return;
     int room = MAX(step, bottom - top), content = n * step - 10;
     int max_scroll = MAX(0, content - room);
     l->scroll_to = CLAMP(l->scroll_to, 0, max_scroll);
@@ -838,8 +840,8 @@ static void key(struct ui *ui, struct lockscreen *l, int key)
 static void middle(struct canvas *c, struct lockscreen *l, int W, int H)
 {
     (void)W;
-    int cap = U(62), top = V(72);
-    draw_clock(c, l, U(187), top, cap, intro(l, 60));
+    int cap = U(76), top = V(66);
+    draw_clock(c, l, U(170), top, cap, intro(l, 60));
     int ad = intro(l, 160),
         y = top + cap * 136 / 62 + U(10); /* the clock is 136 tall, the date 12 under it */
     if (ad <= 0)

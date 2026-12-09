@@ -78,6 +78,16 @@ static bool deferring;
 void glass_damage(struct rect r, int z)
 {
     int m = glass_margin();
+#ifdef __x86_64__
+    /* while a window is dragged the glass over it catches up 30 times a second, not at every step */
+    static uint64_t caught_up;
+    uint64_t now = deferring ? hal_ticks_ms() : 0;
+    bool catch_up = deferring && now - caught_up >= 33;
+    if (catch_up)
+        caught_up = now;
+#else
+    const bool catch_up = false;
+#endif
     for (struct glass *g = glass_list; g; g = g->next) {
         if (!g->valid || g->z <= z)
             continue;
@@ -89,9 +99,14 @@ void glass_damage(struct rect r, int z)
         else
             glass_invalidate(g);
     }
+    for (struct glass *g = glass_list; catch_up && g; g = g->next)
+        if (g->stale) {
+            g->stale = false;
+            glass_invalidate(g);
+        }
 }
 
-/* While a window is dragged the glass above it keeps its last blur; it catches up when the drag ends. */
+/* While a window is dragged the glass above it catches up at times, and fully when the drag ends. */
 void glass_defer(bool on)
 {
     if (deferring == on)
@@ -501,10 +516,9 @@ static void render_rows(void *ctx, int from, int to)
             if (plain)
                 plain_x = x;
             uint32_t p;
-            int spec = 0, ta = (int)tint_a, shade = 0;
+            int spec = 0, ta = (int)tint_a;
             if (band && d < band16) {
                 int i = MAX(d, 0) * 64 / band16;
-                ta = ta * (112 + i * 2) >> 8;
                 int k = refract * refract_lut[i] / 255;
                 int dx = nx * k >> 8, dy = ny * k >> 8;
                 int sx = x * 256 + 128, sy = y * 256 + 128;
@@ -526,7 +540,6 @@ static void render_rows(void *ctx, int from, int to)
                     if (line > 0)
                         spec += line * (46 + dir / 3) / 21;
                 }
-                shade = refract_lut[i] * 26 >> 8;
                 if (look->pointer_light) {
                     int mx = mouse_x - x, my = mouse_y - y;
                     int dist = mx * mx + my * my, reach = look->pointer_light * look->pointer_light;
@@ -538,9 +551,9 @@ static void render_rows(void *ctx, int from, int to)
             }
             int r = (int)(p >> 16 & 0xff), gg = (int)(p >> 8 & 0xff), b = (int)(p & 0xff);
             int luma = (r * 77 + gg * 151 + b * 28) >> 8;
-            r = clamp8(luma + ((r - luma) * (int)sat >> 8) + lift - shade);
-            gg = clamp8(luma + ((gg - luma) * (int)sat >> 8) + lift - shade);
-            b = clamp8(luma + ((b - luma) * (int)sat >> 8) + lift - shade);
+            r = clamp8(luma + ((r - luma) * (int)sat >> 8) + lift);
+            gg = clamp8(luma + ((gg - luma) * (int)sat >> 8) + lift);
+            b = clamp8(luma + ((b - luma) * (int)sat >> 8) + lift);
             uint32_t out = (uint32_t)r << 16 | (uint32_t)gg << 8 | (uint32_t)b;
             if (ta)
                 out = color_mix(out | 0xff000000u, look->tint | 0xff000000u, ta) & 0xffffffu;
@@ -720,6 +733,13 @@ void glass_draw_alpha(struct canvas *c, struct glass *g, const struct glass_look
         gfx_round_frame_gradient(c, f, radius, ALPHA(0xffffffffu, look->rim), ALPHA(0xffffffffu, look->rim / 3));
     if (look->outline)
         gfx_round_frame(c, (struct rect){f.x - 1, f.y - 1, f.w + 2, f.h + 2}, radius + 1, look->outline);
+#ifdef __x86_64__
+    if (gui_glass_frame() && !look->soft && !look->solid && f.w >= 12 && f.h >= 12) { /* the clear frame */
+        gfx_round_frame(c, (struct rect){f.x - 1, f.y - 1, f.w + 2, f.h + 2}, radius + 1,
+                        ALPHA(0, style.dark ? 110 : 46));
+        gfx_round_frame(c, f, radius, ALPHA(0xffffffffu, style.dark ? 70 : 165));
+    }
+#endif
 }
 
 /* a Settings preview drawing the glass of a choice that is not the one in use */
@@ -894,6 +914,16 @@ void glass_look_for(struct glass_look *look, enum glass_kind kind, int radius)
         look->rim = look->liquid ? 170 : 70;
         look->dispersion = look->liquid;
         look->outline = dark ? ALPHA(0, 80) : ALPHA(0, 34);
+#ifdef __x86_64__
+        if (look->liquid) { /* the Dock's glass made small: a deep clear lens, a faint rim, the colours kept
+                             */
+            look->tint = with_alpha(look->tint, dark ? 96 : 92);
+            look->band = 12;
+            look->refract = 15;
+            look->rim = 46;
+            look->saturation = 260;
+        }
+#endif
         break;
     case GLASS_OVERLAY:
         look->tint = dark ? RGBA(0, 0, 0, 90) : RGBA(0, 0, 0, 40);

@@ -842,6 +842,9 @@ struct ghost {
     uint64_t start;
     struct window *win;
     struct ghost *next;
+#ifdef __x86_64__
+    struct canvas fresh; /* a morph: the window at its new size, which the old picture fades into */
+#endif
 };
 
 static struct ghost *ghosts;
@@ -923,6 +926,9 @@ static void ghost_free(struct ghost *g)
     }
     wm_damage_z(g->drawn, Z_CURSOR);
     canvas_free(&g->snap);
+#ifdef __x86_64__
+    canvas_free(&g->fresh);
+#endif
     kfree(g);
 }
 
@@ -1112,6 +1118,18 @@ static void draw_ghosts(struct canvas *c, bool above)
         } else {
             int alpha;
             struct rect r = ghost_rect(g, t, &alpha);
+#ifdef __x86_64__
+            /* a morph: the new contents grow with the frame, the old picture fading out over them */
+            if (g->kind == ANIM_MORPH && g->win && wm_window_alive(g->win) && !g->fresh.px && t >= 160)
+                snapshot(g->win, &g->fresh, 0);
+            if (g->kind == ANIM_MORPH && g->fresh.px) {
+                gfx_scale_smooth(c, r, &g->fresh, 255);
+                alpha = 255 - CLAMP((t - 160) * 255 / 520, 0, 255);
+                if (alpha > 0)
+                    gfx_scale_smooth(c, r, &g->snap, alpha);
+                continue;
+            }
+#endif
             gfx_scale_smooth(c, r, &g->snap, alpha);
         }
     }
