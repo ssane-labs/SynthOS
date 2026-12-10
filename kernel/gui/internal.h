@@ -178,6 +178,13 @@ struct glass_preview {
 extern const struct glass_preview *glass_preview;
 
 /* the Settings previews (module preview.c): a picture of this computer showing what a pane or a setting does */
+/* the infinite desktop (the board module): started and stopped by the desktopmode setting */
+struct board_service {
+    void (*start)(void);
+    void (*stop)(void);
+    bool (*active)(void);
+};
+
 struct settings_preview {
     void (*hero)(struct canvas *c, struct rect r, const char *pane, uint32_t ms);
     bool (*shows)(const char *key);
@@ -492,6 +499,9 @@ void gui_setup(void);
 bool gui_locked(void);
 void gui_session_login(const char *name);
 const struct canvas *desktop_wallpaper(int screen);
+#ifdef __x86_64__
+bool desktop_board_shown(void);
+#endif
 void desktop_dir(char *out, size_t cap);
 
 /* the Assistant module (assistant_fp), found as the service "assistant" */

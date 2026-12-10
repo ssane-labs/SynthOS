@@ -703,7 +703,7 @@ static int current_space;
 
 static bool on_space(const struct window *w)
 {
-    return (w->flags & (WIN_POPUP | WIN_OVERLAY | WIN_PINNED)) || w->space == current_space;
+    return (w->flags & (WIN_POPUP | WIN_OVERLAY | WIN_PINNED | WIN_DESKTOP)) || w->space == current_space;
 }
 
 static bool visible(const struct window *w)
@@ -769,16 +769,18 @@ bool wm_window_alive(const struct window *w)
 /* Popups float over everything, windows kept on top over the rest; the order inside each layer stays. */
 static int layer(const struct window *w)
 {
+    if (w->flags & WIN_DESKTOP)
+        return 0;
     if (floating(w))
-        return 2;
+        return 3;
     if (w->flags & WIN_PINNED)
-        return 1;
-    return w->owner && w->owner != w && wm_window_alive(w->owner) && (w->owner->flags & WIN_PINNED) ? 1 : 0;
+        return 2;
+    return w->owner && w->owner != w && wm_window_alive(w->owner) && (w->owner->flags & WIN_PINNED) ? 2 : 1;
 }
 
 static void order_layers(void)
 {
-    struct window *was = bottom, *heads[3] = {0}, *tails[3] = {0};
+    struct window *was = bottom, *heads[4] = {0}, *tails[4] = {0};
     int layers[256], n = 0;
     for (struct window *w = was; w && n < 256; w = w->above)
         layers[n++] = layer(w);
@@ -797,7 +799,7 @@ static void order_layers(void)
         tails[l] = w;
     }
     bottom = top = NULL;
-    for (int l = 0; l < 3; l++) {
+    for (int l = 0; l < 4; l++) {
         if (!heads[l])
             continue;
         if (top) {
@@ -2080,6 +2082,7 @@ static void reshape(struct window *w, struct rect to)
         g->frame = w->frame;
 }
 
+#ifdef __x86_64__
 /* Sends a window to another display: where it was on its display it is on the other one too, made smaller if
    it does not fit; a tiled or filled window takes the same place there. */
 void wm_move_to_screen(struct window *w, int screen)
@@ -2131,6 +2134,7 @@ void wm_move_to_next_screen(struct window *w, int step)
     }
     wm_move_to_screen(w, best >= 0 ? best : far);
 }
+#endif
 
 void wm_snap(struct window *w, enum snap_zone zone)
 {
@@ -2980,8 +2984,10 @@ static void more_pick(struct window *owner, int index)
         wm_set_pinned(w, !(w->flags & WIN_PINNED));
     else if (act == ACT_CLOSE)
         wm_close(w);
+#ifdef __x86_64__
     else if (act >= ACT_DISPLAY)
         wm_move_to_screen(w, act - ACT_DISPLAY);
+#endif
     else if (act >= ACT_SNAP)
         wm_snap(w, (enum snap_zone)(act - ACT_SNAP));
     else if (act == ACT_KEY && more_items[index].key > 0) {
@@ -3039,6 +3045,7 @@ void wm_window_controls(struct window *w, int x, int y)
             more_items[n++] = (struct menu_item){"Return to Previous Size", 0, NULL};
         }
     }
+#ifdef __x86_64__
     if (screen_count > 1 && !(w->flags & WIN_FULLSCREEN)) {
         static char names[MAX_SCREENS][32];
         int here = window_screen(w);
@@ -3051,6 +3058,7 @@ void wm_window_controls(struct window *w, int x, int y)
                 names[i], 0, screen_count == 2 ? "\xe2\x87\xa7\xe2\x8c\x98\xe2\x86\x92" : NULL};
         }
     }
+#endif
     if (n)
         more_action[n] = ACT_NONE, more_items[n++] = (struct menu_item){"", 0, NULL};
     more_action[n] = ACT_PIN;
@@ -3873,6 +3881,13 @@ static int old_screen_at(int x, int y)
 static void follow_screen(struct window *w, void *ctx)
 {
     UNUSED(ctx);
+    if (w->flags & WIN_DESKTOP) { /* the board covers every display, whatever they became */
+        struct rect all = screens[0].area;
+        for (int k = 1; k < screen_count; k++)
+            all = rect_union(all, screens[k].area);
+        set_frame(w, all);
+        return;
+    }
     int i = old_screen_at(w->frame.x + w->frame.w / 2, w->frame.y + MIN(w->frame.h / 2, 10));
     int to = i >= 0 && i < screen_count ? i : 0;
     struct rect from = i >= 0 ? old_areas[i] : old_areas[0];

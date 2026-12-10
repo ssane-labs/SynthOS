@@ -390,6 +390,7 @@ enum window_flags {
     WIN_FULLSCREEN = 1u << 18,
     WIN_TILED = 1u << 19,
     WIN_OWNCONTROLS = 1u << 20,
+    WIN_DESKTOP = 1u << 21, /* the desktop itself (the infinite board): under every window, on every space */
 };
 
 #define MENU_HEADER (-2)

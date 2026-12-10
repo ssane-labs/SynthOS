@@ -166,6 +166,7 @@ static void paint_mono(struct canvas *c, bool dark)
     }
 }
 
+#ifdef __x86_64__
 /* A picture made smaller for the desktop: every pixel is the average of exactly the part of the picture it
    covers, parts of pixels included, so fine detail (dunes, stars) does not shimmer or step the way picking
    pixels does. */
@@ -215,6 +216,7 @@ static bool area_scale(struct canvas *c, struct rect dst, const struct canvas *s
     kfree(acc);
     return true;
 }
+#endif
 
 static bool paint_image(struct canvas *c, const char *path)
 {
@@ -234,10 +236,12 @@ static bool paint_image(struct canvas *c, const char *path)
         int h = (int)((int64_t)sh * cw / sw);
         dst = (struct rect){0, (ch - h) / 2, cw, h};
     }
+#ifdef __x86_64__
     if (dst.w <= sw && dst.h <= sh && area_scale(c, dst, &src)) {
         image_free(&img);
         return true;
     }
+#endif
     gfx_scale(c, dst, &src, 255);
     image_free(&img);
     return true;

@@ -55,6 +55,9 @@ static bool autostart = true;
 static int last_minute = -1;
 static uint64_t last_scan;
 static bool autostart_pending, restore_pending;
+#ifdef __x86_64__
+static void board_sync(void);
+#endif
 
 struct desktop_icon {
     char label[64];
@@ -768,6 +771,10 @@ void desktop_paint(struct canvas *c, int screen, struct rect area)
     }
     if (screen != 0)
         return;
+#ifdef __x86_64__
+    if (desktop_board_shown()) /* the board covers them */
+        return;
+#endif
     widgets_paint(c, area);
     int dx = 0, dy = 0, tc = 0, tr = 0;
     bool moving = drag_icon >= 0 && icon_dragging;
@@ -1840,12 +1847,14 @@ static void snap_key(struct window *f, int base)
 {
     if (!f)
         return;
+#ifdef __x86_64__
     /* with Shift, Left and Right send the window to the display on that side, as in Windows */
     if ((hal_key_modifiers() & KEY_MOD_SHIFT) && (base == KEY_LEFT || base == KEY_RIGHT) &&
         wm_screen_count() > 1) {
         wm_move_to_next_screen(f, base == KEY_RIGHT ? 1 : -1);
         return;
     }
+#endif
     enum snap_zone z = wm_snapped(f);
     switch (base) {
     case KEY_LEFT: wm_snap(f, z == SNAP_RIGHT ? SNAP_RESTORE : z == SNAP_TOP_RIGHT ? SNAP_TOP_LEFT
@@ -2589,6 +2598,9 @@ static void pump_turn(void *arg)
 #endif
         return;
     }
+#ifdef __x86_64__
+    board_sync();
+#endif
     if (autostart_pending && session && session->idle && !gui_locked()) {
         autostart_pending = false;
         autostart_run();
@@ -2791,6 +2803,50 @@ int gui_run(struct shell *sh)
         hal_poweroff();
     return 0;
 }
+
+#ifdef __x86_64__
+/* Desktop: Classic (icons and widgets) or Board, a desktop without edges to put notes, drawings, pictures and
+   files on (the board module); it starts once someone is logged in and goes with the session */
+static bool board_mode;
+static const struct board_service *board_svc;
+
+static void board_sync(void)
+{
+    if (!board_mode && !board_svc)
+        return;
+    if (!board_svc && !(board_svc = module_service("board")))
+        return;
+    bool on = board_svc->active();
+    if (board_mode && !on && user_current() && !gui_locked())
+        board_svc->start();
+    else if (!board_mode && on)
+        board_svc->stop();
+}
+
+bool desktop_board_shown(void)
+{
+    return board_svc && board_svc->active();
+}
+
+static void get_desktopmode(char *buf, size_t cap)
+{
+    str_copy(buf, board_mode ? "board" : "classic", cap);
+}
+
+static int set_desktopmode(struct shell *sh, const char *value)
+{
+    UNUSED(sh);
+    if (strcmp(value, "board") && strcmp(value, "classic"))
+        return E_INVAL;
+    board_mode = !strcmp(value, "board");
+    return 0;
+}
+
+static const struct setting s_desktopmode = {"desktopmode", "classic|board",
+                                             "the desktop: icons and widgets, or an endless board",
+                                             get_desktopmode, set_desktopmode};
+SETTING(s_desktopmode);
+#endif
 
 static void get_wallpaper(char *buf, size_t cap)
 {

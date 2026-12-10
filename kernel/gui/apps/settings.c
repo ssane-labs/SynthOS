@@ -1582,6 +1582,12 @@ static void pane_dock(struct page *p)
     choice(p, "Strength", "How strong these effects are", "dockfx", fx, fx_values, 3, 260);
     end(p, "When the Dock sleeps the effects fade with it.");
     section(p, "Desktop");
+#ifdef __x86_64__
+    static const char *const desks[] = {"Classic", "Board"};
+    static const char *const desk_values[] = {"classic", "board"};
+    choice(p, "Desktop", "Board: an endless desktop for notes, drawings, pictures and files", "desktopmode",
+           desks, desk_values, 2, 200);
+#endif
     toggle_setting(p, "Show SynthOS HD", NULL, "desktopdisk");
     toggle_setting(p, "Show other disks and USB drives", NULL, "desktopdrives");
     end(p, "A right click on a disk icon hides it too.");
