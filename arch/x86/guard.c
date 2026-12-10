@@ -67,6 +67,15 @@ bool arch_guard_tick(uintptr_t pc)
     prev = now;
 #endif
     struct guard *g = current;
+#ifdef __x86_64__
+    /* frozen outside any guard (a driver, the system's own loop): Ctrl+Alt+Del brings the stop page and a
+       restart instead of a screen that never answers */
+    if (!g && arch_irq_depth() == 1 && input_pump_at && guard_sas_at > input_pump_at &&
+        now - input_pump_at > HANG_SAS_MS && now - guard_sas_at < 1000) {
+        guard_sas_at = 0;
+        return true;
+    }
+#endif
     if (!g || arch_irq_depth() != 1)
         return false;
 #ifdef __x86_64__ /* the 32-bit kernel has no room below 3.5 MiB for this */
@@ -84,6 +93,8 @@ bool arch_guard_tick(uintptr_t pc)
 
 void arch_guard_escape(void)
 {
+    if (!current)
+        panic("the system stopped responding and Ctrl+Alt+Del was pressed");
     klog("guard: an app stopped responding, it is closed");
     caught = HAL_GUARD_HUNG;
     __builtin_longjmp(current->buf, 1);

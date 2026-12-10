@@ -8,7 +8,7 @@
 
 #include "io.h"
 
-#define RX_COUNT 64
+#define RX_COUNT 256
 #define TX_COUNT 32
 #define BUFFER 2048
 #define MAX_NICS 2

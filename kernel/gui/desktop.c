@@ -1,9 +1,5 @@
-#include <synth/versions.h>
-#include <synth/power.h>
-#include <synth/module.h>
-#include <synth/log.h>
-#include <synth/config.h>
 #include <synth/command.h>
+#include <synth/config.h>
 #include <synth/console.h>
 #include <synth/error.h>
 #include <synth/exec.h>
@@ -13,17 +9,22 @@
 #include <synth/input.h>
 #include <synth/keys.h>
 #include <synth/lnk.h>
+#include <synth/log.h>
+#include <synth/module.h>
+#include <synth/net.h>
 #include <synth/path.h>
 #include <synth/picture.h>
-#include <synth/store.h>
+#include <synth/power.h>
 #include <synth/recovery.h>
-#include <synth/shell.h>
 #include <synth/rules.h>
+#include <synth/shell.h>
+#include <synth/store.h>
 #include <synth/string.h>
-#include <synth/timeline.h>
 #include <synth/theme.h>
 #include <synth/time.h>
+#include <synth/timeline.h>
 #include <synth/users.h>
+#include <synth/versions.h>
 #include <synth/vfs.h>
 #include <synth/winpath.h>
 #include <synth/winshell.h>
@@ -2537,6 +2538,13 @@ static void pump_turn(void *arg)
         busy = true;
     }
     uint64_t now = hal_ticks_ms();
+    /* the network keeps going while nothing waits for it: DHCP retries, ARP answers, a lease renewed, TCP
+       acknowledged and retransmitted for downloads running in the background */
+    static uint64_t net_at;
+    if (now - net_at >= 20) {
+        net_at = now;
+        net_poll();
+    }
     if (busy)
         last_input = now;
     else if (lock_minutes && now - last_input > (uint64_t)lock_minutes * 60000 && !gui_locked() &&

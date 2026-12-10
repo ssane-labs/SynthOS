@@ -648,6 +648,10 @@ bool ui_alert_timed(struct window *owner, const char *title, const char *text, e
                     const char *const *buttons, int count, ui_pick_fn pick, int seconds, int timeout_pick);
 bool ui_alert(struct window *owner, const char *title, const char *text, enum icon_id icon,
               const char *const *buttons, int count, ui_pick_fn pick);
+/* phrase: what happens when the time runs out ("Closing in") */
+bool ui_alert_countdown(struct window *owner, const char *title, const char *text, enum icon_id icon,
+                        const char *const *buttons, int count, ui_pick_fn pick, int seconds, int timeout_pick,
+                        const char *phrase);
 void ui_prompt(struct window *owner, const char *title, const char *label, const char *initial, ui_prompt_fn done);
 void ui_prompt_secret(struct window *owner, const char *title, const char *label, ui_prompt_fn done);
 int ui_wrap_text(struct canvas *c, struct rect r, const struct ui_font *f, const char *s, uint32_t color);

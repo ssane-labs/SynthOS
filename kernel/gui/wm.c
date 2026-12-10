@@ -7,6 +7,7 @@
 #include <synth/heap.h>
 #include <synth/input.h>
 #include <synth/keys.h>
+#include <synth/log.h>
 #include <synth/shell.h>
 #include <synth/string.h>
 
@@ -33,6 +34,9 @@ struct screen {
 };
 
 static struct screen screens[MAX_SCREENS];
+#ifdef __x86_64__
+static void stop_page(const char *msg, int seconds);
+#endif
 static int screen_count;
 static struct rect compose_area;
 static struct window *bottom, *top, *focus;
@@ -900,6 +904,14 @@ static void call_destroy(void *p)
 }
 
 static const struct window_ops dead_ops;
+#ifdef __x86_64__
+static struct {
+    const struct gui_app *app;
+    bool hung;
+    char name[48];
+} crash_pending;
+static const struct gui_app *crash_reopen;
+#endif
 
 static void guarded(struct window *w, void (*fn)(void *), struct app_call *a)
 {
@@ -912,19 +924,65 @@ static void guarded(struct window *w, void (*fn)(void *), struct app_call *a)
     int r = hal_guard(fn, a);
     if (!r)
         return;
+#ifdef __x86_64__
+    /* asked about afterwards, as Windows does: open it again or let it go (the default when no one answers)
+     */
+    if (!crash_pending.app) {
+        crash_pending.app = w->app;
+        crash_pending.hung = r == HAL_GUARD_HUNG;
+        str_copy(crash_pending.name,
+                 w->app        ? w->app->name
+                 : w->title[0] ? w->title
+                               : "The app",
+                 sizeof(crash_pending.name));
+    }
+#else
     char text[112];
     ksnprintf(text, sizeof(text), "\"%s\" %s. Its window was closed; the rest of the system is fine.",
               w->title[0] ? w->title : w->app ? w->app->name : "The app",
               r == HAL_GUARD_HUNG ? "stopped responding" : "quit unexpectedly");
     gui_notify("App closed", text);
+#endif
     if (crashed_count < (int)ARRAY_SIZE(crashed_windows))
         crashed_windows[crashed_count++] = (struct crashed){w, w->ops};
     w->ops = &dead_ops;
 }
 
+#ifdef __x86_64__
+static void crash_pick(struct window *owner, int index)
+{
+    UNUSED(owner);
+    if (index == 1 && crash_reopen)
+        gui_app_launch(crash_reopen, NULL);
+    crash_reopen = NULL;
+}
+
+static void crash_ask(void)
+{
+    if (!crash_pending.app && !crash_pending.name[0])
+        return;
+    char title[96];
+    ksnprintf(title, sizeof(title), "\"%s\" %s", crash_pending.name,
+              crash_pending.hung ? "stopped responding" : "quit unexpectedly");
+    static const char *const buttons[] = {"Close", "Reopen"};
+    crash_reopen = crash_pending.app;
+    ui_alert_countdown(NULL, title,
+                       crash_pending.hung
+                           ? "It was stopped so the rest of the system keeps working. Your other "
+                             "apps and files are fine."
+                           : "It was closed so the rest of the system keeps working. Your other "
+                             "apps and files are fine.",
+                       ICON_WARNING, buttons, crash_pending.app ? 2 : 1, crash_pick, 15, 0, "Closing in");
+    memset(&crash_pending, 0, sizeof(crash_pending));
+}
+#endif
+
 /* the app's own destroy still runs (it forgets the window), guarded too */
 static void bury_crashed(void)
 {
+#ifdef __x86_64__
+    crash_ask();
+#endif
     while (crashed_count > 0) {
         struct crashed c = crashed_windows[--crashed_count];
         if (!wm_window_alive(c.w))
@@ -3763,8 +3821,69 @@ static bool setup_screens(const struct framebuffer *fbs, const struct rect *orig
         made++;
     }
     screen_count = made;
+#ifdef __x86_64__
+    if (made)
+        panic_page = stop_page;
+#endif
     return made > 0;
 }
+
+#ifdef __x86_64__
+/* The stop page, when the system has to restart: what happened in plain words, the countdown and the two
+   keys, the technical line last (seconds < 0: the countdown is held). Drawn straight into the screens. */
+static void stop_page(const char *msg, int seconds)
+{
+    fb_busy = true;
+    hw_drawn = (struct rect){0, 0, 0, 0};
+    for (int i = 0; i < screen_count; i++) {
+        struct screen *sc = &screens[i];
+        struct rect a = sc->area;
+        struct canvas c = sc->back;
+        c.clip = a;
+        gfx_fill(&c, a, RGB(18, 30, 58));
+        int x = a.x + MAX(a.w / 9, 24), w = a.w - 2 * (x - a.x), y = a.y + a.h / 5;
+        gfx_text_box(&c, (struct rect){x, y, w, 52}, &font_hero, "SynthOS has to restart", RGB(255, 255, 255),
+                     ALIGN_LEFT);
+        y += 70;
+        static const char *const lines[] = {"Something went wrong that the system could not recover from.",
+                                            "Your files are safe; the apps that were open will start again."};
+        for (int k = 0; k < 2; k++, y += 26)
+            gfx_text_box(&c, (struct rect){x, y, w, 24}, &font_title, lines[k], RGB(208, 218, 238),
+                         ALIGN_LEFT);
+        y += 30;
+        char count[64];
+        if (seconds >= 0)
+            ksnprintf(count, sizeof(count), "Restarting in %d second%s", seconds, seconds == 1 ? "" : "s");
+        else
+            str_copy(count, "Restart is on hold", sizeof(count));
+        gfx_text_box(&c, (struct rect){x, y, w, 30}, &font_title, count, RGB(255, 255, 255), ALIGN_LEFT);
+        y += 50;
+        struct {
+            const char *key, *label;
+        } keys[] = {{"Enter", "Restart now"}, {"Esc", "Wait"}};
+        int bx = x;
+        for (int k = 0; k < 2; k++) {
+            if (k == 1 && seconds < 0)
+                break;
+            int kw = gfx_text_width(&font_bold, keys[k].key) + 18,
+                lw = gfx_text_width(&font_sans, keys[k].label);
+            struct rect pill = {bx, y, kw + lw + 22, 32};
+            gfx_round(&c, pill, 16, k ? ALPHA(0xffffffffu, 30) : RGB(255, 255, 255));
+            struct rect key = {bx + 5, y + 5, kw, 22};
+            gfx_round(&c, key, 11, k ? ALPHA(0xffffffffu, 46) : RGB(18, 30, 58));
+            gfx_text_box(&c, key, &font_bold, keys[k].key, RGB(255, 255, 255), ALIGN_CENTER);
+            gfx_text_box(&c, (struct rect){key.x + kw + 8, y, lw + 4, 32}, &font_sans, keys[k].label,
+                         k ? RGB(255, 255, 255) : RGB(18, 30, 58), ALIGN_LEFT);
+            bx += pill.w + 12;
+        }
+        y += 72;
+        gfx_text_box(&c, (struct rect){x, y, w, 20}, &font_small,
+                     "What happened (for a report):", RGB(150, 166, 196), ALIGN_LEFT);
+        gfx_text_box(&c, (struct rect){x, y + 22, w, 20}, &font_mono, msg, RGB(196, 208, 230), ALIGN_LEFT);
+        flush(sc, a);
+    }
+}
+#endif
 
 static void free_screens(void)
 {

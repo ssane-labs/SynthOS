@@ -10,7 +10,7 @@
 
 #define MAX_NICS 2
 #define RX8139_SIZE 8192
-#define RING 64
+#define RING 256
 #define BUFFER 2048
 
 struct rtl8139 {

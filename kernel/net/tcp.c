@@ -451,11 +451,21 @@ static void receive_data(struct sock *s, uint32_t seq, const uint8_t *data, size
     }
 }
 
-static void process_ack(struct sock *s, uint32_t ack, uint32_t wnd)
+static void process_ack(struct sock *s, uint32_t ack, uint32_t wnd, bool bare)
 {
+    /* the same ACK three times while data is out: the segment after it was lost, so it goes again at once
+       instead of after the retransmission timer (fast retransmit, RFC 5681) */
+    if (ack == s->snd_una && s->snd_nxt != s->snd_una && bare && wnd == s->snd_wnd) {
+        if (++s->dupacks == 3 && s->tx_len) {
+            uint32_t n = (uint32_t)MIN(s->tx_len, (size_t)s->mss);
+            segment(s, s->snd_una, ACK | PSH, s->tx, n);
+        }
+        return;
+    }
     s->snd_wnd = wnd;
     if (!seq_lt(s->snd_una, ack) || seq_lt(s->snd_nxt, ack))
         return;
+    s->dupacks = 0;
     uint32_t acked = ack - s->snd_una;
     bool fin_acked = s->fin_sent && ack == s->snd_nxt;
     size_t data = MIN((size_t)acked - (fin_acked ? 1 : 0), s->tx_len);
@@ -628,7 +638,7 @@ void tcp_input(uint32_t src, uint32_t dst, const uint8_t *p, size_t length)
                 l->accept_queue[l->accept_count++] = (int)(s - net_socks);
         }
     }
-    process_ack(s, ack, (uint32_t)wnd << s->snd_shift);
+    process_ack(s, ack, (uint32_t)wnd << s->snd_shift, !n && !(flags & FIN));
     if (!s->used || s->state == TCP_CLOSED)
         return;
     if (n || (flags & FIN))

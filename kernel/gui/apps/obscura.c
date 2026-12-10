@@ -1246,6 +1246,24 @@ static void pump(void)
     }
     if (br->dead) {
         engine_stop();
+        /* the engine quit (a page it could not handle, memory): it starts again and the page loads again by
+           itself, up to three times a minute; only then the user is asked */
+        static uint64_t first;
+        static int restarts;
+        uint64_t now = hal_ticks_ms();
+        if (now - first > 60000) {
+            first = now;
+            restarts = 0;
+        }
+        if (restarts++ < 3 && tab()->url[0] && !internal(tab()->url)) {
+            char url[URL_MAX];
+            str_copy(url, tab()->url, sizeof(url));
+            navigate(url);
+            str_copy(br->status, "The engine restarted, loading the page again...", sizeof(br->status));
+            if (br->win)
+                wm_invalidate(br->win);
+            return;
+        }
         str_copy(br->status, "The Obscura engine stopped. Press Reload to start it again.", sizeof(br->status));
         if (br->win)
             wm_invalidate(br->win);

@@ -10,7 +10,7 @@
 static volatile uint64_t ticks;
 static uint32_t tick_hz = 1000;
 
-static void (*hooks[4])(void);
+static void (*hooks[6])(void);
 static int hook_count;
 
 void timer_hook(void (*fn)(void))
