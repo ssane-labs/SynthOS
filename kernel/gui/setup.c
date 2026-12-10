@@ -92,6 +92,9 @@ struct setup {
     bool win_edit;    /* ... and the user chose to change them anyway */
     char tz_text[64]; /* the time zone Windows had, as shown */
     char win_langs[120];
+#ifdef __x86_64__
+    char migrate[160], migrate_user[64]; /* what Migration Assistant brings over after the first login */
+#endif
     uint64_t opened; /* when the assistant opened: the greeting starts from Hello */
 };
 
@@ -870,6 +873,38 @@ static void carry_choices(const char *name)
 #endif
 }
 
+/* the files, bookmarks and wallpaper the user ticked in SynthOS Setup on Windows: Migration Assistant copies
+   them from the Windows disk in the background, into the new account */
+static void bring_files(struct setup *s)
+{
+#ifdef __x86_64__
+    if (!s->migrate[0] || !s->migrate_user[0])
+        return;
+    char line[300], *out = NULL;
+    shell_capture(shell_current(), "modules load migrate", &out);
+    kfree(out);
+    out = NULL;
+    ksnprintf(line, sizeof(line), "migrate \"%s\" --only --background", s->migrate_user);
+    for (char *p = s->migrate; *p;) {
+        char *comma = strchr(p, ',');
+        if (comma)
+            *comma = 0;
+        if (*p && strlen(line) + strlen(p) + 2 < sizeof(line))
+            str_append(line, " ", sizeof(line)), str_append(line, p, sizeof(line));
+        if (!comma)
+            break;
+        p = comma + 1;
+    }
+    if (shell_capture(shell_current(), line, &out) != 0)
+        gui_notify("Migration Assistant",
+                   "The files from Windows were not found: open Migration Assistant to "
+                   "bring them over.");
+    kfree(out);
+#else
+    UNUSED(s);
+#endif
+}
+
 static bool finish(struct setup *s)
 {
     int err = user_add(s->name.buf, s->full.buf, s->pass.buf, true);
@@ -894,6 +929,7 @@ static bool finish(struct setup *s)
     str_copy(name, s->name.buf, sizeof(name));
     wm_destroy(setup_win);
     gui_session_login(name);
+    bring_files(s);
     return true;
 }
 
@@ -1132,6 +1168,12 @@ static void from_windows(struct setup *s)
     }
     if (cfg_value(text, "clock24", v, sizeof(v)))
         apply("clock24", v);
+    if (cfg_value(text, "theme", v, sizeof(v)) && (!strcmp(v, "dark") || !strcmp(v, "light"))) {
+        apply("appearance", v);
+        s->appearance = v[0] == 'd' ? 2 : 1;
+    }
+    cfg_value(text, "migrate", s->migrate, sizeof(s->migrate));
+    cfg_value(text, "migrateuser", s->migrate_user, sizeof(s->migrate_user));
     if (cfg_value(text, "fullname", v, sizeof(v)) && v[0])
         ui_text_set(&s->full, v);
     if (cfg_value(text, "user", v, sizeof(v)) && v[0]) {
