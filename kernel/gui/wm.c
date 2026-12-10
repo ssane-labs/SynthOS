@@ -1449,7 +1449,10 @@ static void best_spot(struct window *w, struct rect work, int cx, int cy);
 
 static void place(struct window *w)
 {
-    int screen = focus ? wm_screen_at(focus->frame.x + focus->frame.w / 2, focus->frame.y + 10) : 0;
+    /* a new window opens on the display the pointer is on (a dialog on its owner's) */
+    int screen = screen_count > 1 ? wm_screen_at(mouse_x, mouse_y)
+                 : focus          ? wm_screen_at(focus->frame.x + focus->frame.w / 2, focus->frame.y + 10)
+                                  : 0;
     struct rect work = wm_work_area(screen);
     if (w->flags & WIN_DIALOG) {
         struct rect ref = w->owner && wm_window_alive(w->owner) ? w->owner->frame : work;
@@ -2075,6 +2078,58 @@ static void reshape(struct window *w, struct rect to)
     set_frame(w, to);
     if (g)
         g->frame = w->frame;
+}
+
+/* Sends a window to another display: where it was on its display it is on the other one too, made smaller if
+   it does not fit; a tiled or filled window takes the same place there. */
+void wm_move_to_screen(struct window *w, int screen)
+{
+    if (!w || screen < 0 || screen >= screen_count || (w->flags & WIN_FULLSCREEN))
+        return;
+    int from = window_screen(w);
+    if (from == screen)
+        return;
+    if (w->flags & WIN_MINIMIZED)
+        wm_restore(w);
+    struct rect a = wm_work_area(from), b = wm_work_area(screen), f = w->frame;
+    enum snap_zone z = wm_snapped(w);
+    if (z != SNAP_NONE) {
+        struct rect r = w->restore;
+        r.w = MIN(r.w, b.w);
+        r.h = MIN(r.h, b.h);
+        r.x = b.x + (b.w - r.w) / 2;
+        r.y = b.y + (b.h - r.h) / 3;
+        w->restore = r;
+        reshape(w, z == SNAP_FILL ? wm_work_area(screen) : zone_rect(screen, z));
+        chrome_changed();
+        return;
+    }
+    struct rect t = {0, 0, MAX(MIN(f.w, b.w), w->min_w), MAX(MIN(f.h, b.h), w->min_h)};
+    int sx = MAX(a.w - f.w, 1), sy = MAX(a.h - f.h, 1);
+    t.x = b.x + (int)((int64_t)CLAMP(f.x - a.x, 0, sx) * MAX(b.w - t.w, 0) / sx);
+    t.y = b.y + (int)((int64_t)CLAMP(f.y - a.y, 0, sy) * MAX(b.h - t.h, 0) / sy);
+    reshape(w, t);
+    wm_focus(w);
+}
+
+void wm_move_to_next_screen(struct window *w, int step)
+{
+    if (!w || screen_count < 2)
+        return;
+    /* the display on that side: the nearest one whose middle lies that way, or around to the far end */
+    int from = window_screen(w), best = -1, far = -1;
+    struct rect s = screens[from].area;
+    int mid = s.x + s.w / 2;
+    for (int i = 0; i < screen_count; i++) {
+        if (i == from)
+            continue;
+        int m = screens[i].area.x + screens[i].area.w / 2, d = (m - mid) * step;
+        if (d > 0 && (best < 0 || d < (screens[best].area.x + screens[best].area.w / 2 - mid) * step))
+            best = i;
+        if (far < 0 || -d > -(screens[far].area.x + screens[far].area.w / 2 - mid) * step)
+            far = i;
+    }
+    wm_move_to_screen(w, best >= 0 ? best : far);
 }
 
 void wm_snap(struct window *w, enum snap_zone zone)
@@ -2896,7 +2951,6 @@ static void close_popups(struct window *except)
     }
 }
 
-
 enum {
     ACT_NONE,
     ACT_KEY,
@@ -2906,6 +2960,7 @@ enum {
     ACT_PIN,
     ACT_CLOSE,
     ACT_SNAP,
+    ACT_DISPLAY = 100,
 };
 
 static void more_pick(struct window *owner, int index)
@@ -2925,6 +2980,8 @@ static void more_pick(struct window *owner, int index)
         wm_set_pinned(w, !(w->flags & WIN_PINNED));
     else if (act == ACT_CLOSE)
         wm_close(w);
+    else if (act >= ACT_DISPLAY)
+        wm_move_to_screen(w, act - ACT_DISPLAY);
     else if (act >= ACT_SNAP)
         wm_snap(w, (enum snap_zone)(act - ACT_SNAP));
     else if (act == ACT_KEY && more_items[index].key > 0) {
@@ -2980,6 +3037,18 @@ void wm_window_controls(struct window *w, int x, int y)
         if (w->flags & WIN_TILED) {
             more_action[n] = ACT_SNAP + SNAP_RESTORE;
             more_items[n++] = (struct menu_item){"Return to Previous Size", 0, NULL};
+        }
+    }
+    if (screen_count > 1 && !(w->flags & WIN_FULLSCREEN)) {
+        static char names[MAX_SCREENS][32];
+        int here = window_screen(w);
+        for (int i = 0; i < screen_count && i < MAX_SCREENS && n < 40; i++) {
+            if (i == here)
+                continue;
+            ksnprintf(names[i], sizeof(names[i]), "Move to Display %d", i + 1);
+            more_action[n] = ACT_DISPLAY + i;
+            more_items[n++] = (struct menu_item){
+                names[i], 0, screen_count == 2 ? "\xe2\x87\xa7\xe2\x8c\x98\xe2\x86\x92" : NULL};
         }
     }
     if (n)

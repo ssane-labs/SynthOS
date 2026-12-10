@@ -134,6 +134,8 @@ int glass_margin(void);
 int gfx_corner_coverage(struct rect r, int radius, int x, int y);
 
 bool wm_start(const struct framebuffer *fbs, const struct rect *origins, int count);
+void wm_move_to_screen(struct window *w, int screen);
+void wm_move_to_next_screen(struct window *w, int step);
 void wm_set_anchor(struct window *w, struct rect anchor);
 #ifdef __x86_64__
 void wm_launch_from(struct rect r);

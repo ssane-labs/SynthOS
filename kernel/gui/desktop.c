@@ -1840,6 +1840,12 @@ static void snap_key(struct window *f, int base)
 {
     if (!f)
         return;
+    /* with Shift, Left and Right send the window to the display on that side, as in Windows */
+    if ((hal_key_modifiers() & KEY_MOD_SHIFT) && (base == KEY_LEFT || base == KEY_RIGHT) &&
+        wm_screen_count() > 1) {
+        wm_move_to_next_screen(f, base == KEY_RIGHT ? 1 : -1);
+        return;
+    }
     enum snap_zone z = wm_snapped(f);
     switch (base) {
     case KEY_LEFT: wm_snap(f, z == SNAP_RIGHT ? SNAP_RESTORE : z == SNAP_TOP_RIGHT ? SNAP_TOP_LEFT
