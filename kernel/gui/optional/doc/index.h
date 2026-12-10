@@ -6,7 +6,7 @@
 #define INDEX_MAX_FILES 4000
 #define INDEX_WORDS_CAP 32768
 #define INDEX_TEXT_MAX (4u << 20)
-#define INDEX_EVERY_MS 10000
+#define INDEX_EVERY_MS 120000
 
 struct ix_entry {
     char *path, *words; /* words: " a b c " */

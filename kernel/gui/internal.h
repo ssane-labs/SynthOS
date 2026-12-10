@@ -360,6 +360,10 @@ void widgets_stop(void);
 void widgets_user_changed(void);
 int widgets_right_reserved(void);
 void widgets_edit(bool on);
+#ifdef __x86_64__
+void widgets_edit_bare(bool on);
+void widgets_gallery(void);
+#endif
 void wm_animate_ghosts(void);
 int wallpaper_download(const char *source, char *saved, size_t cap, char *title, size_t title_cap,
                        void (*progress)(void *ctx, const char *stage, size_t done, size_t total), void *ctx);
@@ -490,6 +494,9 @@ struct window *terminal_window(void);
 void terminal_retitle(void);
 
 void gui_lock(void);
+#ifdef __x86_64__
+void gui_lock_edit(void);
+#endif
 void gui_sleep(void);
 void gui_login(void);
 void gui_blurred_wallpaper(struct canvas *out);

@@ -1935,8 +1935,8 @@ static bool listed(const char *list, const char *word)
 /* what someone who has not signed in may do on the lock screen (the lockallow setting) */
 static void lock_rights(struct page *p)
 {
-    static const char *const keys[] = {"control", "network", "connect", "dark",    "night",  "focus",
-                                       "display", "sound",   "media",   "widgets", "layout", "power"};
+    static const char *const keys[] = {"control", "network", "connect", "dark",   "night", "focus",
+                                       "display", "sound",   "media",   "layout", "power"};
     static const char *const titles[] = {"Control Center",
                                          "    Network",
                                          "    Connectivity",
@@ -1946,7 +1946,6 @@ static void lock_rights(struct page *p)
                                          "    Display",
                                          "    Sound",
                                          "    Now Playing",
-                                         "Edit the lock screen widgets",
                                          "Switch the keyboard layout",
                                          "Sleep, Restart and Shut Down"};
     char allow[192];
@@ -1988,6 +1987,10 @@ static void pane_lock(struct page *p)
     if (field(p, "Message", "Shown under the clock; Enter saves it", &s->lock_message,
               "If found, please call…", 260))
         apply("lockmessage", s->lock_message.buf);
+    if (button(p, "Widgets", "Move, resize, add and remove them as on the desktop", "Edit Widgets...")) {
+        p->ui->win = NULL;
+        gui_lock_edit();
+    }
 #endif
     end(p, NULL);
 #ifdef __x86_64__
