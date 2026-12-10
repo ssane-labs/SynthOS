@@ -174,13 +174,13 @@ clip forget; clip set alpha one; clip set beta two; clip set alpha one; clip his
 clip forget; clip set first; clip set second; clip pick 2; clip
 first
 imginfo /system/wallpapers/Dunes.jpg
-1280x800, 1 frame, average #8e6262
+1920x1200, 1 frame, average #8f6262
 imginfo /system/wallpapers/Glacier.jpg
-1280x800, 1 frame, average #78899f
+1920x1200, 1 frame, average #788aa0
 imginfo -s 140x88 /system/wallpapers/Glacier.jpg /system/wallpapers/Dunes.jpg
-Glacier.jpg: 160x100, 1 frame, average #7889a0
-imginfo -s 200x88 /system/wallpapers/Dunes.jpg
-Dunes.jpg: 1280x800
+Glacier.jpg: 240x150, 1 frame, average #788aa0
+imginfo -s 300x88 /system/wallpapers/Dunes.jpg
+Dunes.jpg: 1920x1200
 echo "a  b" 'c $USER' $USER
 a  b c $USER root
 calc (2 + 3) * 7
@@ -397,10 +397,10 @@ config network off; ping -c 1 10.0.2.2 | grep -c "bytes from"; config network
 network = off
 config network on; sleep 1; ping -c 1 10.0.2.2 | grep from
 64 bytes from 10.0.2.2
-topng /system/wallpapers/Glacier.jpg /tmp/mist.png; imginfo /tmp/mist.png
-1280x800, 1 frame, average #78899f
-topng /system/wallpapers/Dunes.jpg /tmp/dune.png | grep -c bytes; imginfo /tmp/dune.png; rm /tmp/dune.png /tmp/mist.png
-1280x800, 1 frame, average #8e6262
+topng /system/samples/Formats/Photo.jpg /tmp/mist.png; imginfo /tmp/mist.png
+320x200, 1 frame, average #788aa0
+topng /system/samples/Formats/Photo.jpg /tmp/dune.png | grep -c bytes; imginfo /tmp/dune.png; rm /tmp/dune.png /tmp/mist.png
+320x200, 1 frame, average #788aa0
 topng /mnt/hdb/flat.bmp /tmp/flat.png | grep -v bytes; imginfo /tmp/flat.png; rm /tmp/flat.png
 12x1, 1 frame, average #ffffff
 screenshot
@@ -435,10 +435,10 @@ clip set hello clipboard; clip; clip info
 text 15 bytes
 clip; clip set two; clip
 hello clipboard
-clip image /system/wallpapers/Glacier.jpg; clip info; clip save /tmp/clip.png; imginfo /tmp/clip.png; rm /tmp/clip.png
-1280x800, 1 frame, average #78899f
+clip image /system/samples/Formats/Photo.jpg; clip info; clip save /tmp/clip.png; imginfo /tmp/clip.png; rm /tmp/clip.png
+320x200, 1 frame, average #788aa0
 clip info
-image 1280x800
+image 320x200
 config termstatus off; config termstatus
 termstatus = off
 config dockapps 'Files|/home/notes.txt|Terminal'; grep mist ~/.dock

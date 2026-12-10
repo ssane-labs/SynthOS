@@ -480,7 +480,8 @@ static const struct gui_app migrate_app = {.name = "Migration Assistant",
                                            .icon = ICON_MIGRATE,
                                            .launch = launch};
 
-COMMAND(migrate, NULL, "files", "migrate [list | <n> [folder...] [--no-bookmarks] [--no-wallpaper]]",
+COMMAND(migrate, NULL, "files",
+        "migrate [list | <n>|<user> [folder...] [--only] [--background] [--no-bookmarks] [--no-wallpaper]]",
         "bring files, bookmarks and the wallpaper over from a Windows disk")
 {
     scan();
@@ -491,26 +492,52 @@ COMMAND(migrate, NULL, "files", "migrate [list | <n> [folder...] [--no-bookmarks
             sh_puts(sh, "no Windows user folders found under /mnt\n");
         return 0;
     }
-    long n;
-    if (!str_parse_long(argv[1], &n) || n < 1 || n > nsources)
+    /* the source: its number in the list, or the name of the Windows user's folder */
+    long n = 0;
+    if (!str_parse_long(argv[1], &n)) {
+        n = 0;
+        for (int i = 0; i < nsources && !n; i++) {
+            const char *leaf = strrchr(sources[i].root, '/');
+            if (leaf && !str_casecmp(leaf + 1, argv[1]))
+                n = i + 1;
+        }
+    }
+    if (n < 1 || n > nsources)
         return sh_error(sh, "migrate", "no source %s; see 'migrate list'", argv[1]);
+    /* --only: just what is named (folders, "bookmarks", "wallpaper"); otherwise the named folders, or all,
+       with the bookmarks and the wallpaper */
     unsigned which = 0;
-    bool bookmarks = true, wallpaper = true;
+    bool bookmarks = true, wallpaper = true, only = false, background = false, named_b = false,
+         named_w = false;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--no-bookmarks"))
             bookmarks = false;
         else if (!strcmp(argv[i], "--no-wallpaper"))
             wallpaper = false;
+        else if (!strcmp(argv[i], "--only"))
+            only = true;
+        else if (!strcmp(argv[i], "--background"))
+            background = true;
+        else if (!str_casecmp(argv[i], "bookmarks"))
+            named_b = true;
+        else if (!str_casecmp(argv[i], "wallpaper"))
+            named_w = true;
         for (int f = 0; f < NFOLDERS; f++)
             if (!str_casecmp(argv[i], folders[f]))
                 which |= 1u << f;
     }
-    if (!which)
+    if (only)
+        bookmarks = bookmarks && named_b, wallpaper = wallpaper && named_w;
+    else if (!which)
         which = (1u << NFOLDERS) - 1;
     char note[200];
     int err = start(&sources[n - 1], which, bookmarks, wallpaper, note, sizeof(note));
     if (err)
         return sh_error(sh, "migrate", "%s", err_str(err));
+    if (background) { /* the app's tick copies the rest and tells when it is done */
+        sh_printf(sh, "%scopying in the background\n", note);
+        return 0;
+    }
     while (job_step(hal_ticks_ms() + 1000))
         ;
     sh_printf(sh, "%s%s\n", note, job.status);

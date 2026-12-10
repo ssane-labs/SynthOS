@@ -3,6 +3,7 @@
 #include <synth/error.h>
 #include <synth/fmt.h>
 #include <synth/hal.h>
+#include <synth/keys.h>
 #include <synth/log.h>
 #include <synth/shell.h>
 #include <synth/string.h>
@@ -73,14 +74,37 @@ size_t log_snapshot(char *buf, size_t cap)
     return n;
 }
 
+void (*panic_page)(const char *msg, int seconds);
+
 void panic(const char *fmt, ...)
 {
+    static bool twice;
     char msg[200];
     va_list ap;
     va_start(ap, fmt);
     kvsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
     klog("PANIC: %s", msg);
+    /* the desktop shows a stop page, as Windows does: what happened, a countdown to the restart, Enter to
+       restart at once and Esc to hold the countdown (to read or photograph the page) */
+    if (panic_page && !twice) {
+        twice = true;
+        bool held = false;
+        for (int left = 15; held || left > 0; left--) {
+            panic_page(msg, held ? -1 : left);
+            for (int i = 0; i < 100; i++) {
+                int key = hal_key_read(0);
+                if (key == KEY_ENTER || key == '\r')
+                    hal_reboot();
+                if (key == KEY_ESC && !held) {
+                    held = true;
+                    panic_page(msg, -1);
+                }
+                hal_delay_ms(10);
+            }
+        }
+        hal_reboot();
+    }
     con_set_attr(ATTR(COLOR_WHITE, COLOR_RED));
     kprintf("\n *** SynthOS kernel panic *** \n");
     con_reset();

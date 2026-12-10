@@ -1555,6 +1555,10 @@ static void pane_dock(struct page *p)
     static const char *const modes[] = {"Always", "Hide Automatically", "Off"};
     static const char *const mode_values[] = {"show", "autohide", "off"};
     choice(p, "Show the Dock", NULL, "dockmode", modes, mode_values, 3, 240);
+    static const char *const naps[] = {"Never", "30 s", "1 min", "5 min"};
+    static const char *const nap_values[] = {"0", "30", "60", "300"};
+    choice(p, "Sleep when not used", "Only the icons stay, in gray, until the pointer comes", "docksleep",
+           naps, nap_values, 4, 280);
     toggle_setting(p, "Animate opening applications", NULL, "dockbounce");
     toggle_setting(p, "Show indicators for open applications", NULL, "dockdots");
 #ifdef __x86_64__
@@ -1578,6 +1582,12 @@ static void pane_dock(struct page *p)
     choice(p, "Strength", "How strong these effects are", "dockfx", fx, fx_values, 3, 260);
     end(p, "When the Dock sleeps the effects fade with it.");
     section(p, "Desktop");
+#ifdef __x86_64__
+    static const char *const desks[] = {"Classic", "Board"};
+    static const char *const desk_values[] = {"classic", "board"};
+    choice(p, "Desktop", "Board: an endless desktop for notes, drawings, pictures and files", "desktopmode",
+           desks, desk_values, 2, 200);
+#endif
     toggle_setting(p, "Show SynthOS HD", NULL, "desktopdisk");
     toggle_setting(p, "Show other disks and USB drives", NULL, "desktopdrives");
     end(p, "A right click on a disk icon hides it too.");
@@ -1634,6 +1644,27 @@ static void pick_mode(struct window *owner, int index)
     char text[96];
     ksnprintf(text, sizeof(text), "The display now shows %s. Keep it?", value);
     ui_alert_timed(NULL, "Keep this resolution?", text, ICON_WARNING, buttons, 2, keep_pick, 20, 0);
+}
+
+/* a choice that moves the displays around: it asks to be kept, and without an answer goes back, so a screen
+   that cannot be seen (a Virtual Display with no viewer) never strands the user */
+static void kept_choice(struct page *p, const char *label, const char *desc, const char *key,
+                        const char *const *labels, const char *const *values, int n, int width)
+{
+    char before[48], after[48];
+    if (!p->measure)
+        current(key, before, sizeof(before));
+    choice(p, label, desc, key, labels, values, n, width);
+    if (p->measure)
+        return;
+    current(key, after, sizeof(after));
+    if (!strcmp(before, after))
+        return;
+    str_copy(kept_key, key, sizeof(kept_key));
+    str_copy(kept_value, before, sizeof(kept_value));
+    static const char *const buttons[] = {"Revert", "Confirm"};
+    ui_alert_timed(NULL, "Keep this arrangement?", "Without an answer the displays go back in 20 seconds.",
+                   ICON_WARNING, buttons, 2, keep_pick, 20, 0);
 }
 
 /* one display's part of a setting that lists every display ("uiscale" 150,auto; "rotation" 0,90) */
@@ -1728,12 +1759,12 @@ static void pane_displays(struct page *p)
     if (hal_screen_count() > 1) {
         static const char *const labels[] = {"Right", "Left", "Above", "Below", "Off"};
         static const char *const values[] = {"right", "left", "above", "below", "off"};
-        choice(p, "Second display", NULL, "arrange", labels, values, 5, 320);
+        kept_choice(p, "Second display", NULL, "arrange", labels, values, 5, 320);
 #ifdef __x86_64__
         static const char *const mains[] = {"Display 1", "Display 2", "Display 3", "Display 4"};
         static const char *const main_values[] = {"1", "2", "3", "4"};
-        choice(p, "Main display", "Dock and menu bar", "maindisplay", mains, main_values,
-               MIN(hal_screen_count(), 4), 320);
+        kept_choice(p, "Main display", "Dock and menu bar", "maindisplay", mains, main_values,
+                    MIN(hal_screen_count(), 4), 320);
 #endif
     }
 #ifdef __x86_64__
@@ -1904,8 +1935,8 @@ static bool listed(const char *list, const char *word)
 /* what someone who has not signed in may do on the lock screen (the lockallow setting) */
 static void lock_rights(struct page *p)
 {
-    static const char *const keys[] = {"control", "network", "connect", "dark",    "night",  "focus",
-                                       "display", "sound",   "media",   "widgets", "layout", "power"};
+    static const char *const keys[] = {"control", "network", "connect", "dark",   "night", "focus",
+                                       "display", "sound",   "media",   "layout", "power"};
     static const char *const titles[] = {"Control Center",
                                          "    Network",
                                          "    Connectivity",
@@ -1915,7 +1946,6 @@ static void lock_rights(struct page *p)
                                          "    Display",
                                          "    Sound",
                                          "    Now Playing",
-                                         "Edit the lock screen widgets",
                                          "Switch the keyboard layout",
                                          "Sleep, Restart and Shut Down"};
     char allow[192];
@@ -1957,6 +1987,10 @@ static void pane_lock(struct page *p)
     if (field(p, "Message", "Shown under the clock; Enter saves it", &s->lock_message,
               "If found, please call…", 260))
         apply("lockmessage", s->lock_message.buf);
+    if (button(p, "Widgets", "Move, resize, add and remove them as on the desktop", "Edit Widgets...")) {
+        p->ui->win = NULL;
+        gui_lock_edit();
+    }
 #endif
     end(p, NULL);
 #ifdef __x86_64__

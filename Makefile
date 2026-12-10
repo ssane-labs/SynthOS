@@ -614,7 +614,7 @@ windows: $(IMAGE) $(OUT)/esp.img $(SETUP_EXE)
 	@echo "  SETUP   $(BUILD)/SynthOS-Setup$(SUFFIX).exe"
 	@cd $(WIN_DIR) && python3 -I $(CURDIR)/tools/mkwinsetup.py pack $(CURDIR)/$(SETUP_EXE) \
 	    $(CURDIR)/$(BUILD)/SynthOS-Setup$(SUFFIX).exe $(CURDIR)/$(SETUP_WALL) install.ps1=install.ps1 \
-	    uninstall.ps1=uninstall.ps1 system.img=system.img $$(cd EFI && for f in *; do printf 'EFI/%s=EFI/%s ' "$$f" "$$f"; done)
+	    probe.ps1=probe.ps1 uninstall.ps1=uninstall.ps1 system.img=system.img $$(cd EFI && for f in *; do printf 'EFI/%s=EFI/%s ' "$$f" "$$f"; done)
 	@echo "  ready   $(BUILD)/SynthOS-Setup$(SUFFIX).exe ($$(( $$(stat -c %s $(BUILD)/SynthOS-Setup$(SUFFIX).exe) >> 20 )) MB)"
 
 # SynthOS Setup.exe: the Windows app that installs (or removes) SynthOS next to Windows. The program is the same for

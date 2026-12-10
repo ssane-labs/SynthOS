@@ -433,9 +433,11 @@ __attribute__((section(".text.apps"), noinline)) static void endless_loop(void *
         (*n)++;
 }
 
-COMMAND(faulttest, NULL, "system", "faulttest [hang]",
+COMMAND(faulttest, NULL, "system", "faulttest [hang|stop]",
         "check that a crash (or an endless loop) in desktop app code closes only that app")
 {
+    if (argc > 1 && !strcmp(argv[1], "stop"))
+        panic("faulttest stop: the stop page was asked for");
     if (argc > 1 && !strcmp(argv[1], "hang")) {
         volatile uint32_t spins = 0;
         uint64_t t0 = hal_ticks_ms();

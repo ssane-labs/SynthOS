@@ -333,9 +333,11 @@ static int lock_v(int v)
     return v * wm_screen_rect(0).h / 316;
 }
 
-#define GAP (lock_board ? MAX(4, lock_u(3)) : CELL_GAP)
-#define CW (lock_board ? (lock_u(147) - 3 * GAP) / 4 : CELL)
-#define CH (lock_board ? (lock_u(65) - GAP) / 2 : CELL)
+/* the lock screen's cells are a fixed size, a little under the desktop's: its widgets stay small on a large
+   screen instead of growing with it */
+#define GAP (lock_board ? 8 : CELL_GAP)
+#define CW (lock_board ? 56 : CELL)
+#define CH (lock_board ? 52 : CELL)
 #else
 #define GAP CELL_GAP
 #define CW CELL
@@ -1126,7 +1128,9 @@ static void gallery_paint(struct window *w, struct canvas *c)
 {
     gfx_clear(c, (struct rect){0, 0, c->w, c->h}, 0);
     gfx_text_box(c, (struct rect){24, 12, 300, 26}, &font_title, "Widgets", style.text, ALIGN_LEFT);
-    gfx_text_box(c, (struct rect){24, 36, 420, 18}, &font_small, "Click a widget to add it to the desktop",
+    gfx_text_box(c, (struct rect){24, 36, 420, 18}, &font_small,
+                 lock_board ? "Click a widget to add it to the lock screen"
+                            : "Click a widget to add it to the desktop",
                  ALPHA(style.text, 150), ALIGN_LEFT);
     for (int i = 0; i < WK_COUNT; i++) {
         struct rect t = tile_rect(i);
@@ -1234,6 +1238,27 @@ static void gallery_destroy(struct window *w)
 
 static const struct window_ops gallery_ops = {gallery_paint, gallery_event, NULL, gallery_destroy};
 
+#ifdef __x86_64__
+static bool bare_edit; /* the lock screen's editor: the gallery opens only when asked for */
+static void gallery_open(void);
+
+/* editing without the gallery in the way (the lock screen editor); widgets_gallery() brings it */
+void widgets_edit_bare(bool on_)
+{
+    bare_edit = on_;
+    widgets_edit(on_);
+    bare_edit = false;
+}
+
+void widgets_gallery(void)
+{
+    if (!editing)
+        widgets_edit(true);
+    else if (!gallery || !wm_window_alive(gallery))
+        gallery_open();
+}
+#endif
+
 void widgets_edit(bool on_)
 {
     if (on_ == editing || (on_ && !started))
@@ -1242,13 +1267,22 @@ void widgets_edit(bool on_)
     if (on_ && edit_pop.pos <= 0)
         spring_set(&edit_pop, 0);
     edit_pop.target = on_ ? 1024 : 0;
-    wm_peek_desktop(on_);
+    wm_peek_desktop(on_ && !lock_board);
     if (!on_) {
         if (gallery && wm_window_alive(gallery))
             wm_destroy(gallery);
         gallery = NULL;
         return;
     }
+#ifdef __x86_64__
+    if (bare_edit)
+        return;
+    gallery_open();
+}
+
+static void gallery_open(void)
+{
+#endif
     struct rect s = wm_screen_rect(0);
     gallery_hover = -1;
     wm_close_popups();

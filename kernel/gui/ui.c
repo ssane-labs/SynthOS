@@ -1275,6 +1275,7 @@ struct dialog {
     uint64_t deadline; /* ui_alert_timed: when timeout_pick is chosen by itself */
     int timeout_pick, shown_secs;
     char *lead;
+    const char *phrase; /* "Going back in", "Closing in" */
 };
 
 #define DIALOG_W 300
@@ -1290,7 +1291,8 @@ static void dialog_frame(struct ui *ui, void *data)
         int secs = now >= d->deadline ? 0 : (int)((d->deadline - now + 999) / 1000);
         if (secs != d->shown_secs) {
             d->shown_secs = secs;
-            ksnprintf(d->text, sizeof(d->text), "%s\n\nGoing back in %d second%s.", d->lead, secs, secs == 1 ? "" : "s");
+            ksnprintf(d->text, sizeof(d->text), "%s\n\n%s %d second%s.", d->lead, d->phrase, secs,
+                      secs == 1 ? "" : "s");
             wm_invalidate(ui->win);
         }
         expired = !secs && ui->e && ui->e->type == EV_TIMER;
@@ -1429,11 +1431,12 @@ bool ui_alert(struct window *owner, const char *title, const char *text, enum ic
 }
 
 /* an alert that picks timeout_pick by itself after the given seconds, counting down under its text */
-bool ui_alert_timed(struct window *owner, const char *title, const char *text, enum icon_id icon,
-                    const char *const *buttons, int count, ui_pick_fn pick, int seconds, int timeout_pick)
+bool ui_alert_countdown(struct window *owner, const char *title, const char *text, enum icon_id icon,
+                        const char *const *buttons, int count, ui_pick_fn pick, int seconds, int timeout_pick,
+                        const char *phrase)
 {
     char full[512];
-    ksnprintf(full, sizeof(full), "%s\n\nGoing back in %d seconds.", text, seconds);
+    ksnprintf(full, sizeof(full), "%s\n\n%s %d seconds.", text, phrase, seconds);
     char *lead = kstrdup(text);
     if (!lead || !ui_alert(owner, title, full, icon, buttons, count, pick)) {
         kfree(lead);
@@ -1446,11 +1449,19 @@ bool ui_alert_timed(struct window *owner, const char *title, const char *text, e
         return true;
     }
     d->lead = lead;
+    d->phrase = phrase;
     d->deadline = hal_ticks_ms() + (uint64_t)seconds * 1000;
     d->shown_secs = seconds;
     d->timeout_pick = timeout_pick;
     wm_set_timer(w, 250);
     return true;
+}
+
+bool ui_alert_timed(struct window *owner, const char *title, const char *text, enum icon_id icon,
+                    const char *const *buttons, int count, ui_pick_fn pick, int seconds, int timeout_pick)
+{
+    return ui_alert_countdown(owner, title, text, icon, buttons, count, pick, seconds, timeout_pick,
+                              "Going back in");
 }
 
 void ui_confirm(struct window *owner, const char *title, const char *text, ui_prompt_fn done)

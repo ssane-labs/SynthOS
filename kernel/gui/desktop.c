@@ -1,9 +1,5 @@
-#include <synth/versions.h>
-#include <synth/power.h>
-#include <synth/module.h>
-#include <synth/log.h>
-#include <synth/config.h>
 #include <synth/command.h>
+#include <synth/config.h>
 #include <synth/console.h>
 #include <synth/error.h>
 #include <synth/exec.h>
@@ -13,17 +9,22 @@
 #include <synth/input.h>
 #include <synth/keys.h>
 #include <synth/lnk.h>
+#include <synth/log.h>
+#include <synth/module.h>
+#include <synth/net.h>
 #include <synth/path.h>
 #include <synth/picture.h>
-#include <synth/store.h>
+#include <synth/power.h>
 #include <synth/recovery.h>
-#include <synth/shell.h>
 #include <synth/rules.h>
+#include <synth/shell.h>
+#include <synth/store.h>
 #include <synth/string.h>
-#include <synth/timeline.h>
 #include <synth/theme.h>
 #include <synth/time.h>
+#include <synth/timeline.h>
 #include <synth/users.h>
+#include <synth/versions.h>
 #include <synth/vfs.h>
 #include <synth/winpath.h>
 #include <synth/winshell.h>
@@ -55,6 +56,9 @@ static bool autostart = true;
 static int last_minute = -1;
 static uint64_t last_scan;
 static bool autostart_pending, restore_pending;
+#ifdef __x86_64__
+static void board_sync(void);
+#endif
 
 struct desktop_icon {
     char label[64];
@@ -427,7 +431,16 @@ void gui_file_label(const char *path, char *out, size_t cap)
         out[strlen(out) - 4] = 0;
 }
 
-void gui_make_app_shortcut(const char *name)
+static int cell_w(void);
+static struct rect icon_area(void);
+static int icon_cols(void);
+static int icon_rows(void);
+static bool nearest_slot(const struct desktop_icon *list, int n, int col, int row, int except, int *oc,
+                         int *orow);
+static void layout_save(void);
+
+/* An app dragged off the Dock: its shortcut lands in the cell under the pointer (or the nearest free one). */
+void gui_make_app_shortcut_at(const char *name, int x, int y)
 {
     char dir[PATH_MAX_LEN], file[96], path[PATH_MAX_LEN];
     desktop_dir(dir, sizeof(dir));
@@ -437,6 +450,28 @@ void gui_make_app_shortcut(const char *name)
     if (!vfs_exists(path))
         vfs_write_all(path, name, strlen(name));
     scan_desktop();
+    if (x < 0)
+        return;
+    for (int i = 0; i < icon_count; i++) {
+        if (strcmp(icons[i].path, path))
+            continue;
+        struct rect a = icon_area();
+        int col = CLAMP((a.x + a.w - x) / cell_w(), 0, icon_cols() - 1),
+            row = CLAMP((y - a.y) / CELL_H, 0, icon_rows() - 1);
+        int c, r;
+        if (nearest_slot(icons, icon_count, col, row, i, &c, &r)) {
+            icons[i].col = c;
+            icons[i].row = r;
+            layout_save();
+            wm_damage_z(wm_screen_rect(0), Z_DESKTOP);
+        }
+        return;
+    }
+}
+
+void gui_make_app_shortcut(const char *name)
+{
+    gui_make_app_shortcut_at(name, -1, -1);
 }
 
 /* Like Finder's "Show these items on the desktop": the system disk and the other drives can each be hidden. */
@@ -534,10 +569,18 @@ static int icon_rows(void)
     return MAX(1, icon_area().h / CELL_H);
 }
 
+/* the columns share the whole width, so the last one reaches the left edge (a narrow strip was left there) */
+static int cell_w(void)
+{
+    return icon_area().w / icon_cols();
+}
+
 static struct rect slot_rect(int col, int row)
 {
     struct rect a = icon_area();
-    return (struct rect){a.x + a.w - (col + 1) * CELL_W, a.y + row * CELL_H, CELL_W, CELL_H - 6};
+    int cw = cell_w();
+    return (struct rect){a.x + a.w - (col + 1) * cw + (cw - CELL_W) / 2, a.y + row * CELL_H, CELL_W,
+                         CELL_H - 6};
 }
 
 static struct rect icon_cell(int i)
@@ -729,6 +772,10 @@ void desktop_paint(struct canvas *c, int screen, struct rect area)
     }
     if (screen != 0)
         return;
+#ifdef __x86_64__
+    if (desktop_board_shown()) /* the board covers them */
+        return;
+#endif
     widgets_paint(c, area);
     int dx = 0, dy = 0, tc = 0, tr = 0;
     bool moving = drag_icon >= 0 && icon_dragging;
@@ -843,7 +890,7 @@ static void drop_target(int *tc, int *tr)
 {
     struct rect a = icon_area(), cell = icon_cell(drag_icon);
     int x = cell.x + mouse_x - drag_x + CELL_W / 2, y = cell.y + mouse_y - drag_y + CELL_H / 2;
-    int col = (a.x + a.w - x) / CELL_W, row = (y - a.y) / CELL_H;
+    int col = (a.x + a.w - x) / cell_w(), row = (y - a.y) / CELL_H;
     *tc = CLAMP(col, 0, icon_cols() - 1) - icons[drag_icon].col;
     *tr = CLAMP(row, 0, icon_rows() - 1) - icons[drag_icon].row;
 }
@@ -1022,6 +1069,9 @@ void desktop_mouse(int x, int y, unsigned button, bool down, int clicks)
     if (hit >= 0 && !icons[hit].selected)
         select_only(hit);
     if (hit >= 0 && button == BUTTON_LEFT && clicks >= 2) {
+#ifdef __x86_64__
+        wm_launch_from(icon_cell(hit));
+#endif
         gui_open_file(icons[hit].path);
     } else if (hit >= 0 && button == BUTTON_LEFT) {
         drag_icon = hit;
@@ -1798,6 +1848,14 @@ static void snap_key(struct window *f, int base)
 {
     if (!f)
         return;
+#ifdef __x86_64__
+    /* with Shift, Left and Right send the window to the display on that side, as in Windows */
+    if ((hal_key_modifiers() & KEY_MOD_SHIFT) && (base == KEY_LEFT || base == KEY_RIGHT) &&
+        wm_screen_count() > 1) {
+        wm_move_to_next_screen(f, base == KEY_RIGHT ? 1 : -1);
+        return;
+    }
+#endif
     enum snap_zone z = wm_snapped(f);
     switch (base) {
     case KEY_LEFT: wm_snap(f, z == SNAP_RIGHT ? SNAP_RESTORE : z == SNAP_TOP_RIGHT ? SNAP_TOP_LEFT
@@ -2480,6 +2538,13 @@ static void pump_turn(void *arg)
         busy = true;
     }
     uint64_t now = hal_ticks_ms();
+    /* the network keeps going while nothing waits for it: DHCP retries, ARP answers, a lease renewed, TCP
+       acknowledged and retransmitted for downloads running in the background */
+    static uint64_t net_at;
+    if (now - net_at >= 20) {
+        net_at = now;
+        net_poll();
+    }
     if (busy)
         last_input = now;
     else if (lock_minutes && now - last_input > (uint64_t)lock_minutes * 60000 && !gui_locked() &&
@@ -2541,6 +2606,9 @@ static void pump_turn(void *arg)
 #endif
         return;
     }
+#ifdef __x86_64__
+    board_sync();
+#endif
     if (autostart_pending && session && session->idle && !gui_locked()) {
         autostart_pending = false;
         autostart_run();
@@ -2743,6 +2811,50 @@ int gui_run(struct shell *sh)
         hal_poweroff();
     return 0;
 }
+
+#ifdef __x86_64__
+/* Desktop: Classic (icons and widgets) or Board, a desktop without edges to put notes, drawings, pictures and
+   files on (the board module); it starts once someone is logged in and goes with the session */
+static bool board_mode;
+static const struct board_service *board_svc;
+
+static void board_sync(void)
+{
+    if (!board_mode && !board_svc)
+        return;
+    if (!board_svc && !(board_svc = module_service("board")))
+        return;
+    bool on = board_svc->active();
+    if (board_mode && !on && user_current() && !gui_locked())
+        board_svc->start();
+    else if (!board_mode && on)
+        board_svc->stop();
+}
+
+bool desktop_board_shown(void)
+{
+    return board_svc && board_svc->active();
+}
+
+static void get_desktopmode(char *buf, size_t cap)
+{
+    str_copy(buf, board_mode ? "board" : "classic", cap);
+}
+
+static int set_desktopmode(struct shell *sh, const char *value)
+{
+    UNUSED(sh);
+    if (strcmp(value, "board") && strcmp(value, "classic"))
+        return E_INVAL;
+    board_mode = !strcmp(value, "board");
+    return 0;
+}
+
+static const struct setting s_desktopmode = {"desktopmode", "classic|board",
+                                             "the desktop: icons and widgets, or an endless board",
+                                             get_desktopmode, set_desktopmode};
+SETTING(s_desktopmode);
+#endif
 
 static void get_wallpaper(char *buf, size_t cap)
 {

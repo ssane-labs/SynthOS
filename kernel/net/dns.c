@@ -286,11 +286,16 @@ int net_resolve_poll(struct dns_query *q, uint32_t *ip, int timeout_ms)
             }
         }
     }
-    if (err == E_AGAIN && net_now() - q->sent >= (uint64_t)(timeout_ms / 3 + 1)) {
-        if (++q->attempt >= 3) {
+    if (err == E_AGAIN && net_now() - q->sent >= (uint64_t)(timeout_ms / 4 + 1)) {
+        if (++q->attempt >= 4) {
             err = E_TIMEDOUT;
         } else {
             net_sendto(q->sock, q->query, q->length, q->server, 53);
+            /* the router's resolver did not answer: public ones are asked as well (not through a VPN) */
+            if (!dns_override && q->qtype == 1) {
+                net_sendto(q->sock, q->query, q->length, net_ip(1, 1, 1, 1), 53);
+                net_sendto(q->sock, q->query, q->length, net_ip(8, 8, 8, 8), 53);
+            }
             q->sent = net_now();
         }
     }

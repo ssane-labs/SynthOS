@@ -134,6 +134,12 @@ int glass_margin(void);
 int gfx_corner_coverage(struct rect r, int radius, int x, int y);
 
 bool wm_start(const struct framebuffer *fbs, const struct rect *origins, int count);
+void wm_move_to_screen(struct window *w, int screen);
+void wm_move_to_next_screen(struct window *w, int step);
+void wm_set_anchor(struct window *w, struct rect anchor);
+#ifdef __x86_64__
+void wm_launch_from(struct rect r);
+#endif
 bool wm_reconfigure(const struct framebuffer *fbs, const struct rect *origins, int count);
 void gui_displays_changed(void);
 void wm_display_size(const struct framebuffer *fb, int index, int *w, int *h, int *scale, int *turn);
@@ -172,6 +178,13 @@ struct glass_preview {
 extern const struct glass_preview *glass_preview;
 
 /* the Settings previews (module preview.c): a picture of this computer showing what a pane or a setting does */
+/* the infinite desktop (the board module): started and stopped by the desktopmode setting */
+struct board_service {
+    void (*start)(void);
+    void (*stop)(void);
+    bool (*active)(void);
+};
+
 struct settings_preview {
     void (*hero)(struct canvas *c, struct rect r, const char *pane, uint32_t ms);
     bool (*shows)(const char *key);
@@ -347,6 +360,10 @@ void widgets_stop(void);
 void widgets_user_changed(void);
 int widgets_right_reserved(void);
 void widgets_edit(bool on);
+#ifdef __x86_64__
+void widgets_edit_bare(bool on);
+void widgets_gallery(void);
+#endif
 void wm_animate_ghosts(void);
 int wallpaper_download(const char *source, char *saved, size_t cap, char *title, size_t title_cap,
                        void (*progress)(void *ctx, const char *stage, size_t done, size_t total), void *ctx);
@@ -365,6 +382,7 @@ void gui_wallpaper_use(const char *path);
 void gui_draw_file_icon(struct canvas *c, const char *path, struct rect r, int alpha);
 void gui_file_label(const char *path, char *out, size_t cap);
 void gui_make_app_shortcut(const char *name);
+void gui_make_app_shortcut_at(const char *name, int x, int y);
 bool gui_start_program(const char *path, const char *args);
 void chrome_install_run(void);
 void chrome_auto_arm(void);
@@ -476,6 +494,9 @@ struct window *terminal_window(void);
 void terminal_retitle(void);
 
 void gui_lock(void);
+#ifdef __x86_64__
+void gui_lock_edit(void);
+#endif
 void gui_sleep(void);
 void gui_login(void);
 void gui_blurred_wallpaper(struct canvas *out);
@@ -485,6 +506,9 @@ void gui_setup(void);
 bool gui_locked(void);
 void gui_session_login(const char *name);
 const struct canvas *desktop_wallpaper(int screen);
+#ifdef __x86_64__
+bool desktop_board_shown(void);
+#endif
 void desktop_dir(char *out, size_t cap);
 
 /* the Assistant module (assistant_fp), found as the service "assistant" */

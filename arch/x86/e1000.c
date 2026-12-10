@@ -8,7 +8,7 @@
 
 #include "io.h"
 
-#define RX_COUNT 64
+#define RX_COUNT 256
 #define TX_COUNT 32
 #define BUFFER 2048
 #define MAX_NICS 2
@@ -495,6 +495,7 @@ static void found(const struct pci_device *d, void *ctx)
         klog("e1000: registers above 4 GB are out of reach");
         return;
     }
+    pci_power_on(d);
     pci_write(d, 0x04, pci_read(d, 0x04) | 0x06);
     struct e1000 *n = &nics[nic_count];
     n->regs = vmm_map_phys64(base, 0x20000);

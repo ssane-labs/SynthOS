@@ -11,7 +11,7 @@
 #include <synth/tls.h>
 
 #define DEFAULT_MAX (64u << 20)
-#define IDLE_TIMEOUT 20000
+#define IDLE_TIMEOUT 30000
 
 struct conn {
     int sock;
@@ -483,7 +483,7 @@ static int fetch_once(const struct http_request *req, const char *url, struct ht
     uint32_t ip;
     if (req->progress)
         req->progress(req->ctx, "resolving", 0, 0);
-    int err = net_resolve(proxied ? via : u.host, &ip, 5000);
+    int err = net_resolve(proxied ? via : u.host, &ip, 8000);
     if (err)
         return err;
     struct conn c = {net_socket(NET_TCP), NULL};
@@ -491,7 +491,7 @@ static int fetch_once(const struct http_request *req, const char *url, struct ht
         return c.sock;
     if (req->progress)
         req->progress(req->ctx, "connecting", 0, 0);
-    if ((err = net_connect(c.sock, ip, proxied ? via_port : u.port, 10000))) {
+    if ((err = net_connect(c.sock, ip, proxied ? via_port : u.port, 15000))) {
         conn_close(&c);
         return err;
     }

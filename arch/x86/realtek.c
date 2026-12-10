@@ -10,7 +10,7 @@
 
 #define MAX_NICS 2
 #define RX8139_SIZE 8192
-#define RING 64
+#define RING 256
 #define BUFFER 2048
 
 struct rtl8139 {
@@ -297,6 +297,7 @@ static void found(const struct pci_device *d, void *ctx)
                    (d->vendor == 0x1259 && d->device == 0xc107);
     if (!realtek || d->class_code != 0x02)
         return;
+    pci_power_on(d);
     uint16_t io = io_bar(d);
     if (d->vendor == 0x10ec && (d->device == 0x8139 || d->device == 0x8138)) {
         if (small_count == MAX_NICS || !io)

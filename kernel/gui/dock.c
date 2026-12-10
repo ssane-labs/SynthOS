@@ -107,7 +107,7 @@ static enum dock_kind kind;
 /* Sleep: after docksleep seconds untouched the Dock fades to gray (and dims in dark mode) until the pointer comes
    back; the panel itself fades out and only the icons stay. Halo: every icon casts its own color into the glass
    under it. */
-static int sleep_after = 0;
+static int sleep_after = 60;
 static bool halo = false;
 /* More effects of the Dock (Settings -> Desktop & Dock -> Dock Effects): a light on the glass that follows the
    pointer, and how strong the effects are (percent). */
@@ -920,7 +920,7 @@ static bool drag_finish(int x, int y)
         dnd.poof.target = 1024;
         if (dnd.entry[0] != '/' && strcmp(dnd.entry, "Launchpad") && chrome_hit(x, y) == false &&
             !wm_window_at(x, y))
-            gui_make_app_shortcut(dnd.entry);
+            gui_make_app_shortcut_at(dnd.entry, x, y);
     }
     if (landed || (dnd.from_dock && dnd.from_pin >= 0))
         pins_save();
@@ -1587,6 +1587,9 @@ static void pick(struct window *owner, int index)
 static void activate(int i)
 {
     struct item *it = &items[i];
+#ifdef __x86_64__
+    wm_launch_from(it->r);
+#endif
     switch (it->kind) {
     case DI_APP:
         if (wm_app_window_count(it->app) > 0) {

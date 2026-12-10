@@ -261,6 +261,9 @@ void gfx_scale_fast(struct canvas *c, struct rect dst, const struct canvas *src,
 void gfx_scale_smooth(struct canvas *c, struct rect dst, const struct canvas *src, int alpha);
 void gfx_bleed(struct canvas *c);
 void gfx_row_scaled(struct canvas *c, int y, int x0, int x1, const struct canvas *src, int sy, int alpha);
+#ifdef __x86_64__
+void gfx_row_smooth(struct canvas *c, int y, int x0, int x1, const struct canvas *src, int sy, int alpha);
+#endif
 void gfx_image(struct canvas *c, int x, int y, const uint32_t *argb, int w, int h);
 void gfx_icon(struct canvas *c, int x, int y, enum icon_id id, int size);
 void gfx_icon_alpha(struct canvas *c, int x, int y, enum icon_id id, int size, int alpha);
@@ -387,6 +390,7 @@ enum window_flags {
     WIN_FULLSCREEN = 1u << 18,
     WIN_TILED = 1u << 19,
     WIN_OWNCONTROLS = 1u << 20,
+    WIN_DESKTOP = 1u << 21, /* the desktop itself (the infinite board): under every window, on every space */
 };
 
 #define MENU_HEADER (-2)
@@ -644,6 +648,10 @@ bool ui_alert_timed(struct window *owner, const char *title, const char *text, e
                     const char *const *buttons, int count, ui_pick_fn pick, int seconds, int timeout_pick);
 bool ui_alert(struct window *owner, const char *title, const char *text, enum icon_id icon,
               const char *const *buttons, int count, ui_pick_fn pick);
+/* phrase: what happens when the time runs out ("Closing in") */
+bool ui_alert_countdown(struct window *owner, const char *title, const char *text, enum icon_id icon,
+                        const char *const *buttons, int count, ui_pick_fn pick, int seconds, int timeout_pick,
+                        const char *phrase);
 void ui_prompt(struct window *owner, const char *title, const char *label, const char *initial, ui_prompt_fn done);
 void ui_prompt_secret(struct window *owner, const char *title, const char *label, ui_prompt_fn done);
 int ui_wrap_text(struct canvas *c, struct rect r, const struct ui_font *f, const char *s, uint32_t color);

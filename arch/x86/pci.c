@@ -1,6 +1,7 @@
 #include <synth/types.h>
 #include <synth/string.h>
 
+#include <synth/hal.h>
 #include <synth/log.h>
 #include <synth/vmm.h>
 
@@ -51,6 +52,28 @@ void pci_foreach(void (*fn)(const struct pci_device *d, void *ctx), void *ctx)
                 if (f == 0 && !(pci_read(&d, 0x0c) >> 16 & 0x80))
                     break;
             }
+}
+
+/* A device another system left asleep (Windows' fast startup can leave the network card in D3) answers
+   nothing until it is woken: its power state goes back to D0, which takes up to 10 ms. */
+void pci_power_on(const struct pci_device *d)
+{
+    if (!(pci_read(d, 0x04) >> 16 & 0x10))
+        return;
+    uint8_t at = (uint8_t)(pci_read(d, 0x34) & 0xfc);
+    for (int guard = 0; at >= 0x40 && guard < 48; guard++) {
+        uint32_t cap = pci_read(d, at);
+        if ((cap & 0xff) == 0x01) {
+            uint32_t pm = pci_read(d, (uint8_t)(at + 4));
+            if (pm & 3) {
+                klog("pci: %02x:%02x.%u woken from D%u", d->bus, d->dev, d->fn, (unsigned)(pm & 3));
+                pci_write(d, (uint8_t)(at + 4), pm & ~3u);
+                hal_sleep_ms(10);
+            }
+            return;
+        }
+        at = (uint8_t)(cap >> 8 & 0xfc);
+    }
 }
 
 struct range_set {

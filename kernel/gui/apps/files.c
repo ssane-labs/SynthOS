@@ -82,6 +82,16 @@ struct files {
     int scroll;
     int press_x, press_y;
     bool armed, dragging; /* a press on a file that may become a drag to another window */
+    struct disk *disks;   /* Disks: every disk with what is at its top */
+    int disk_count;
+    bool disk_shut[8]; /* the ones folded up */
+};
+
+struct disk {
+    char path[PATH_MAX_LEN];
+    char label[48];
+    struct entry *top;
+    int count;
 };
 
 static char file_clip[PATH_MAX_LEN];
@@ -173,7 +183,7 @@ static const struct app_menu menus[] = {
 static enum icon_id icon_for(const char *dir, const struct entry *e)
 {
     if (is_pc(dir))
-        return !strcmp(e->name, LOCAL_DISK) ? ICON_DISKUTIL : ICON_USB;
+        return !strchr(e->name, '(') ? ICON_DISKUTIL : ICON_USB;
     if (e->type == VN_DIR) {
         if (!strcmp(dir, "/home")) {
             if (!strcmp(e->name, "Desktop"))
@@ -271,6 +281,40 @@ static void filter(struct files *f)
         f->list.selected = -1;
 }
 
+/* folders first, then by name: merged in runs, so a folder of thousands opens at once (moving entries one
+   place at a time took seconds there) */
+static void sort_entries(struct entry *list, int n)
+{
+    struct entry *tmp = n > 1 ? kmalloc(sizeof(struct entry) * (size_t)n) : NULL;
+    if (!tmp) {
+        for (int i = 1; i < n; i++)
+            for (int j = i; j > 0 && compare(&list[j - 1], &list[j]) > 0; j--) {
+                struct entry t = list[j];
+                list[j] = list[j - 1];
+                list[j - 1] = t;
+            }
+        return;
+    }
+    for (int width = 1; width < n; width *= 2) {
+        for (int lo = 0; lo < n; lo += 2 * width) {
+            int mid = MIN(lo + width, n), hi = MIN(lo + 2 * width, n), a = lo, b = mid, k = lo;
+            while (a < mid && b < hi)
+                tmp[k++] = compare(&list[b], &list[a]) < 0 ? list[b++] : list[a++];
+            while (a < mid)
+                tmp[k++] = list[a++];
+            while (b < hi)
+                tmp[k++] = list[b++];
+        }
+        memcpy(list, tmp, sizeof(struct entry) * (size_t)n);
+    }
+    kfree(tmp);
+}
+
+static bool windows_mode(void);
+#ifdef __x86_64__
+static void load_disks(struct files *f);
+#endif
+
 static void load(struct files *f)
 {
     kfree(f->all);
@@ -282,7 +326,7 @@ static void load(struct files *f)
         struct volume volumes[8];
         int n = vfs_volumes(volumes, (int)ARRAY_SIZE(volumes));
         if ((f->all = kzalloc(sizeof(struct entry) * (size_t)(n + 1))) != NULL) {
-            str_copy(f->all[0].name, LOCAL_DISK, sizeof(f->all[0].name));
+            str_copy(f->all[0].name, windows_mode() ? LOCAL_DISK : "SynthOS HD", sizeof(f->all[0].name));
             f->all[0].type = VN_DIR;
             for (int i = 0; i < n; i++) {
                 struct entry *e = &f->all[1 + i];
@@ -314,13 +358,12 @@ static void load(struct files *f)
         }
         vfs_closedir(&d);
     }
-    for (int i = 1; i < f->all_count; i++)
-        for (int j = i; j > 0 && compare(&f->all[j - 1], &f->all[j]) > 0; j--) {
-            struct entry t = f->all[j];
-            f->all[j] = f->all[j - 1];
-            f->all[j - 1] = t;
-        }
+    sort_entries(f->all, f->all_count);
     filter(f);
+#ifdef __x86_64__
+    if (is_pc(f->path) && !windows_mode())
+        load_disks(f);
+#endif
 }
 
 static bool windows_mode(void);
@@ -328,7 +371,7 @@ static bool windows_mode(void);
 static const char *display_name(const char *path)
 {
     if (is_pc(path))
-        return "This PC";
+        return windows_mode() ? "This PC" : "Disks";
     if (!strcmp(path, "/"))
         return windows_mode() ? "Local Disk (C:)" : "SynthOS HD";
     if (!strcmp(path, TRASH) && windows_mode())
@@ -858,7 +901,15 @@ static void icon_label(struct canvas *c, struct rect r, const char *name, bool s
         gfx_text_box(c, (struct rect){r.x + 4, r.y + 15, r.w - 8, 16}, font, line2, ink, ALIGN_CENTER);
 }
 
+#ifdef __x86_64__
+#define THUMBS 96
+#else
 #define THUMBS 24
+#endif
+/* pictures are made a few at a time: the folder shows at once with plain icons, the pictures follow frame by
+ * frame */
+static uint64_t thumb_budget;
+static bool thumbs_pending;
 
 static struct thumb {
     char path[PATH_MAX_LEN];
@@ -877,6 +928,10 @@ static const struct canvas *thumbnail(struct files *f, const struct entry *e)
     for (int i = 0; i < THUMBS; i++)
         if (thumbs[i].size == e->size && !strcmp(thumbs[i].path, path))
             return thumbs[i].failed ? NULL : &thumbs[i].c;
+    if (hal_ticks_ms() - thumb_budget > 12) {
+        thumbs_pending = true;
+        return NULL;
+    }
     struct thumb *t = &thumbs[thumb_next++ % THUMBS];
     canvas_free(&t->c);
     str_copy(t->path, path, sizeof(t->path));
@@ -1045,6 +1100,8 @@ static int icon_grid(struct ui *ui, struct files *f, struct rect area)
         struct canvas inner = *ui->c;
         inner.clip = rect_intersect(ui->c->clip, area);
         bool focused = ui->win == wm_focused();
+        thumb_budget = hal_ticks_ms();
+        thumbs_pending = false;
         for (int i = 0; i < f->count; i++) {
             struct rect cell = grid_cell(f, area, i);
             if (cell.y + cell.h < area.y || cell.y > area.y + area.h)
@@ -1065,9 +1122,135 @@ static int icon_grid(struct ui *ui, struct files *f, struct rect area)
             icon_label(&inner, (struct rect){cell.x + 2, cell.y + 70, cell.w - 4, 34}, f->entries[i].name, sel, focused);
         }
     }
+    if (ui->c && thumbs_pending)
+        wm_set_timer(ui->win, 16);
     ui_scrollbar(ui, (struct rect){area.x + area.w - 10, area.y, 10, area.h}, &f->scroll, content, area.h);
     return result;
 }
+
+#ifdef __x86_64__
+static void free_disks(struct files *f)
+{
+    for (int i = 0; f->disks && i < f->disk_count; i++)
+        kfree(f->disks[i].top);
+    kfree(f->disks);
+    f->disks = NULL;
+    f->disk_count = 0;
+}
+
+/* Disks: each disk with the first things on it, read once when the page opens */
+static void load_disks(struct files *f)
+{
+    free_disks(f);
+    struct volume volumes[7];
+    int n = vfs_volumes(volumes + 1, 6) + 1;
+    str_copy(volumes[0].label, "SynthOS HD", sizeof(volumes[0].label));
+    str_copy(volumes[0].path, "/", sizeof(volumes[0].path));
+    if (!(f->disks = kzalloc(sizeof(struct disk) * (size_t)n)))
+        return;
+    for (int i = 0; i < n; i++) {
+        struct disk *d = &f->disks[f->disk_count++];
+        str_copy(d->path, volumes[i].path, sizeof(d->path));
+        str_copy(d->label, volumes[i].label, sizeof(d->label));
+        struct vdir dir;
+        if (vfs_opendir(d->path, &dir) != 0)
+            continue;
+        struct vfs_dirent ent;
+        int cap = 0;
+        while (vfs_readdir(&dir, &ent) == 0 && d->count < 400) {
+            if (ent.name[0] == '.' || (!i && !strcmp(ent.name, "mnt")))
+                continue;
+            if (d->count == cap) {
+                struct entry *grown =
+                    krealloc(d->top, sizeof(struct entry) * (size_t)(cap = cap ? cap * 2 : 16));
+                if (!grown)
+                    break;
+                d->top = grown;
+            }
+            struct entry *e = &d->top[d->count++];
+            str_copy(e->name, ent.name, sizeof(e->name));
+            e->type = ent.type;
+            e->size = ent.size;
+        }
+        vfs_closedir(&dir);
+        sort_entries(d->top, d->count);
+    }
+}
+
+#define PEEK_W 84
+#define PEEK_H 78
+
+/* All the disks on one page, each unfolded in place: what is at its top shows under it and opens with a
+   click; a disk folds up with its arrow, and its name opens it. */
+static void disks_view(struct ui *ui, struct window *w, struct files *f, struct rect area)
+{
+    const struct gui_event *e = ui->e;
+    int cols = MAX(1, (area.w - 40) / PEEK_W), content = 12;
+    for (int i = 0; i < f->disk_count; i++)
+        content += 56 + (i < 8 && f->disk_shut[i] ? 0 : (f->disks[i].count + cols - 1) / cols * PEEK_H + 8);
+    if (e && e->type == EV_WHEEL && rect_contains(area, e->x, e->y)) {
+        f->scroll += e->wheel * 40;
+        ui->changed = true;
+    }
+    f->scroll = CLAMP(f->scroll, 0, MAX(0, content - area.h));
+    struct canvas inner = ui->c ? *ui->c : (struct canvas){0};
+    if (ui->c)
+        inner.clip = rect_intersect(ui->c->clip, area);
+    int y = area.y + 12 - f->scroll;
+    char open[PATH_MAX_LEN] = "";
+    for (int i = 0; i < f->disk_count; i++) {
+        struct disk *d = &f->disks[i];
+        bool shut = i < 8 && f->disk_shut[i];
+        struct rect head = {area.x + 16, y, area.w - 40, 44};
+        bool hot = ui_hover(ui, head) && rect_contains(area, e ? e->x : -1, e ? e->y : -1);
+        if (ui->c && head.y + head.h > area.y && head.y < area.y + area.h) {
+            gfx_round(&inner, head, 10, ui_hover(ui, head) ? style.hover : style.group);
+            gfx_symbol(&inner, head.x + 10, head.y + 14, shut ? SYM_RIGHT : SYM_DOWN, 16, style.secondary);
+            gfx_icon(&inner, head.x + 34, head.y + 6, i ? ICON_USB : ICON_DISKUTIL, 32);
+            gfx_text_box(&inner, (struct rect){head.x + 76, head.y, head.w - 200, head.h}, &font_bold,
+                         d->label, style.text, ALIGN_LEFT);
+            char info[48];
+            ksnprintf(info, sizeof(info), "%d item%s", d->count, d->count == 1 ? "" : "s");
+            gfx_text_box(&inner, (struct rect){head.x + head.w - 140, head.y, 126, head.h}, &font_small, info,
+                         style.secondary, ALIGN_RIGHT);
+        }
+        if (hot && e->type == EV_MOUSE_DOWN) {
+            ui->consumed = true;
+            if (e->x < head.x + 32 && i < 8) {
+                f->disk_shut[i] = !shut;
+                ui->changed = true;
+            } else if (e->clicks >= 2 || e->x >= head.x + 76) {
+                str_copy(open, d->path, sizeof(open));
+            }
+        }
+        y += 52;
+        if (shut)
+            continue;
+        for (int k = 0; k < d->count; k++) {
+            struct rect cell = {area.x + 20 + (k % cols) * PEEK_W, y + (k / cols) * PEEK_H, PEEK_W, PEEK_H};
+            if (cell.y + cell.h < area.y || cell.y > area.y + area.h)
+                continue;
+            struct entry *en = &d->top[k];
+            if (ui->c) {
+                if (ui_hover(ui, cell))
+                    gfx_round(&inner, rect_inset(cell, 4), 8, style.hover);
+                gfx_icon(&inner, cell.x + (PEEK_W - 40) / 2, cell.y + 6, icon_for(d->path, en), 40);
+                icon_label(&inner, (struct rect){cell.x + 2, cell.y + 48, cell.w - 4, 28}, en->name, false,
+                           false);
+            }
+            if (e && e->type == EV_MOUSE_DOWN && rect_contains(cell, e->x, e->y) &&
+                rect_contains(area, e->x, e->y)) {
+                ui->consumed = true;
+                path_join(d->path, en->name, open, sizeof(open));
+            }
+        }
+        y += (d->count + cols - 1) / cols * PEEK_H + 8;
+    }
+    ui_scrollbar(ui, (struct rect){area.x + area.w - 10, area.y, 10, area.h}, &f->scroll, content, area.h);
+    if (open[0])
+        navigate(w, f, open, true);
+}
+#endif
 
 static void frame(struct ui *ui, void *data)
 {
@@ -1089,7 +1272,20 @@ static void frame(struct ui *ui, void *data)
         sidebar_section(ui, w, f, &y, "This PC", win_pc, ARRAY_SIZE(win_pc));
     } else if (f->sidebar) {
         sidebar_section(ui, w, f, &y, "Favorites", favorites, ARRAY_SIZE(favorites));
+#ifdef __x86_64__
+        ui_sidebar_header(ui, (struct rect){24, y, SIDEBAR_W - 34, 20}, "Locations");
+        y += 22;
+        if (ui_sidebar_item(ui, (struct rect){14, y, SIDEBAR_W - 26, 28}, SYM_GRID, "All Disks",
+                            is_pc(f->path)))
+            navigate(w, f, THIS_PC, true);
+        y += 28;
+        if (ui_sidebar_item(ui, (struct rect){14, y, SIDEBAR_W - 26, 28}, locations[0].sym,
+                            locations[0].label, !strcmp(f->path, "/")))
+            navigate(w, f, "/", true);
+        y += 38;
+#else
         sidebar_section(ui, w, f, &y, "Locations", locations, 1);
+#endif
         y -= 10;
         struct volume volumes[6];
         int volume_count = vfs_volumes(volumes, (int)ARRAY_SIZE(volumes));
@@ -1139,7 +1335,7 @@ static void frame(struct ui *ui, void *data)
             winpath_from_vfs(f->path, shown, sizeof(shown));
         else
             str_copy(shown, f->path, sizeof(shown));
-        const char *name = is_pc(f->path)                  ? "This PC"
+        const char *name = is_pc(f->path)                  ? (f->windows ? "This PC" : "Disks")
                            : !strcmp(f->path, "/")         ? "Computer"
                            : !strcmp(f->path, user_home()) ? "Home"
                            : !strcmp(f->path, TRASH)       ? "Trash"
@@ -1157,6 +1353,12 @@ static void frame(struct ui *ui, void *data)
     }
     struct rect area = {nx, NAV_H, W - nx, H - NAV_H};
     int result;
+#ifdef __x86_64__
+    if (is_pc(f->path) && !f->windows) {
+        disks_view(ui, w, f, area);
+        return;
+    }
+#endif
     if (f->icons) {
         result = icon_grid(ui, f, area);
     } else {
@@ -1287,6 +1489,10 @@ static void as_user(bool on)
 static void event(struct window *w, struct gui_event *e)
 {
     struct files *f = w->data;
+    if (e->type == EV_TIMER) { /* more pictures to make */
+        wm_invalidate(w);
+        return;
+    }
     as_user(true);
     ui_run(w, &f->st, NULL, e, frame, f);
     as_user(false);
@@ -1295,6 +1501,9 @@ static void event(struct window *w, struct gui_event *e)
 static void destroy(struct window *w)
 {
     struct files *f = w->data;
+#ifdef __x86_64__
+    free_disks(f);
+#endif
     kfree(f->all);
     kfree(f->entries);
     kfree(f);

@@ -49,6 +49,7 @@ struct lockscreen {
     struct ui_text pass;
     int user, tries;
     bool login, error, asleep, reveal, unlocked, luma_known;
+    bool editor; /* opened from Settings to arrange its widgets: no password, a Done button */
     int hot, hot_seen, mx, my;
     int scroll, scroll_to;
     uint64_t shake_until, lockout_until, last_input, opened;
@@ -129,7 +130,7 @@ static const struct setting s_allow = {
     "lockallow", "control,widgets,layout,power,<tile>,…",
     "what can be done on the lock screen without signing in: the Control Center "
     "and its tiles (network connect dark night focus display sound media), "
-    "editing its widgets, the keyboard layout, sleep and shut down",
+    "the keyboard layout, sleep and shut down (its widgets are arranged in Settings)",
     get_allow, set_allow};
 SETTING(s_allow);
 
@@ -831,6 +832,37 @@ static void key(struct ui *ui, struct lockscreen *l, int key)
     ui_text_edit(&l->pass, key);
 }
 
+/* ---- the editor: the lock screen opened from Settings to arrange its widgets */
+
+static void editor_done(struct window *w, struct lockscreen *l)
+{
+    widgets_edit(false);
+    l->unlocked = true;
+    wm_crossfade();
+    wm_destroy(w);
+}
+
+static void editor_bar(struct ui *ui, struct lockscreen *l, int W, int H)
+{
+    if (!widgets_editing()) /* the gallery's own Done: back to arranging, not out of the editor */
+        widgets_edit_bare(true);
+    static const char hint[] = "Drag a widget to move it, its corner to resize it";
+    int tw = gfx_text_width(&font_sans, hint), bw = tw + U(24) + 228, bh = 44;
+    struct rect r = {(W - bw) / 2, H - bh - U(22), bw, bh};
+    if (ui->c) {
+        gfx_drop_shadow(ui->c, r, bh / 2, 18, 50, 4);
+        gfx_round(ui->c, r, bh / 2, ALPHA(style.menu, 236));
+        gfx_round_frame(ui->c, r, bh / 2, style.separator);
+        gfx_text_box(ui->c, (struct rect){r.x + U(12), r.y, tw + 4, bh}, &font_sans, hint, style.text,
+                     ALIGN_LEFT);
+    }
+    struct rect add = {r.x + r.w - 220, r.y + 7, 128, bh - 14}, done = {r.x + r.w - 86, r.y + 7, 78, bh - 14};
+    if (ui_button(ui, add, "+ Add Widget"))
+        widgets_gallery();
+    if (ui_button_primary(ui, done, "Done"))
+        editor_done(ui->win, l);
+}
+
 static void middle(struct canvas *c, struct lockscreen *l, int W, int H)
 {
     (void)W;
@@ -846,7 +878,7 @@ static void middle(struct canvas *c, struct lockscreen *l, int W, int H)
     char date[64];
     ksnprintf(date, sizeof(date), "%s, %u %s", day_names[weekday((int)t.year, m, (int)t.day)], t.day,
               month_names[m - 1]);
-    const struct ui_font *fd = font_px(U(10));
+    const struct ui_font *fd = font_px(U(12));
     inked(c, (struct rect){U(272) - 250, y + (256 - ad) * 12 / 256, 500, fd->height + 4}, fd, date, ad,
           ALIGN_CENTER);
     y += fd->height + U(4);
@@ -905,7 +937,7 @@ static void frame(struct ui *ui, void *data)
             int d = l->scroll_to - l->scroll;
             l->scroll += d / 4 ? d / 4 : d;
         }
-        if (!l->login && !widgets_editing() && now - l->last_input > SCREEN_OFF_MS &&
+        if (!l->login && !l->editor && !widgets_editing() && now - l->last_input > SCREEN_OFF_MS &&
             !(media_track() && media_track()->playing)) {
             l->asleep = true;
             wm_set_cursor_visible(false);
@@ -939,27 +971,27 @@ static void frame(struct ui *ui, void *data)
     users_list(ui, l, H, a);
     if (c)
         widgets_paint_lock(c);
-    bar(ui, l, W, H, intro(l, 220));
-    if (!ui->win)
-        return;
-    power_row(ui, l, W, H, intro(l, 260));
-    if (!ui->win)
-        return;
+    if (l->editor) {
+        editor_bar(ui, l, W, H);
+        if (!ui->win)
+            return;
+    } else {
+        bar(ui, l, W, H, intro(l, 220));
+        if (!ui->win)
+            return;
+        power_row(ui, l, W, H, intro(l, 260));
+        if (!ui->win)
+            return;
+    }
     if (e && e->type == EV_MOUSE_MOVE && l->hot_seen != l->hot) {
         l->hot = l->hot_seen;
         wm_invalidate(w);
     }
     if (ui->consumed)
         return;
-    /* the widgets: used and, where allowed, edited as on the desktop (a right click starts) */
+    /* the widgets: used here; arranged only from Settings (Lock Screen > Edit Widgets), where this screen
+       opens as an editor that works as the desktop's: drag to move, a corner to resize, + for more */
     if (e && (e->type == EV_MOUSE_DOWN || e->type == EV_MOUSE_UP)) {
-        bool edit = lock_allows("widgets");
-        if (e->type == EV_MOUSE_DOWN && e->button == BUTTON_RIGHT && edit && !widgets_editing()) {
-            ui->consumed = true;
-            widgets_edit(true);
-            wm_set_timer(w, 16);
-            return;
-        }
         if (widgets_mouse(e->x, e->y, e->button, e->type == EV_MOUSE_DOWN, e->clicks)) {
             ui->consumed = true;
             wm_set_timer(w, 16);
@@ -972,6 +1004,11 @@ static void frame(struct ui *ui, void *data)
     if (k == KEY_NONE)
         return;
     ui->consumed = true;
+    if (l->editor) {
+        if (KEY_BASE(k) == KEY_ESC || k == KEY_ENTER)
+            editor_done(w, l);
+        return;
+    }
     key(ui, l, k);
 }
 
@@ -1050,6 +1087,18 @@ static void show(bool login)
 void gui_lock(void)
 {
     show(false);
+}
+
+/* Settings > Lock Screen > Edit Widgets: the lock screen as an editor, its widgets in edit mode at once */
+void gui_lock_edit(void)
+{
+    show(false);
+    if (!lock_win)
+        return;
+    struct lockscreen *l = lock_win->data;
+    l->editor = true;
+    widgets_edit_bare(true);
+    wm_invalidate(lock_win);
 }
 
 /* Sleep: behind the lock screen, in S3 when the machine can (the whole screen is drawn again on waking);

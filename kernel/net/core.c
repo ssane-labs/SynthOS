@@ -37,6 +37,45 @@ static int loop_head, loop_count;
 static bool polling, net_off;
 static uint8_t rx_frame[NET_FRAME + 64];
 
+#ifdef __x86_64__
+/* The cards' rings hold a few hundred frames, a few milliseconds of a fast download; the desktop may draw for
+   longer than that between two looks at the network. So the timer empties the rings into this queue every
+   2 ms, and nothing a server sent in a burst is dropped and sent again seconds later. */
+#define BACKLOG 1024
+struct backlog_frame {
+    uint16_t length;
+    uint8_t iface;
+    uint8_t data[NET_FRAME + 1];
+};
+static struct backlog_frame *backlog;
+static volatile uint32_t backlog_head, backlog_tail;
+static volatile bool in_driver;
+
+void timer_hook(void (*fn)(void));
+
+static void drain_cards(void)
+{
+    if (in_driver || polling || net_off || !backlog)
+        return;
+    for (int i = 0; i < iface_count; i++) {
+        struct netdev *dev = ifaces[i].dev;
+        if (dev->wireless)
+            continue;
+        while (backlog_head - backlog_tail < BACKLOG) {
+            struct backlog_frame *f = &backlog[backlog_head % BACKLOG];
+            int n = dev->receive(dev, f->data, NET_FRAME);
+            if (n == 0)
+                break;
+            if (n < 0)
+                continue;
+            f->length = (uint16_t)n;
+            f->iface = (uint8_t)i;
+            backlog_head++;
+        }
+    }
+}
+#endif
+
 struct ping_wait {
     uint16_t id, seq;
     bool done;
@@ -131,6 +170,10 @@ void net_register(struct netdev *dev)
         same += ifaces[i].dev->wireless == dev->wireless;
     ksnprintf(dev->name, sizeof(dev->name), dev->wireless ? "wlan%d" : "eth%d", same);
     iface_count++;
+#ifdef __x86_64__
+    if (!dev->wireless && !backlog && (backlog = kmalloc(sizeof(*backlog) * BACKLOG)) != NULL)
+        timer_hook(drain_cards);
+#endif
     klog("net: %s %s %02x:%02x:%02x:%02x:%02x:%02x", dev->name, dev->driver, dev->mac[0], dev->mac[1], dev->mac[2],
          dev->mac[3], dev->mac[4], dev->mac[5]);
 }
@@ -525,10 +568,26 @@ static int poll_frames(void)
         return 0;
     polling = true;
     int frames = 0;
+#ifdef __x86_64__
+    for (int k = 0; backlog_tail != backlog_head && k < 4 * POLL_BUDGET; k++) {
+        struct backlog_frame *f = &backlog[backlog_tail % BACKLOG];
+        frames++;
+        activity++;
+        if (!net_off && f->iface < iface_count)
+            eth_input(&ifaces[f->iface], f->data, f->length);
+        backlog_tail++;
+    }
+#endif
     for (int i = 0; i < iface_count; i++) {
         struct netdev *dev = ifaces[i].dev;
         for (int k = 0; k < POLL_BUDGET; k++) {
+#ifdef __x86_64__
+            in_driver = true;
             int n = dev->receive(dev, rx_frame, sizeof(rx_frame));
+            in_driver = false;
+#else
+            int n = dev->receive(dev, rx_frame, sizeof(rx_frame));
+#endif
             if (n == 0)
                 break;
             frames++;
