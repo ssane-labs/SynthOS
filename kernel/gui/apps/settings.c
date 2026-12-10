@@ -1636,6 +1636,27 @@ static void pick_mode(struct window *owner, int index)
     ui_alert_timed(NULL, "Keep this resolution?", text, ICON_WARNING, buttons, 2, keep_pick, 20, 0);
 }
 
+/* a choice that moves the displays around: it asks to be kept, and without an answer goes back, so a screen
+   that cannot be seen (a Virtual Display with no viewer) never strands the user */
+static void kept_choice(struct page *p, const char *label, const char *desc, const char *key,
+                        const char *const *labels, const char *const *values, int n, int width)
+{
+    char before[48], after[48];
+    if (!p->measure)
+        current(key, before, sizeof(before));
+    choice(p, label, desc, key, labels, values, n, width);
+    if (p->measure)
+        return;
+    current(key, after, sizeof(after));
+    if (!strcmp(before, after))
+        return;
+    str_copy(kept_key, key, sizeof(kept_key));
+    str_copy(kept_value, before, sizeof(kept_value));
+    static const char *const buttons[] = {"Revert", "Confirm"};
+    ui_alert_timed(NULL, "Keep this arrangement?", "Without an answer the displays go back in 20 seconds.",
+                   ICON_WARNING, buttons, 2, keep_pick, 20, 0);
+}
+
 /* one display's part of a setting that lists every display ("uiscale" 150,auto; "rotation" 0,90) */
 static void display_choice(struct page *p, const char *label, const char *key, int index,
                            const char *const *labels, const char *const *values, int n, int width)
@@ -1728,12 +1749,12 @@ static void pane_displays(struct page *p)
     if (hal_screen_count() > 1) {
         static const char *const labels[] = {"Right", "Left", "Above", "Below", "Off"};
         static const char *const values[] = {"right", "left", "above", "below", "off"};
-        choice(p, "Second display", NULL, "arrange", labels, values, 5, 320);
+        kept_choice(p, "Second display", NULL, "arrange", labels, values, 5, 320);
 #ifdef __x86_64__
         static const char *const mains[] = {"Display 1", "Display 2", "Display 3", "Display 4"};
         static const char *const main_values[] = {"1", "2", "3", "4"};
-        choice(p, "Main display", "Dock and menu bar", "maindisplay", mains, main_values,
-               MIN(hal_screen_count(), 4), 320);
+        kept_choice(p, "Main display", "Dock and menu bar", "maindisplay", mains, main_values,
+                    MIN(hal_screen_count(), 4), 320);
 #endif
     }
 #ifdef __x86_64__

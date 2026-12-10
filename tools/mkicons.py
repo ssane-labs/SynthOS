@@ -62,6 +62,7 @@ def rounded_mask(box, radius):
 
 
 BODY = (24, 24, 232, 232)
+GLYPH_SCALE = 0.88
 
 
 def gradient(size, top, bottom):
@@ -665,8 +666,13 @@ class Art:
     def done(self, shadow=60):
         """The finished tile: a soft sheen over the top, the bright glass rim, a faint inner glow, the shadow below."""
         top = blank()
-        top.alpha_composite(self.img)
         x0, y0, x1, y1 = self.box
+        # the picture sits a little inside the tile, with more room around it
+        k = GLYPH_SCALE
+        n = int(round(S * k))
+        art = self.img.resize((n, n), Image.LANCZOS)
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        top.alpha_composite(art, (int(round(cx - cx * k)), int(round(cy - cy * k))))
         top.alpha_composite(paint_of(((255, 255, 255, 42), (255, 255, 255, 0)), mask_of(rr4((0, 0, 256, y0 + (y1 - y0) * 0.5), 0))))
         inner = ImageChops.subtract(self.mask, self.mask.filter(ImageFilter.MinFilter(17))).filter(ImageFilter.GaussianBlur(4))
         top.alpha_composite(colored(inner, (255, 255, 255, 24)))

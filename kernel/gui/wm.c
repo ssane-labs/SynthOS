@@ -38,6 +38,10 @@ static struct rect compose_area;
 static struct window *bottom, *top, *focus;
 static bool rendering;
 static const struct gui_app *launching_app;
+#ifdef __x86_64__
+static struct rect launch_from; /* what was clicked to open the next window (wm_launch_from) */
+static uint64_t launch_at;
+#endif
 
 int mouse_x, mouse_y;
 static unsigned mouse_buttons;
@@ -537,18 +541,42 @@ struct flush_job {
     struct rect r;
 };
 
+/* n pixels of a row as the screen shows them: the picture with the pointer over it where it is drawn, so a
+   frame copied under the pointer never shows the spot without it for a moment (it flickered while things
+   changed) */
+static void put_row(struct screen *s, int x, int y, const uint32_t *src, int n)
+{
+    struct rect c = hw_drawn;
+    const uint32_t *sprite = cursor_px[cursor_kind];
+    int a = MAX(x, c.x), b = MIN(x + n, c.x + c.w);
+    if (!sprite || y < c.y || y >= c.y + c.h || a >= b) {
+        fb_row(s, x, y, src, n);
+        return;
+    }
+    uint32_t mid[CURSOR_SIZE];
+    for (int i = a; i < b; i++) {
+        uint32_t p = src[i - x], k = sprite[(y - c.y) * CURSOR_SIZE + i - c.x];
+        mid[i - a] = k >> 24 ? color_mix(p, k, (int)(k >> 24)) : p;
+    }
+    if (a > x)
+        fb_row(s, x, y, src, a - x);
+    fb_row(s, a, y, mid, b - a);
+    if (x + n > b)
+        fb_row(s, b, y, src + (b - x), x + n - b);
+}
+
 static void flush_rows(void *ctx, int from, int to)
 {
     const struct flush_job *j = ctx;
     uint32_t buf[256];
     for (int y = j->r.y + from; y < j->r.y + to; y++) {
         if (!zoomed(j->s)) {
-            fb_row(j->s, j->r.x, y, j->s->back.px + y * j->s->back.stride + j->r.x, j->r.w);
+            put_row(j->s, j->r.x, y, j->s->back.px + y * j->s->back.stride + j->r.x, j->r.w);
             continue;
         }
         for (int x = j->r.x; x < j->r.x + j->r.w; x += 256) {
             int n = MIN(256, j->r.x + j->r.w - x);
-            fb_row(j->s, x, y, source_row(j->s, x, y, n, buf), n);
+            put_row(j->s, x, y, source_row(j->s, x, y, n, buf), n);
         }
     }
 }
@@ -560,9 +588,6 @@ static void flush(struct screen *s, struct rect r)
         return;
     struct flush_job j = {s, r};
     hal_parallel(flush_rows, &j, r.h, MAX(4, 16384 / r.w));
-    struct rect c = rect_intersect(r, hw_drawn);
-    if (!rect_empty(c))
-        fb_compose(s, c);
     fb_present(s, r);
 }
 
@@ -712,10 +737,11 @@ struct rect wm_client_rect(const struct window *w)
     return (struct rect){w->frame.x, w->frame.y + TITLE_HEIGHT, w->frame.w, w->frame.h - TITLE_HEIGHT};
 }
 
-/* Windows have no shadow; only menus and other floating panels keep a small one. */
+/* Windows and menus have no shadow (the glass's edge sets them apart); only other floating panels keep a
+   small one. */
 static bool shadowed(const struct window *w)
 {
-    return !(w->flags & WIN_NOSHADOW) && floating(w);
+    return !(w->flags & (WIN_NOSHADOW | WIN_POPUP)) && floating(w);
 }
 
 static struct rect outer_rect(const struct window *w)
@@ -1034,6 +1060,10 @@ static struct ghost *ghost_new(enum anim_kind kind, struct window *w)
     g->margin = kind == ANIM_MINIMIZE || kind == ANIM_RESTORE ? 0 : ghost_margin(w);
     g->ms = ghost_ms(kind, w->flags);
     g->anchor = w->anchor;
+#ifdef __x86_64__
+    if (!rect_empty(w->anchor) && !(w->flags & WIN_POPUP)) /* a window pouring out of an icon takes longer */
+        g->ms = (kind == ANIM_OPEN ? 380 : 260) * 100 / anim_speed;
+#endif
     g->start = hal_ticks_ms();
     /* the first frame may reach the screen before the next tick measures it: damage covers it from the start */
     int m = MAX(g->margin, glass_margin());
@@ -1047,6 +1077,8 @@ static void ghost_free(struct ghost *g)
 {
     if (g->win && wm_window_alive(g->win)) {
         g->win->anim_hold = false;
+        if (!(g->win->flags & WIN_POPUP)) /* it closes the usual way, wherever it has been moved */
+            g->win->anchor = (struct rect){0, 0, 0, 0};
         wm_damage_z(outer_rect(g->win), g->win->z);
     }
     wm_damage_z(g->drawn, Z_CURSOR);
@@ -1156,10 +1188,43 @@ static void genie_edges(const struct ghost *g, int t, int *top, int *bottom)
    and the far ones spread first, and closing draws it back in. */
 static bool genie_popup(const struct ghost *g)
 {
+#ifdef __x86_64__ /* drawn smoothly, a menu from the menu bar pours out of its title too */
+    return (g->kind == ANIM_OPEN || g->kind == ANIM_CLOSE) && !rect_empty(g->anchor) &&
+           !(g->flags & (WIN_OVERLAY | WIN_PASSIVE));
+#else
     return (g->kind == ANIM_OPEN || g->kind == ANIM_CLOSE) && !rect_empty(g->anchor) &&
            (g->flags & WIN_POPUP) && !(g->flags & (WIN_OVERLAY | WIN_PASSIVE)) && !from_bar(g);
+#endif
 }
 
+#ifdef __x86_64__
+/* The genie drawn in 1/256 of a pixel: each row's ends and the row it takes from the picture are fractional,
+   so the curve has no steps and the last frame is the menu itself, pixel for pixel. The near end is as wide
+   as the title or button it comes from. */
+static void draw_popup_genie(struct canvas *c, struct ghost *g, int t)
+{
+    struct rect f = g->frame, a = g->anchor;
+    int m = g->margin;
+    f = (struct rect){f.x - m, f.y - m, f.w + 2 * m, f.h + 2 * m};
+    int e = g->kind == ANIM_OPEN ? ease_out(t) : 1024 - ease_in_out(t);
+    bool down = a.y + a.h / 2 <= f.y + f.h / 2;
+    int near = down ? a.y + a.h : a.y, reach = ease_out(MIN(1024, e * 3 / 2));
+    int y0 = down ? lerp_i(near, f.y, e) : lerp_i(near, f.y, reach);
+    int y1 = down ? lerp_i(near, f.y + f.h, reach) : lerp_i(near, f.y + f.h, e);
+    int h = MAX(y1 - y0, 1);
+    int alpha = g->kind == ANIM_OPEN ? MIN(255, 60 + e * 255 / 500) : MIN(255, 40 + e * 255 / 600);
+    int ax0 = CLAMP(a.x, f.x, f.x + f.w - 8) * 256, ax1 = CLAMP(a.x + a.w, f.x + 8, f.x + f.w) * 256;
+    int top = MAX(y0, c->clip.y), bottom = MIN(y1, c->clip.y + c->clip.h);
+    for (int y = top; y < bottom; y++) {
+        int v = (down ? y - y0 : y1 - 1 - y) * 1024 / h;
+        int k = ease_in_out(CLAMP(e * 2 - (1024 - v), 0, 1024));
+        int left = ax0 + (int)((int64_t)(f.x * 256 - ax0) * k / 1024);
+        int right = ax1 + (int)((int64_t)((f.x + f.w) * 256 - ax1) * k / 1024);
+        int sy = (int)(((int64_t)(y - y0) * 256 + 128) * g->snap.h / h) - 128;
+        gfx_row_smooth(c, y, left, right, &g->snap, sy, alpha);
+    }
+}
+#else
 static void draw_popup_genie(struct canvas *c, struct ghost *g, int t)
 {
     struct rect f = g->frame, a = g->anchor;
@@ -1182,6 +1247,7 @@ static void draw_popup_genie(struct canvas *c, struct ghost *g, int t)
         gfx_row_scaled(c, y, left, right, &g->snap, MIN(sy, g->snap.h - 1), alpha);
     }
 }
+#endif
 
 static struct rect ghost_bounds(const struct ghost *g)
 {
@@ -1214,9 +1280,16 @@ static void draw_genie(struct canvas *c, struct ghost *g, int t)
     for (int y = y0; y < y1; y++) {
         int u = (y - f.y) * 1024 / span;
         int k = ease_in_out(CLAMP(u + tt * 2 - 1024, 0, 1024));
+#ifdef __x86_64__
+        int left = f.x * 256 + (int)((int64_t)(d.x - f.x) * 256 * k / 1024);
+        int right = (f.x + f.w) * 256 + (int)((int64_t)(d.x + d.w - f.x - f.w) * 256 * k / 1024);
+        int sy = (int)(((int64_t)(y - top) * 256 + 128) * g->snap.h / h) - 128;
+        gfx_row_smooth(c, y, left, right, &g->snap, sy, alpha);
+#else
         int left = lerp_i(f.x, d.x, k), right = lerp_i(f.x + f.w, d.x + d.w, k);
         int sy = (y - top) * g->snap.h / h;
         gfx_row_scaled(c, y, left, right, &g->snap, sy, alpha);
+#endif
     }
 }
 
@@ -1238,6 +1311,7 @@ static void draw_ghosts(struct canvas *c, bool above)
                 continue;
             g->frame = w->frame;
             g->flags = w->flags;
+            g->anchor = w->anchor;
             if (w->glass && style.glass != GLASS_SOLID) {
                 struct glass_look look;
                 glass_look_for(&look, w->flags & WIN_OVERLAY ? GLASS_OVERLAY : w->flags & WIN_POPUP ? GLASS_MENU : GLASS_WINDOW,
@@ -1512,12 +1586,35 @@ struct window *wm_open(const char *title, enum icon_id icon, int cw, int ch, con
     link_top(w);
     restack();
     if (!(flags & WIN_HIDDEN)) {
+#ifdef __x86_64__
+        if (!rect_empty(launch_from) && hal_ticks_ms() - launch_at < 2500 &&
+            !(flags & (WIN_DIALOG | WIN_BARE)))
+            w->anchor = launch_from;
+        launch_from = (struct rect){0, 0, 0, 0};
+#endif
         wm_focus(w);
         hold_window(w, ANIM_OPEN, w->frame);
     }
     damage_window(w);
     chrome_changed();
     return w;
+}
+
+#ifdef __x86_64__
+/* what was clicked to open the next window (a folder on the desktop, an app in the Dock): the window pours
+   out of it like a genie */
+void wm_launch_from(struct rect r)
+{
+    launch_from = r;
+    launch_at = hal_ticks_ms();
+}
+#endif
+
+/* where a popup comes from (a menu title, a button): its genie pours out of there */
+void wm_set_anchor(struct window *w, struct rect anchor)
+{
+    if (w && wm_window_alive(w))
+        w->anchor = anchor;
 }
 
 struct window *wm_popup(int x, int y, int pw, int ph, const struct window_ops *ops, void *data, struct window *owner)
@@ -2632,6 +2729,9 @@ void wm_render(void)
         s->dirty_count = 0;
         uint64_t t0 = hal_ticks_ms();
         gfx_parallel = true;
+        /* the pointer copies what it uncovers from the back buffer: while a frame is half drawn there it
+           would put a square of it on the screen, so its moves wait until the frame is on the screen too */
+        fb_busy = count > 0 || fb_busy;
         for (int k = 0; k < count; k++) {
             compose(i, list[k]);
             stat_pixels += (uint64_t)MAX(list[k].w, 0) * (uint64_t)MAX(list[k].h, 0);
@@ -3688,12 +3788,47 @@ void wm_reflow(void)
     wm_damage_all();
 }
 
+/* where the screens were before a change, so windows (and the pointer) stay on the screen they were on when
+   the screens move: a second display placed to the left must not carry the main display's windows onto it */
+static struct rect old_areas[MAX_SCREENS];
+static int old_count;
+
+static int old_screen_at(int x, int y)
+{
+    for (int i = 0; i < old_count; i++)
+        if (rect_contains(old_areas[i], x, y))
+            return i;
+    return -1;
+}
+
+static void follow_screen(struct window *w, void *ctx)
+{
+    UNUSED(ctx);
+    int i = old_screen_at(w->frame.x + w->frame.w / 2, w->frame.y + MIN(w->frame.h / 2, 10));
+    int to = i >= 0 && i < screen_count ? i : 0;
+    struct rect from = i >= 0 ? old_areas[i] : old_areas[0];
+    int dx = screens[to].area.x - from.x, dy = screens[to].area.y - from.y;
+    if (dx || dy)
+        set_frame(w, (struct rect){w->frame.x + dx, w->frame.y + dy, w->frame.w, w->frame.h});
+}
+
 bool wm_reconfigure(const struct framebuffer *fbs, const struct rect *origins, int count)
 {
     hw_cursor_off();
+    old_count = screen_count;
+    for (int i = 0; i < screen_count; i++)
+        old_areas[i] = screens[i].area;
+    int mouse_on = old_screen_at(mouse_x, mouse_y);
+    struct rect mouse_from = mouse_on >= 0 ? old_areas[mouse_on] : (struct rect){0, 0, 0, 0};
     free_screens();
     if (!setup_screens(fbs, origins, count))
         return false;
+    if (old_count)
+        wm_foreach(follow_screen, NULL);
+    if (mouse_on >= 0) {
+        int to = mouse_on < screen_count ? mouse_on : 0;
+        mouse_x += screens[to].area.x - mouse_from.x, mouse_y += screens[to].area.y - mouse_from.y;
+    }
     clamp_mouse(mouse_x, mouse_y);
     hw_x = mouse_x;
     hw_y = mouse_y;

@@ -1022,6 +1022,9 @@ void desktop_mouse(int x, int y, unsigned button, bool down, int clicks)
     if (hit >= 0 && !icons[hit].selected)
         select_only(hit);
     if (hit >= 0 && button == BUTTON_LEFT && clicks >= 2) {
+#ifdef __x86_64__
+        wm_launch_from(icon_cell(hit));
+#endif
         gui_open_file(icons[hit].path);
     } else if (hit >= 0 && button == BUTTON_LEFT) {
         drag_icon = hit;

@@ -166,6 +166,56 @@ static void paint_mono(struct canvas *c, bool dark)
     }
 }
 
+/* A picture made smaller for the desktop: every pixel is the average of exactly the part of the picture it
+   covers, parts of pixels included, so fine detail (dunes, stars) does not shimmer or step the way picking
+   pixels does. */
+static bool area_scale(struct canvas *c, struct rect dst, const struct canvas *src)
+{
+    int sw = src->w, sh = src->h, dw = dst.w, dh = dst.h;
+    uint32_t *acc = kmalloc(sizeof(uint32_t) * 3 * (size_t)dw);
+    if (!acc)
+        return false;
+    /* source spans in 1/256 of a pixel: column x of dst covers [x * sw / dw, (x + 1) * sw / dw) */
+    int64_t ystep = ((int64_t)sh << 8) / dh, xstep = ((int64_t)sw << 8) / dw;
+    for (int y = 0; y < dh; y++) {
+        int Y = dst.y + y;
+        if (Y < 0 || Y >= c->h)
+            continue;
+        int64_t y0 = y * ystep, y1 = y == dh - 1 ? (int64_t)sh << 8 : (y + 1) * ystep;
+        memset(acc, 0, sizeof(uint32_t) * 3 * (size_t)dw);
+        for (int64_t sy = y0 >> 8; sy < (y1 + 255) >> 8 && sy < sh; sy++) {
+            int wy = (int)(MIN(y1, (sy + 1) << 8) - MAX(y0, sy << 8)); /* this row's share, out of 256 */
+            const uint32_t *row = src->px + sy * src->stride;
+            for (int x = 0; x < dw; x++) {
+                int64_t x0 = x * xstep, x1 = x == dw - 1 ? (int64_t)sw << 8 : (x + 1) * xstep;
+                uint32_t r = 0, g = 0, b = 0;
+                for (int64_t sx = x0 >> 8; sx < (x1 + 255) >> 8 && sx < sw; sx++) {
+                    uint32_t wx = (uint32_t)(MIN(x1, (sx + 1) << 8) - MAX(x0, sx << 8)), p = row[sx];
+                    r += (p >> 16 & 255) * wx;
+                    g += (p >> 8 & 255) * wx;
+                    b += (p & 255) * wx;
+                }
+                uint32_t span = (uint32_t)(x1 - x0);
+                acc[x * 3] += (uint32_t)(((uint64_t)r * 256 / span) * (uint32_t)wy >> 8);
+                acc[x * 3 + 1] += (uint32_t)(((uint64_t)g * 256 / span) * (uint32_t)wy >> 8);
+                acc[x * 3 + 2] += (uint32_t)(((uint64_t)b * 256 / span) * (uint32_t)wy >> 8);
+            }
+        }
+        uint32_t span = (uint32_t)(y1 - y0), *out = c->px + Y * c->stride;
+        for (int x = 0; x < dw; x++) {
+            int X = dst.x + x;
+            if (X < 0 || X >= c->w)
+                continue;
+            uint32_t p = 0xff000000u;
+            for (int k = 0; k < 3; k++)
+                p |= MIN(acc[x * 3 + k] / span, 255u) << (16 - 8 * k);
+            out[X] = p;
+        }
+    }
+    kfree(acc);
+    return true;
+}
+
 static bool paint_image(struct canvas *c, const char *path)
 {
     struct image img;
@@ -183,6 +233,10 @@ static bool paint_image(struct canvas *c, const char *path)
     } else {
         int h = (int)((int64_t)sh * cw / sw);
         dst = (struct rect){0, (ch - h) / 2, cw, h};
+    }
+    if (dst.w <= sw && dst.h <= sh && area_scale(c, dst, &src)) {
+        image_free(&img);
+        return true;
     }
     gfx_scale(c, dst, &src, 255);
     image_free(&img);

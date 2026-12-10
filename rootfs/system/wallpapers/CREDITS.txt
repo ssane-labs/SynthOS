@@ -2,7 +2,7 @@ SynthOS wallpapers
 
 All seven pictures are NASA photographs from the NASA Image and Video Library (images.nasa.gov). Works made by NASA
 are not protected by copyright in the United States and may be used, also commercially, without permission; NASA asks
-to be credited and not to be shown as endorsing a product. They were cropped to 1280x800 for SynthOS.
+to be credited and not to be shown as endorsing a product. They were cropped to 1920x1200 (16:10) for SynthOS.
 
 Sunrise.jpg   "Sunrise, Earth Limb, SW Pacific Ocean", STS-47, 1992 (STS047-54-018). NASA/JSC.
 Earthset.jpg  "A Breathtaking Earthset from Orion", Artemis II, 2026 (art002e021278). NASA.

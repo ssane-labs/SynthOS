@@ -134,6 +134,10 @@ int glass_margin(void);
 int gfx_corner_coverage(struct rect r, int radius, int x, int y);
 
 bool wm_start(const struct framebuffer *fbs, const struct rect *origins, int count);
+void wm_set_anchor(struct window *w, struct rect anchor);
+#ifdef __x86_64__
+void wm_launch_from(struct rect r);
+#endif
 bool wm_reconfigure(const struct framebuffer *fbs, const struct rect *origins, int count);
 void gui_displays_changed(void);
 void wm_display_size(const struct framebuffer *fb, int index, int *w, int *h, int *scale, int *turn);

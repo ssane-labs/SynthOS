@@ -755,6 +755,48 @@ void gfx_row_scaled(struct canvas *c, int y, int x0, int x1, const struct canvas
     }
 }
 
+#ifdef __x86_64__
+static inline uint32_t lerp_px(uint32_t a, uint32_t b, unsigned f)
+{
+    uint32_t rb = ((a & 0xff00ffu) * (256 - f) + (b & 0xff00ffu) * f) >> 8 & 0xff00ffu;
+    uint32_t ag = ((a >> 8 & 0xff00ffu) * (256 - f) + (b >> 8 & 0xff00ffu) * f) & 0xff00ff00u;
+    return rb | ag;
+}
+
+/* One row of a picture stretched between x0 and x1 (in 1/256 of a pixel) from row sy (1/256 of a row):
+   sampled between pixels and rows, its ends covering partial pixels, so a shape that bends (a genie) has
+   smooth edges and no steps, and lands exactly on the picture when the stretch is 1:1. */
+void gfx_row_smooth(struct canvas *c, int y, int x0, int x1, const struct canvas *src, int sy, int alpha)
+{
+    if (y < c->clip.y || y >= c->clip.y + c->clip.h || x1 - x0 < 16 || alpha <= 0 || src->w < 1 || src->h < 1)
+        return;
+    int a0 = MAX(x0 >> 8, c->clip.x), a1 = MIN((x1 + 255) >> 8, c->clip.x + c->clip.w);
+    if (a1 <= a0)
+        return;
+    sy = CLAMP(sy, 0, (src->h - 1) * 256);
+    int r0 = sy >> 8, ty = sy & 255, r1 = MIN(r0 + 1, src->h - 1);
+    const uint32_t *s0 = src->px + r0 * src->stride, *s1 = src->px + r1 * src->stride;
+    int64_t width = x1 - x0, sw = (int64_t)src->w * 256;
+    uint32_t *d = c->px + y * c->stride;
+    for (int x = a0; x < a1; x++) {
+        int lo = MAX(x * 256, x0), hi = MIN(x * 256 + 256, x1);
+        if (hi <= lo)
+            continue;
+        int64_t cx = CLAMP(x * 256 + 128, x0, x1);
+        int fx = (int)((cx - x0) * sw / width) - 128;
+        fx = CLAMP(fx, 0, (src->w - 1) * 256);
+        int ix = fx >> 8, tx = fx & 255, ix1 = MIN(ix + 1, src->w - 1);
+        uint32_t p = lerp_px(lerp_px(s0[ix], s0[ix1], (unsigned)tx), lerp_px(s1[ix], s1[ix1], (unsigned)tx),
+                             (unsigned)ty);
+        unsigned a = (p >> 24) * (unsigned)alpha / 255 * (unsigned)(hi - lo) / 256;
+        if (a >= 255)
+            d[x] = p | 0xff000000u;
+        else if (a)
+            d[x] = over(d[x], p, a);
+    }
+}
+#endif
+
 void gfx_scale_fast(struct canvas *c, struct rect dst, const struct canvas *src, int alpha)
 {
     if (dst.w <= 0 || dst.h <= 0)

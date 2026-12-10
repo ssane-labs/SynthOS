@@ -1587,6 +1587,9 @@ static void pick(struct window *owner, int index)
 static void activate(int i)
 {
     struct item *it = &items[i];
+#ifdef __x86_64__
+    wm_launch_from(it->r);
+#endif
     switch (it->kind) {
     case DI_APP:
         if (wm_app_window_count(it->app) > 0) {

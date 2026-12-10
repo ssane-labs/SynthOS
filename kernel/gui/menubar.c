@@ -618,6 +618,8 @@ static void open_title_menu(int i)
         }
         break;
     }
+    if (open_menu)
+        wm_set_anchor(open_menu, (struct rect){r.x, r.y + 4, r.w, MENUBAR_HEIGHT - 8});
     damage_bars();
 }
 
