@@ -249,6 +249,7 @@ struct pci_device {
 uint32_t pci_read(const struct pci_device *d, uint8_t offset);
 void pci_write(const struct pci_device *d, uint8_t offset, uint32_t value);
 void pci_foreach(void (*fn)(const struct pci_device *d, void *ctx), void *ctx);
+void pci_power_on(const struct pci_device *d);
 void pci_foreach_storage(void (*fn)(const struct pci_device *d, void *ctx), void *ctx);
 bool pci_is_vmd(const struct pci_device *d);
 bool pci_relocate_bar64(const struct pci_device *d, uint8_t offset, uint32_t *out);

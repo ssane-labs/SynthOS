@@ -427,7 +427,16 @@ void gui_file_label(const char *path, char *out, size_t cap)
         out[strlen(out) - 4] = 0;
 }
 
-void gui_make_app_shortcut(const char *name)
+static int cell_w(void);
+static struct rect icon_area(void);
+static int icon_cols(void);
+static int icon_rows(void);
+static bool nearest_slot(const struct desktop_icon *list, int n, int col, int row, int except, int *oc,
+                         int *orow);
+static void layout_save(void);
+
+/* An app dragged off the Dock: its shortcut lands in the cell under the pointer (or the nearest free one). */
+void gui_make_app_shortcut_at(const char *name, int x, int y)
 {
     char dir[PATH_MAX_LEN], file[96], path[PATH_MAX_LEN];
     desktop_dir(dir, sizeof(dir));
@@ -437,6 +446,28 @@ void gui_make_app_shortcut(const char *name)
     if (!vfs_exists(path))
         vfs_write_all(path, name, strlen(name));
     scan_desktop();
+    if (x < 0)
+        return;
+    for (int i = 0; i < icon_count; i++) {
+        if (strcmp(icons[i].path, path))
+            continue;
+        struct rect a = icon_area();
+        int col = CLAMP((a.x + a.w - x) / cell_w(), 0, icon_cols() - 1),
+            row = CLAMP((y - a.y) / CELL_H, 0, icon_rows() - 1);
+        int c, r;
+        if (nearest_slot(icons, icon_count, col, row, i, &c, &r)) {
+            icons[i].col = c;
+            icons[i].row = r;
+            layout_save();
+            wm_damage_z(wm_screen_rect(0), Z_DESKTOP);
+        }
+        return;
+    }
+}
+
+void gui_make_app_shortcut(const char *name)
+{
+    gui_make_app_shortcut_at(name, -1, -1);
 }
 
 /* Like Finder's "Show these items on the desktop": the system disk and the other drives can each be hidden. */
@@ -534,10 +565,18 @@ static int icon_rows(void)
     return MAX(1, icon_area().h / CELL_H);
 }
 
+/* the columns share the whole width, so the last one reaches the left edge (a narrow strip was left there) */
+static int cell_w(void)
+{
+    return icon_area().w / icon_cols();
+}
+
 static struct rect slot_rect(int col, int row)
 {
     struct rect a = icon_area();
-    return (struct rect){a.x + a.w - (col + 1) * CELL_W, a.y + row * CELL_H, CELL_W, CELL_H - 6};
+    int cw = cell_w();
+    return (struct rect){a.x + a.w - (col + 1) * cw + (cw - CELL_W) / 2, a.y + row * CELL_H, CELL_W,
+                         CELL_H - 6};
 }
 
 static struct rect icon_cell(int i)
@@ -843,7 +882,7 @@ static void drop_target(int *tc, int *tr)
 {
     struct rect a = icon_area(), cell = icon_cell(drag_icon);
     int x = cell.x + mouse_x - drag_x + CELL_W / 2, y = cell.y + mouse_y - drag_y + CELL_H / 2;
-    int col = (a.x + a.w - x) / CELL_W, row = (y - a.y) / CELL_H;
+    int col = (a.x + a.w - x) / cell_w(), row = (y - a.y) / CELL_H;
     *tc = CLAMP(col, 0, icon_cols() - 1) - icons[drag_icon].col;
     *tr = CLAMP(row, 0, icon_rows() - 1) - icons[drag_icon].row;
 }

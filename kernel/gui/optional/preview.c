@@ -1106,7 +1106,7 @@ static void setup_page(struct ui *ui, struct rect r, const char *page)
 {
     int y = r.y + 62;
     if (!strcmp(page, "effects")) {
-        heading(ui, r, "Effects", "The glass, the menu bar and the light of the Dock.");
+        heading(ui, r, "Effects", "Glass, menu bar and Dock.");
         static const char *const fx[] = {"Regular", "Clear", "Tinted", "Smoky", "Prism", "Halo"};
         static const char *const fx_values[] = {"regular", "clear", "tinted", "smoky", "prism", "halo"};
         row_choice(ui, r, y, "Glass", "glasseffect", fx, fx_values, 6);
@@ -1120,11 +1120,8 @@ static void setup_page(struct ui *ui, struct rect r, const char *page)
         static const char *const st[] = {"Subtle", "Normal", "Vivid"};
         static const char *const st_values[] = {"subtle", "normal", "vivid"};
         row_choice(ui, r, y + 84 + 3 * 36 + 12, "Dock effects", "dockfx", st, st_values, 3);
-        static const char *const sh[] = {"Squircle", "Rounded", "Circle", "Square", "Leaf"};
-        static const char *const sh_values[] = {"squircle", "rounded", "circle", "square", "leaf"};
-        row_choice(ui, r, y + 84 + 3 * 36 + 52, "Icon shape", "iconshape", sh, sh_values, 5);
     } else if (!strcmp(page, "ai")) {
-        heading(ui, r, "Assistant", "It runs on this computer: nothing you say or type leaves it.");
+        heading(ui, r, "Assistant", "It runs privately on this computer.");
         struct rect g = ui_group(ui, r.x, y, r.w, 3, 36);
         row_switch(ui, g, 0, 3, "Use AI: the assistant and Tab completion", NULL, "ai");
         row_switch(ui, g, 1, 3, "Listen for \"Hey Synth\"", NULL, "aiwake");

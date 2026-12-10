@@ -495,6 +495,7 @@ static void found(const struct pci_device *d, void *ctx)
         klog("e1000: registers above 4 GB are out of reach");
         return;
     }
+    pci_power_on(d);
     pci_write(d, 0x04, pci_read(d, 0x04) | 0x06);
     struct e1000 *n = &nics[nic_count];
     n->regs = vmm_map_phys64(base, 0x20000);

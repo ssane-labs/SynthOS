@@ -369,6 +369,7 @@ void gui_wallpaper_use(const char *path);
 void gui_draw_file_icon(struct canvas *c, const char *path, struct rect r, int alpha);
 void gui_file_label(const char *path, char *out, size_t cap);
 void gui_make_app_shortcut(const char *name);
+void gui_make_app_shortcut_at(const char *name, int x, int y);
 bool gui_start_program(const char *path, const char *args);
 void chrome_install_run(void);
 void chrome_auto_arm(void);

@@ -329,13 +329,13 @@ static void live_page(struct ui *ui, struct setup *s)
     struct rect r = body(ui, s);
     wordmark(ui->c, r.x + r.w / 2, r.y + 20);
     title(ui, (struct rect){r.x, r.y + 100, r.w, 60}, "Welcome to SynthOS " SYNTH_VERSION,
-          "It runs from the USB stick. What would you like to do?");
+          "Running from the USB stick.");
     int cw = (r.w - 20) / 2;
     if (choice_card(ui, (struct rect){r.x, r.y + 180, cw, 210}, ICON_USB, "Try SynthOS",
-                    "Use it straight from the stick. Nothing on this computer changes.", false))
+                    "Nothing on this computer changes.", false))
         finish_live(s, false);
     if (choice_card(ui, (struct rect){r.x + cw + 20, r.y + 180, cw, 210}, ICON_INSTALLER, "Install SynthOS",
-                    "Put it on a disk of this computer, next to Windows or on its own disk.", true))
+                    "Next to Windows or on its own disk.", true))
         finish_live(s, true);
     int key = ui_key(ui);
     if (key == KEY_ESC) {
@@ -349,12 +349,8 @@ static void live_page(struct ui *ui, struct setup *s)
 static void hello_page(struct ui *ui, struct setup *s)
 {
     static const char *const windows_text =
-        "SynthOS is installed next to Windows. When the computer starts, a menu "
-        "lets you pick SynthOS or Windows; Windows and its files stay as they were.";
-    static const char *const text =
-        "SynthOS is installed. Let's make it yours: languages and region, your account, "
-        "the look, the desktop and the Dock, and how the system behaves. Everything can "
-        "be changed later in System Settings.";
+        "Installed next to Windows: pick either one when the computer starts.";
+    static const char *const text = "A few quick choices. All of them can be changed later in Settings.";
     struct rect r = body(ui, s);
     const char *say = WINDOWS(s) ? windows_text : text;
     int say_h = ui_wrap_text(NULL, (struct rect){0, 0, r.w - 40, 0}, &font_sans, say, 0);
@@ -397,7 +393,7 @@ static void order_remove(struct setup *s, int k)
 static void language_page(struct ui *ui, struct setup *s)
 {
     struct rect r = body(ui, s);
-    title(ui, r, "Languages", "The system speaks English; tick the languages you type in.");
+    title(ui, r, "Languages", "Tick the ones you type in.");
     int n = MIN(keymap_count(), 32), cols = 3, y = r.y + 62;
     for (int i = 0; i < n; i++) {
         const char *name;
@@ -413,7 +409,7 @@ static void language_page(struct ui *ui, struct setup *s)
         }
     }
     y += ((n + cols - 1) / cols) * 25 + 10;
-    ui_label(ui, (struct rect){r.x, y, r.w, 16}, "Order: the first language is used at login; click one to put it first.",
+    ui_label(ui, (struct rect){r.x, y, r.w, 16}, "The first is used at login: click one to put it first.",
              &font_small, style.tertiary, ALIGN_LEFT);
     y += 22;
     int x = r.x;
@@ -470,7 +466,7 @@ static void choice_row(struct ui *ui, struct rect r, int y, const char *label, c
 static void region_page(struct ui *ui, struct setup *s)
 {
     struct rect r = body(ui, s);
-    title(ui, r, "Region", "Where you are and how the time is shown.");
+    title(ui, r, "Region", "Time zone and clock.");
     int y = r.y + 70;
     ui_label(ui, (struct rect){r.x, y, r.w, 18}, "Time zone", &font_bold, style.text, ALIGN_LEFT);
     struct rect picker = {r.x, y + 24, r.w, 36};
@@ -543,7 +539,7 @@ static bool account_ok(struct setup *s)
 static void account_page(struct ui *ui, struct setup *s)
 {
     struct rect r = body(ui, s);
-    title(ui, r, "Your account", "You use it to log in and keep your files.");
+    title(ui, r, "Your account", "For logging in and your files.");
     if (ui->c)
         gfx_icon(ui->c, r.x + (r.w - 56) / 2, r.y + 62, ICON_USER, 56);
     int y = r.y + 132, lw = 150, fw = r.w - lw;
@@ -593,35 +589,8 @@ static void account_page(struct ui *ui, struct setup *s)
 static void look_page(struct ui *ui, struct setup *s)
 {
     struct rect r = body(ui, s);
-    title(ui, r, "Choose your look", "It changes behind this card as you pick.");
-    int n = MIN(look_count(), 4), cw = (r.w - (n - 1) * 16) / MAX(n, 1);
-    for (int i = 0; i < n; i++) {
-        const struct gui_look *l = look_get(i);
-        struct rect card = {r.x + i * (cw + 16), r.y + 64, cw, 168};
-        bool on = s->look == i, hot = ui_hover(ui, card);
-        if (ui->c) {
-            struct rect pv = {card.x + 8, card.y + 8, card.w - 16, 92};
-            uint32_t a = l->tint | 0xff000000u, b = l->dark ? RGB(20, 20, 28) : RGB(250, 248, 246);
-            gfx_gradient(ui->c, pv, a, b);
-            gfx_round_frame(ui->c, pv, 10, ALPHA(0, 30));
-            gfx_round(ui->c, (struct rect){pv.x + 12, pv.y + 14, pv.w / 2, 40}, 8, l->dark ? ALPHA(0, 120) : ALPHA(0xffffffffu, 190));
-            gfx_circle(ui->c, pv.x + pv.w - 20, pv.y + pv.h - 18, 8, l->accent | 0xff000000u);
-            gfx_round_frame(ui->c, card, 14, on ? style.accent : hot ? style.tertiary : style.separator);
-            if (on)
-                gfx_round_frame(ui->c, rect_inset(card, -1), 15, style.accent);
-            gfx_text_box(ui->c, (struct rect){card.x, card.y + 106, card.w, 20}, &font_bold, l->title, style.text,
-                         ALIGN_CENTER);
-            ui_wrap_text(ui->c, (struct rect){card.x + 10, card.y + 126, card.w - 20, 36}, &font_small, l->description,
-                         style.secondary);
-        }
-        if (ui->e && ui->e->type == EV_MOUSE_DOWN && hot) {
-            ui->consumed = true;
-            s->look = i;
-            apply("look", l->name);
-            refresh_backdrop(s);
-        }
-    }
-    int y = r.y + 250;
+    title(ui, r, "Appearance", "Light or dark, color and size.");
+    int y = r.y + 64;
     ui_label(ui, (struct rect){r.x, y + 6, 120, 20}, "Appearance", &font_sans, style.text, ALIGN_LEFT);
     static const char *const modes[3] = {"Auto", "Light", "Dark"};
     static const char *const mode_values[3] = {"auto", "light", "dark"};
@@ -635,7 +604,7 @@ static void look_page(struct ui *ui, struct setup *s)
         int cx = r.x + 142 + i * 34, cy = y + 14;
         struct rect hit = {cx - 14, cy - 14, 28, 28};
         if (ui->c) {
-            uint32_t col = i ? accent_colors[i] : (look_get(s->look)->accent | 0xff000000u);
+            uint32_t col = i ? accent_colors[i] : (look_current()->accent | 0xff000000u);
             if (s->accent == i)
                 gfx_ring(ui->c, cx, cy, 13, style.text);
             gfx_circle(ui->c, cx, cy, 10, col);
@@ -652,6 +621,15 @@ static void look_page(struct ui *ui, struct setup *s)
     static const char *const glass[] = {"Liquid Glass", "Frosted", "Solid"};
     static const char *const glass_values[] = {"liquid", "frosted", "solid"};
     choice_row(ui, r, y + 46, "Transparency", "glass", glass, glass_values, 3);
+    static const char *const shapes[] = {"Squircle", "Rounded", "Circle", "Square", "Leaf"};
+    static const char *const shape_values[] = {"squircle", "rounded", "circle", "square", "leaf"};
+    choice_row(ui, r, y + 86, "Icon shape", "iconshape", shapes, shape_values, 5);
+    static const char *const sizes[] = {"Auto", "100%", "125%", "150%", "200%"};
+    static const char *const size_values[] = {"auto", "100", "125", "150", "200"};
+    choice_row(ui, r, y + 126, "Size", "uiscale", sizes, size_values, 5);
+    struct rect g = ui_group(ui, r.x, y + 172, r.w, 2, ROW_H);
+    switch_row(ui, g, 0, 2, "Glow around the active window", "windowhalo");
+    switch_row(ui, g, 1, 2, "Increase contrast", "highcontrast");
     bool back;
     if (nav(ui, s, "Continue", &back))
         go(s, SP_DESKTOP);
@@ -712,7 +690,7 @@ static void widget_toggle(const char *name, bool on)
 static void desktop_page(struct ui *ui, struct setup *s)
 {
     struct rect r = body(ui, s);
-    title(ui, r, "Your desktop", "A wallpaper and the widgets on it.");
+    title(ui, r, "Your desktop", "Wallpaper and widgets.");
     char wall[PATH_MAX_LEN];
     current("wallpaper", wall, sizeof(wall));
     make_thumbs(s);
@@ -758,7 +736,7 @@ static void desktop_page(struct ui *ui, struct setup *s)
 static void dock_page(struct ui *ui, struct setup *s)
 {
     struct rect r = body(ui, s);
-    title(ui, r, "Dock and menu bar", "Where your apps wait and what the menu bar shows.");
+    title(ui, r, "Dock and menu bar", "Your apps and the clock.");
     int y = r.y + 64;
     static const char *const modes[] = {"Always shown", "Hide automatically", "Off"};
     static const char *const mode_values[] = {"show", "autohide", "off"};
@@ -766,7 +744,10 @@ static void dock_page(struct ui *ui, struct setup *s)
     static const char *const sizes[] = {"Small", "Medium", "Large"};
     static const char *const size_values[] = {"small", "medium", "large"};
     choice_row(ui, r, y + 40, "Icon size", "docksize", sizes, size_values, 3);
-    struct rect g = ui_group(ui, r.x, y + 84, r.w, 2, ROW_H);
+    static const char *const naps[] = {"Never", "30 s", "1 min", "5 min"};
+    static const char *const nap_values[] = {"0", "30", "60", "300"};
+    choice_row(ui, r, y + 80, "Sleep when idle", "docksleep", naps, nap_values, 4);
+    struct rect g = ui_group(ui, r.x, y + 124, r.w, 2, ROW_H);
     switch_row(ui, g, 0, 2, "Magnify icons under the pointer", "magnify");
     switch_row(ui, g, 1, 2, "Show seconds in the menu bar clock", "clockseconds");
     bool back;
@@ -789,7 +770,7 @@ static void module_page(struct ui *ui, struct setup *s, const char *name)
 static void system_page(struct ui *ui, struct setup *s)
 {
     struct rect r = body(ui, s);
-    title(ui, r, "How it works", "Shortcuts, comfort and privacy.");
+    title(ui, r, "How it works", "Shortcuts and comfort.");
     int y = r.y + 64;
     static const char *const keys[] = {"Windows + Mac", "Windows", "Mac"};
     static const char *const key_values[] = {"both", "windows", "mac"};
@@ -971,9 +952,8 @@ static void done_page(struct ui *ui, struct setup *s)
               s->autologin ? ", logs in automatically" : "");
     summary_row(ui, list, 2, "Account", line);
     static const char *const modes[3] = {"Auto", "Light", "Dark"};
-    ksnprintf(line, sizeof(line), "%s, %s, accent %s", look_get(s->look)->title, modes[s->appearance],
-              accents[s->accent]);
-    summary_row(ui, list, 3, "Look", line);
+    ksnprintf(line, sizeof(line), "%s, accent %s", modes[s->appearance], accents[s->accent]);
+    summary_row(ui, list, 3, "Appearance", line);
     current("wallpaper", v, sizeof(v));
     const char *wall = v;
     for (int i = 0; i < WALLS; i++)
@@ -989,8 +969,7 @@ static void done_page(struct ui *ui, struct setup *s)
     current("shortcuts", v, sizeof(v));
     summary_row(ui, list, 6, "Shortcuts", !strcmp(v, "both") ? "Windows and Mac" : !strcmp(v, "mac") ? "Mac" : "Windows");
     ui_wrap_text(ui->c, (struct rect){r.x + 30, r.y + 290, r.w - 60, 60}, &font_sans,
-                 "Get more apps in the App Store, change anything in System Settings, and find every app in Launchpad.",
-                 style.secondary);
+                 "Anything can be changed in System Settings.", style.secondary);
     if (s->error[0])
         ui_label(ui, (struct rect){r.x, r.y + 350, r.w, 18}, s->error, &font_sans, style.error, ALIGN_CENTER);
     bool back;

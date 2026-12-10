@@ -1555,6 +1555,10 @@ static void pane_dock(struct page *p)
     static const char *const modes[] = {"Always", "Hide Automatically", "Off"};
     static const char *const mode_values[] = {"show", "autohide", "off"};
     choice(p, "Show the Dock", NULL, "dockmode", modes, mode_values, 3, 240);
+    static const char *const naps[] = {"Never", "30 s", "1 min", "5 min"};
+    static const char *const nap_values[] = {"0", "30", "60", "300"};
+    choice(p, "Sleep when not used", "Only the icons stay, in gray, until the pointer comes", "docksleep",
+           naps, nap_values, 4, 280);
     toggle_setting(p, "Animate opening applications", NULL, "dockbounce");
     toggle_setting(p, "Show indicators for open applications", NULL, "dockdots");
 #ifdef __x86_64__

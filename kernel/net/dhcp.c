@@ -203,7 +203,9 @@ void dhcp_tick(uint64_t now)
         if (l->state == IDLE || now < l->next)
             continue;
         l->attempts++;
-        uint64_t backoff = (uint64_t)MIN(250 << MIN(l->attempts, 7), 30000);
+        /* without an address it keeps asking every few seconds: a cable or router that comes up later is
+           found soon, not half a minute later */
+        uint64_t backoff = (uint64_t)MIN(250 << MIN(l->attempts, 7), l->state == SELECTING ? 4000 : 30000);
         l->next = now + backoff;
         if (l->state == REQUESTING && l->attempts % 3 == 0)
             l->state = SELECTING;
