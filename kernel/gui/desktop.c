@@ -3048,7 +3048,7 @@ int gui_glass_effect(void)
 }
 
 #ifdef __x86_64__
-static bool glass_frame = true; /* a clear line round every glass surface (setting "glassframe") */
+static bool glass_frame = false; /* a clear line round every glass surface (setting "glassframe") */
 
 bool gui_glass_frame(void)
 {

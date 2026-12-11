@@ -1130,6 +1130,11 @@ static struct ghost *ghost_new(enum anim_kind kind, struct window *w)
     g->ms = ghost_ms(kind, w->flags);
     g->anchor = w->anchor;
 #ifdef __x86_64__
+    /* a menu opened where the pointer is (a context menu) pours out of that point like a genie too */
+    if (rect_empty(g->anchor) && (w->flags & WIN_POPUP) && !(w->flags & (WIN_OVERLAY | WIN_PASSIVE)) &&
+        rect_contains((struct rect){w->frame.x - 24, w->frame.y - 24, w->frame.w + 48, w->frame.h + 48},
+                      mouse_x, mouse_y))
+        g->anchor = (struct rect){mouse_x - 6, mouse_y - 6, 12, 12};
     if (!rect_empty(w->anchor) && !(w->flags & WIN_POPUP)) /* a window pouring out of an icon takes longer */
         g->ms = (kind == ANIM_OPEN ? 380 : 260) * 100 / anim_speed;
 #endif
@@ -1380,7 +1385,8 @@ static void draw_ghosts(struct canvas *c, bool above)
                 continue;
             g->frame = w->frame;
             g->flags = w->flags;
-            g->anchor = w->anchor;
+            if (!rect_empty(w->anchor))
+                g->anchor = w->anchor;
             if (w->glass && style.glass != GLASS_SOLID) {
                 struct glass_look look;
                 glass_look_for(&look, w->flags & WIN_OVERLAY ? GLASS_OVERLAY : w->flags & WIN_POPUP ? GLASS_MENU : GLASS_WINDOW,
