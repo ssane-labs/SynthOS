@@ -847,62 +847,6 @@ static bool lg_render(struct glass *g, const struct glass_look *look, struct rec
     return true;
 }
 
-/* a rounded box's distance in 1/16 px (negative inside), about its middle */
-static int lg_box(int px, int py, int hx, int hy, int r)
-{
-    int qx = ABS(px) - hx + r, qy = ABS(py) - hy + r;
-    int ox = MAX(qx, 0), oy = MAX(qy, 0);
-    return (int)isqrt32((uint32_t)(ox * ox + oy * oy)) + MIN(MAX(qx, qy), 0) - r;
-}
-
-static int lg_smooth(int a, int b, int v) /* → LG_ONE */
-{
-    if (v <= a)
-        return 0;
-    if (v >= b)
-        return LG_ONE;
-    int t = (v - a) * LG_ONE / (b - a);
-    return t * t / LG_ONE * (3 * LG_ONE - 2 * t) / LG_ONE;
-}
-
-/* The drop shadow of a button (the shader's, outside the glass): tight and ambient, kept near the glass,
-   below its middle. At rest 0.12 × 0.55 strong, 34 × 0.6 design units soft and 22 × 0.5 down; pressed, all of
-   it. */
-static void lg_shadow(struct canvas *c, struct rect f, int radius, int press)
-{
-    int pc = CLAMP(press, 0, 1000);
-    int unit16 = f.h * 16 / 120;                             /* 1/16 px per design unit */
-    int amount = 120 * (550 + 450 * pc / 1000) / 1000;       /* ×1000 */
-    int soft = 34 * unit16 * (600 + 400 * pc / 1000) / 1000; /* 1/16 px */
-    int off = 22 * unit16 * (500 + 500 * pc / 1000) / 1000;  /* 1/16 px */
-    int m = (soft * 3 / 2 + off * 16 / 10) / 16 + 2;
-    struct rect area = rect_intersect((struct rect){f.x - m, f.y - m, f.w + 2 * m, f.h + 2 * m}, c->clip);
-    int hx = f.w * 8, hy = f.h * 8, r = MIN(radius, MIN(f.w, f.h) / 2) * 16;
-    int cx = f.x * 16 + hx, cy = f.y * 16 + hy;
-    for (int y = area.y; y < area.y + area.h; y++) {
-        uint32_t *row = c->px + y * c->stride;
-        int py = y * 16 + 8 - cy;
-        int fade = lg_smooth(-hy / 10, hy * 9 / 10, py) * 92 / 100 + LG_ONE * 8 / 100;
-        for (int x = area.x; x < area.x + area.w; x++) {
-            int px = x * 16 + 8 - cx;
-            int dist = lg_box(px, py, hx, hy, r);
-            if (dist <= 0)
-                continue;
-            int outside = lg_smooth(-4 * unit16, 14 * unit16, dist);
-            if (!outside)
-                continue;
-            int near = LG_ONE - lg_smooth(-6 * unit16, soft, lg_box(px, py - off, hx, hy, r));
-            int far =
-                LG_ONE - lg_smooth(-10 * unit16, soft * 3 / 2, lg_box(px, py - off * 16 / 10, hx, hy, r));
-            int sh = (int)((int64_t)(near + far) * amount / 1000 * fade / LG_ONE * outside / LG_ONE);
-            sh = MIN(sh, LG_ONE * 85 / 100);
-            if (sh <= 0)
-                continue;
-            int a = LG_ONE - lg_dim[LG_ONE - sh];
-            row[x] = color_mix(row[x], 0xff000000u, a * 255 / LG_ONE);
-        }
-    }
-}
 #endif
 
 static void render(struct glass *g, const struct glass_look *look, struct rect f, uint32_t *dst, int stride)
@@ -1463,9 +1407,10 @@ void glass_control(struct canvas *c, struct rect r, int radius, enum glass_kind 
         rim_only(c, r, &look);
         return;
     }
-#ifdef __x86_64__
-    if (look.lg)
-        lg_shadow(c, r, radius, look.lg_press);
-#endif
     glass_draw_alpha(c, g, &look, 255);
+#ifdef __x86_64__
+    /* no shadow sets a clear button apart from a pale page, so a hairline does */
+    if (look.lg == LG_CLEAR)
+        gfx_round_frame(c, r, radius, style.dark ? ALPHA(0xffffffu, 40) : ALPHA(0, 30));
+#endif
 }

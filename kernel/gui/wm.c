@@ -747,7 +747,8 @@ struct rect wm_client_rect(const struct window *w)
    small one. */
 static bool shadowed(const struct window *w)
 {
-    return !(w->flags & (WIN_NOSHADOW | WIN_POPUP)) && floating(w);
+    (void)w; /* no shadows anywhere */
+    return false;
 }
 
 static struct rect outer_rect(const struct window *w)
@@ -3758,15 +3759,7 @@ static uint32_t *render_cursor(const int *pts, int n)
         }
     for (int y = 0; y < CURSOR_SIZE; y++)
         for (int x = 0; x < CURSOR_SIZE; x++) {
-            unsigned shadow = 0;
-            for (int dy = -1; dy <= 1; dy++)
-                for (int dx = -1; dx <= 1; dx++) {
-                    int sx = x - 1 + dx, sy = y - 2 + dy;
-                    if (sx >= 0 && sy >= 0 && sx < CURSOR_SIZE && sy < CURSOR_SIZE)
-                        shadow += outline[sy * CURSOR_SIZE + sx];
-                }
-            shadow = shadow / 9 * 90 / 255;
-            uint32_t p = shadow ? ALPHA(0, shadow) : 0;
+            uint32_t p = 0; /* no shadow under the pointer, only its outline */
             unsigned o = outline[y * CURSOR_SIZE + x], f = fill[y * CURSOR_SIZE + x];
             if (o) {
                 unsigned a = o + (p >> 24) * (255 - o) / 255;
@@ -3858,9 +3851,6 @@ static bool setup_screens(const struct framebuffer *fbs, const struct rect *orig
 static void hang_draw(struct canvas *c, struct rect card, const char *name, int hot)
 {
     bool dark = style.dark;
-    for (int i = 12; i >= 1; i--) /* a soft shadow: 0 20px 48px, as the kit's surfaces cast */
-        gfx_round(c, (struct rect){card.x - i * 2, card.y - i * 2 + 14, card.w + i * 4, card.h + i * 4},
-                  38 + i * 2, ALPHA(0, dark ? 10 : 5));
     gfx_round(c, card, 38, dark ? RGBA(30, 30, 34, 236) : RGBA(250, 250, 252, 236));
     gfx_round_frame(c, card, 38, dark ? ALPHA(0xffffffffu, 70) : ALPHA(0, 22));
     uint32_t text = dark ? RGB(245, 245, 247) : RGB(28, 28, 30);
