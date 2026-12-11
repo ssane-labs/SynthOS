@@ -286,6 +286,9 @@ void vga_text_mode(void);
 void arch_guard_catch(int vector, uintptr_t pc, uintptr_t address);
 bool arch_guard_tick(uintptr_t pc);
 void arch_guard_escape(void);
+#ifdef __x86_64__
+uintptr_t arch_guard_redirect(uintptr_t pc);
+#endif
 extern volatile uint64_t guard_sas_at;
 void vga_load_font(int codepage);
 struct display *vga_display(void);
