@@ -140,7 +140,9 @@ static void found_pci(const struct pci_device *d, void *ctx)
 #endif
     bool bochs = d->vendor == 0x1234 && d->device == 0x1111;
     bool vbox = d->vendor == 0x80ee && d->device == 0xbeef;
-    if ((!bochs && !vbox) || d->class_code != 0x03 || output_count >= MAX_OUTPUTS)
+    /* QXL (SPICE): its VGA half speaks the same DISPI ports, with the picture at the start of BAR0 */
+    bool qxl = d->vendor == 0x1b36 && d->device == 0x0100 && d->subclass == 0x00;
+    if ((!bochs && !vbox && !qxl) || d->class_code != 0x03 || output_count >= MAX_OUTPUTS)
         return;
     struct output o = {.kind = K_BOCHS, .pci = *d};
     uint32_t bar0 = pci_read(d, 0x10), bar2 = pci_read(d, 0x18);
@@ -164,7 +166,11 @@ static void found_pci(const struct pci_device *d, void *ctx)
         o.vram = 16u << 20;
     o.boot_w = dispi_read(&o, D_XRES);
     o.boot_h = dispi_read(&o, D_YRES);
-    ksnprintf(o.name, sizeof(o.name), "%s %s", vbox ? "VirtualBox" : "QEMU", o.primary ? "VGA" : "display");
+    ksnprintf(o.name, sizeof(o.name), "%s %s",
+              vbox  ? "VirtualBox"
+              : qxl ? "QXL"
+                    : "QEMU",
+              o.primary ? "VGA" : "display");
     add_output(&o);
 }
 #endif
