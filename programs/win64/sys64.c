@@ -308,15 +308,26 @@ static void driver_test(void)
     BOOL stop = ControlService(svc, SERVICE_CONTROL_STOP, &stopped);
     HANDLE again = CreateFileA("\\\\.\\SynthTest", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
     DWORD again_err = GetLastError();
+    typedef struct {
+        USHORT Length, MaximumLength;
+        PWSTR Buffer;
+    } ustr;
+    typedef LONG(NTAPI * nt_driver)(ustr *);
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    nt_driver load = (nt_driver)(void *)GetProcAddress(ntdll, "NtLoadDriver");
+    nt_driver unload = (nt_driver)(void *)GetProcAddress(ntdll, "NtUnloadDriver");
+    WCHAR key[] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\synthdrv";
+    ustr us = {(USHORT)(wcslen(key) * 2), (USHORT)sizeof(key), key};
+    LONG loaded = load ? load(&us) : -1, unloaded = unload ? unload(&us) : -1;
     DeleteService(svc);
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
     printf("driver64 start=%d/%lu state=%lu open=%d reverse=%s/%lu neither=%lu/%lu direct=%s/%lu "
-           "info=%lu/%lu/%lu/%lu len=%lu native=%lx/%lu/%lu bad=%d/%lu stop=%d/%lu reopen=%d/%lu\n",
+           "info=%lu/%lu/%lu/%lu len=%lu native=%lx/%lu/%lu bad=%d/%lu stop=%d/%lu reopen=%d/%lu ntload=%lx/%lx\n",
            started, start_err, st.dwCurrentState, dev != INVALID_HANDLE_VALUE, reversed, got, sum, sum_len, filled,
            fill_len, info[0], info[1], info[3], info[4], info_len, (unsigned long)native_status,
            (unsigned long)iosb[1], native_info[0], bad, bad_err, stop, stopped.dwCurrentState,
-           again != INVALID_HANDLE_VALUE, again_err);
+           again != INVALID_HANDLE_VALUE, again_err, (unsigned long)loaded, (unsigned long)unloaded);
 }
 
 int main(void)

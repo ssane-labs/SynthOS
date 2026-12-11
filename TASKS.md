@@ -633,14 +633,17 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
   CopyFiles, AddReg, AddService, запись в Enum и Control\Class. Установщик драйвера с сайта производителя
   проходит этап «установить INF» и регистрирует службу драйвера. Сам драйвер (.sys) пока не загружается.
 - [x] 42.3. Загрузка драйверов ядра (.sys), первый шаг (kernel/win32/ntkrnl.c, только 64-битное ядро): 64-битная
-  программа, запустившая службу SERVICE_KERNEL_DRIVER через StartService, получает драйвер в своём процессе:
+  программа, запустившая службу SERVICE_KERNEL_DRIVER через StartService, получает драйвер (с 42.4 — в процессе-хозяине):
   DriverEntry с DRIVER_OBJECT как в 64-битной Windows, IoCreateDevice, символьные ссылки, CreateFile(\\.\Имя),
   DeviceIoControl и NtDeviceIoControlFile (BUFFERED, IN/OUT_DIRECT, NEITHER), CloseHandle, ControlService(STOP) →
   DriverUnload; пул, события, MDL, DbgPrint в журнал. Проверено тестовым драйвером (sys64, driver64).
-- [ ] 42.4. Драйверы ядра дальше: общие для всей системы (сейчас драйвер живёт в одном процессе и недоступен
-  32-битным установщикам), NtLoadDriver, системные потоки, Plug and Play (AddDevice, IRP_MJ_PNP), порты и
-  физическая память (MmMapIoSpace сейчас отказывает), KMDF (wdfldr.sys); проверить на настоящих драйверах утилит.
-  Драйверы видеокарт (WDDM, dxgkrnl) — очень далеко.
+- [x] 42.4. Драйверы для всей системы: все драйверы живут в процессе-хозяине C:\Windows\System32\drvhost.exe
+  (запускается с первым драйвером и завершается, когда выгружен последний); любая программа, 32- или 64-битная,
+  запускает драйвер (StartService, NtLoadDriver), открывает его устройства, шлёт DeviceIoControl и останавливает его
+  (ControlService, NtUnloadDriver). Проверено: sys64 (driver64) и wincompat driver.
+- [ ] 42.5. Драйверы ядра дальше: системные потоки, Plug and Play (AddDevice, IRP_MJ_PNP), порты и физическая
+  память (MmMapIoSpace сейчас отказывает), KMDF (wdfldr.sys), фильтры файловой системы; проверить на настоящих
+  драйверах утилит. Драйверы видеокарт (WDDM, dxgkrnl) — очень далеко.
 
 ## 43. Отзыв от 08.12.2026: стекло, Dock с ИИ, экран блокировки, значки, виджеты
 

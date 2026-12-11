@@ -273,11 +273,9 @@ STUB(NtDeviceIoControlFile, 10, 0xc0000002u, 0)
 STUB(NtOpenDirectoryObject, 3, 0xc0000034u, 0)
 STUB(NtQueryDirectoryObject, 7, 0x8000001au, 0)
 #if defined(SYNTH_X32) || defined(SYNTH_W32SIG)
-/* no object-manager links to open and no drivers to load; programs probing for them carry on without */
+/* no object-manager links to open; programs probing for them carry on without (drivers: services.c) */
 STUB(NtOpenSymbolicLinkObject, 3, 0xc0000034u, 0)
 STUB(NtQuerySymbolicLinkObject, 3, 0xc0000008u, 0)
-STUB(NtLoadDriver, 1, 0xc0000061u, 0)
-STUB(NtUnloadDriver, 1, 0xc0000061u, 0)
 STUB0(RtlGetUnloadEventTrace, 0)
 
 /* the unload trace: element size, count and the array; none recorded */
@@ -513,10 +511,7 @@ static const struct w32_export gecko_ntdll[] = {
 #if defined(SYNTH_X32) || defined(SYNTH_W32SIG)
     W32_FN(NtOpenSymbolicLinkObject),
     W32_FN(NtQuerySymbolicLinkObject),
-    W32_FN(NtLoadDriver),
-    W32_FN(NtUnloadDriver),
     W32_AS("ZwOpenSymbolicLinkObject", NtOpenSymbolicLinkObject),
-    W32_AS("ZwLoadDriver", NtLoadDriver),
     W32_FN(RtlGetUnloadEventTrace),
     W32_FN(RtlGetUnloadEventTraceEx),
 #endif

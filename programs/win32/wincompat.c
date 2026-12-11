@@ -380,6 +380,66 @@ static void inf_install(void)
     DeleteFileA("C:\\Windows\\System32\\drivers\\synthtst.sys");
 }
 
+/* a 64-bit kernel driver (synthdrv.sys, built with sys64) started and used by this 32-bit program: the driver runs
+   in the driver host, as on Windows it runs in the kernel */
+#define SYNTH_IOCTL(n, method) CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800 + (n), method, FILE_ANY_ACCESS)
+
+typedef struct {
+    USHORT Length, MaximumLength;
+    PWSTR Buffer;
+} ustr;
+
+static void driver(void)
+{
+    char path[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, path, sizeof(path));
+    while (n && path[n - 1] != '\\')
+        n--;
+    strcpy(path + n, "synthdrv.sys");
+    SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+    SC_HANDLE svc = CreateServiceA(scm, "synthdrv32", "SynthOS test driver", SERVICE_ALL_ACCESS,
+                                   SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, path, NULL, NULL,
+                                   NULL, NULL, NULL);
+    BOOL started = StartServiceA(svc, 0, NULL);
+    DWORD start_err = started ? 0 : GetLastError();
+    HANDLE dev = CreateFileA("\\\\.\\SynthTest", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    char reversed[8] = {0};
+    DWORD got = 0;
+    DeviceIoControl(dev, SYNTH_IOCTL(0, METHOD_BUFFERED), "driver", 6, reversed, sizeof(reversed), &got, NULL);
+    ULONG numbers[2] = {5, 7}, sum = 0;
+    DWORD sum_len = 0;
+    DeviceIoControl(dev, SYNTH_IOCTL(1, METHOD_NEITHER), numbers, sizeof(numbers), &sum, sizeof(sum), &sum_len,
+                    NULL);
+    /* a second handle, through the native name */
+    HANDLE dev2 = CreateFileA("\\\\.\\Global\\SynthTest", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    ULONG info[5] = {0};
+    DWORD info_len = 0;
+    DeviceIoControl(dev2, SYNTH_IOCTL(3, METHOD_BUFFERED), NULL, 0, info, sizeof(info), &info_len, NULL);
+    CloseHandle(dev2);
+    CloseHandle(dev);
+    SERVICE_STATUS st = {0};
+    BOOL stop = ControlService(svc, SERVICE_CONTROL_STOP, &st);
+    /* NtLoadDriver and NtUnloadDriver by the service's key */
+    typedef LONG(NTAPI * nt_driver)(ustr *);
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    nt_driver load = (nt_driver)(void *)GetProcAddress(ntdll, "NtLoadDriver");
+    nt_driver unload = (nt_driver)(void *)GetProcAddress(ntdll, "NtUnloadDriver");
+    WCHAR key[] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\synthdrv32";
+    ustr us = {(USHORT)(wcslen(key) * 2), (USHORT)sizeof(key), key};
+    LONG loaded = load ? load(&us) : -1;
+    HANDLE dev3 = CreateFileA("\\\\.\\SynthTest", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CloseHandle(dev3);
+    LONG unloaded = unload ? unload(&us) : -1, again = unload ? unload(&us) : -1;
+    DeleteService(svc);
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    printf("driver start=%d/%lu open=%d reverse=%s/%lu neither=%lu/%lu global=%d opens=%lu/%lu stop=%d/%lu "
+           "ntload=%lx/%d ntunload=%lx/%lx\n",
+           started, start_err, dev != INVALID_HANDLE_VALUE, reversed, got, sum, sum_len,
+           dev2 != INVALID_HANDLE_VALUE, info[0], info[1], stop, st.dwCurrentState, (unsigned long)loaded,
+           dev3 != INVALID_HANDLE_VALUE, (unsigned long)unloaded, (unsigned long)again);
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "all";
@@ -388,7 +448,7 @@ int main(int argc, char **argv)
         void (*fn)(void);
     } parts[] = {{"exports", exports}, {"processes", processes}, {"timerqueue", timer_queue}, {"actctx", actctx},
                  {"tables", tables},   {"odbc", odbc},           {"scm", services},           {"mbs", mbs},
-                 {"gdiplus", gdiplus}, {"devices", devices}, {"inf", inf_install}};
+                 {"gdiplus", gdiplus}, {"devices", devices}, {"inf", inf_install}, {"driver", driver}};
     for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
         if (!strcmp(what, "all") || !strcmp(what, parts[i].name))
             parts[i].fn();

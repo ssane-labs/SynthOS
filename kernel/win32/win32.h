@@ -719,6 +719,8 @@ bool w32_driver_unload(const char *service);
 HANDLE w32_device_open(const char *name, DWORD access, bool *matched);
 void w32_device_close(struct w32_object *o);
 void w32_drivers_cleanup(void);
+uint32_t w32_driver_host_pid(void);
+uint32_t w32_service_driver(const char *key, bool load); /* services.c: NtLoadDriver, NtUnloadDriver */
 uint32_t w32_device_ioctl_nt(HANDLE h, uint32_t code, void *in, uint32_t in_len, void *out, uint32_t out_len,
                              uint64_t *info, bool *matched);
 BOOL w32_device_ioctl(HANDLE h, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *returned);

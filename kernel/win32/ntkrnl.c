@@ -339,7 +339,7 @@ static uint32_t send_irp(int dev, uint8_t major, const uint64_t params[4], uint6
 
 /* ---- handles to devices: the device's slot + 1 in value, the FILE_OBJECT in max */
 
-HANDLE w32_device_open(const char *name, DWORD access, bool *matched)
+static HANDLE local_open(const char *name, DWORD access, bool *matched)
 {
     *matched = false;
     if (!K || !name)
@@ -417,14 +417,14 @@ HANDLE w32_device_open(const char *name, DWORD access, bool *matched)
 static int device_of_handle(HANDLE h, uint64_t *file)
 {
     struct w32_object *o = w32_handle_get(h);
-    if (!K || !o || o->type != WH_DEVICE || !o->value || o->value > MAX_DEVICES ||
+    if (!K || !o || o->type != WH_DEVICE || o->owner || !o->value || o->value > MAX_DEVICES ||
         !K->devices[o->value - 1].object)
         return -1;
     *file = o->max;
     return (int)o->value - 1;
 }
 
-void w32_device_close(struct w32_object *o)
+static void local_close(struct w32_object *o)
 {
     if (!K || o->type != WH_DEVICE || !o->value || o->value > MAX_DEVICES)
         return;
@@ -446,8 +446,8 @@ void w32_drivers_cleanup(void)
 }
 
 /* DeviceIoControl as the native call has it: the status, and the bytes returned in *info */
-uint32_t w32_device_ioctl_nt(HANDLE h, uint32_t code, void *in, uint32_t in_len, void *out, uint32_t out_len,
-                             uint64_t *info, bool *matched)
+static uint32_t local_ioctl(HANDLE h, uint32_t code, void *in, uint32_t in_len, void *out, uint32_t out_len,
+                            uint64_t *info, bool *matched)
 {
     uint64_t file;
     int dev = device_of_handle(h, &file);
@@ -539,17 +539,16 @@ static void forget_devices(int drv)
         }
 }
 
-bool w32_driver_load(const char *service, const char *raw_path)
+/* in the driver host: 0 or the error */
+static uint32_t local_load(const char *service, const char *raw_path)
 {
     if (!w32->win64 || !state()) {
-        w32_set_error(50); /* ERROR_NOT_SUPPORTED: drivers run in 64-bit programs only */
-        return false;
+        return 50; /* ERROR_NOT_SUPPORTED: drivers run in 64-bit programs only */
     }
     int slot = -1;
     for (int i = 0; i < MAX_DRIVERS; i++) {
         if (K->drivers[i].object && !str_casecmp(K->drivers[i].service, service)) {
-            w32_set_error(1056); /* ERROR_SERVICE_ALREADY_RUNNING */
-            return false;
+            return 1056; /* ERROR_SERVICE_ALREADY_RUNNING */
         }
         if (!K->drivers[i].object && slot < 0)
             slot = i;
@@ -560,13 +559,11 @@ bool w32_driver_load(const char *service, const char *raw_path)
     struct w32_image *img = w32_load(path, NULL, &err);
     if (!img || !img->pe64 || img->builtin || !img->entry) {
         klog("ntoskrnl: %s: cannot load %s (%d)", service, path, err);
-        w32_set_error(img ? 193 : (err ? (uint32_t)err : ERROR_FILE_NOT_FOUND));
-        return false;
+        return img ? 193 : (err ? (uint32_t)err : ERROR_FILE_NOT_FOUND);
     }
     img->initialized = true; /* its entry point is DriverEntry, never a DllMain */
     if (slot < 0) {
-        w32_set_error(ERROR_NOT_ENOUGH_MEMORY);
-        return false;
+        return ERROR_NOT_ENOUGH_MEMORY;
     }
     uint8_t *obj = w32_zalloc(DRV_BYTES + 0x40);
     char reg[160];
@@ -575,8 +572,7 @@ bool w32_driver_load(const char *service, const char *raw_path)
     ksnprintf(drvname, sizeof(drvname), "\\Driver\\%s", service);
     uint8_t *reg_us = ustr_new(reg), *name_us = ustr_new(drvname);
     if (!obj || !reg_us || !name_us) {
-        w32_set_error(ERROR_NOT_ENOUGH_MEMORY);
-        return false;
+        return ERROR_NOT_ENOUGH_MEMORY;
     }
     uint8_t *ext = obj + DRV_BYTES;
     put16(obj, 4);
@@ -603,14 +599,13 @@ bool w32_driver_load(const char *service, const char *raw_path)
         klog("ntoskrnl: %s: DriverEntry failed (0x%08x)", service, status);
         forget_devices(slot);
         memset(d, 0, sizeof(*d));
-        w32_set_error(error_of(status));
-        return false;
+        return error_of(status);
     }
     klog("ntoskrnl: loaded %s from %s", service, path);
-    return true;
+    return 0;
 }
 
-bool w32_driver_unload(const char *service)
+static uint32_t local_unload(const char *service)
 {
     for (int i = 0; K && i < MAX_DRIVERS; i++) {
         struct driver *d = &K->drivers[i];
@@ -618,18 +613,354 @@ bool w32_driver_unload(const char *service)
             continue;
         uint64_t unload = rd64(d->object + DRV_UNLOAD);
         if (!unload) {
-            w32_set_error(1052); /* ERROR_INVALID_SERVICE_CONTROL: a driver without DriverUnload stays */
-            return false;
+            return 1052; /* ERROR_INVALID_SERVICE_CONTROL: a driver without DriverUnload stays */
         }
         uint64_t args[1] = {U(d->object)};
         w64_call(unload, 1, args);
         forget_devices(i);
         memset(d, 0, sizeof(*d));
         klog("ntoskrnl: unloaded %s", service);
-        return true;
+        return 0;
     }
-    w32_set_error(1062); /* ERROR_SERVICE_NOT_ACTIVE */
+    return 1062; /* ERROR_SERVICE_NOT_ACTIVE */
+}
+
+/* ---- the driver host: one 64-bit process (drvhost.exe) holds every loaded driver; programs reach the drivers'
+   devices through requests the host serves, so 32-bit programs and other processes than the one that started a
+   driver can use it */
+
+#define HOST_EXE "C:\\Windows\\System32\\drvhost.exe"
+#define HOST_NAMES 64
+
+enum { REQ_LOAD = 1, REQ_UNLOAD, REQ_OPEN, REQ_IOCTL, REQ_CLOSE };
+
+struct request {
+    int kind;
+    volatile int done;
+    char name[160];
+    char path[260];
+    uint32_t access, code, in_len, out_len, handle;
+    uint8_t *in, *out; /* kernel memory: both processes reach it */
+    uint32_t status, error;
+    uint64_t info;
+    bool matched;
+    struct request *next;
+};
+
+/* shared by all processes, like the services' running state */
+static struct {
+    uint32_t pid;
+    bool ready;
+    int drivers;
+    struct request *head;
+    char names[HOST_NAMES][96]; /* the hosted devices (\Device\X) and symbolic links (X) */
+} host;
+
+static bool host_alive(void)
+{
+    return host.pid && host.ready && w32_process_by_pid(host.pid);
+}
+
+static bool in_host(void)
+{
+    return host.pid && host.pid == w32_current_pid();
+}
+
+static void publish_names(void)
+{
+    int n = 0;
+    for (int i = 0; K && i < MAX_DEVICES && n < HOST_NAMES; i++)
+        if (K->devices[i].object && K->devices[i].name[0])
+            str_copy(host.names[n++], K->devices[i].name, sizeof(host.names[0]));
+    for (int i = 0; K && i < MAX_LINKS && n < HOST_NAMES; i++)
+        if (K->links[i].name[0])
+            str_copy(host.names[n++], K->links[i].name, sizeof(host.names[0]));
+    for (; n < HOST_NAMES; n++)
+        host.names[n][0] = 0;
+    host.drivers = 0;
+    for (int i = 0; K && i < MAX_DRIVERS; i++)
+        host.drivers += K->drivers[i].object != NULL;
+}
+
+/* whether the name is one of the hosted devices, as local_open would match it */
+static bool hosted_name(const char *name)
+{
+    const char *rest = after_prefix(name);
+    bool device = !str_ncasecmp(rest, "\\Device\\", 8);
+    if (!device && rest == name)
+        return false;
+    for (int i = 0; i < HOST_NAMES; i++) {
+        size_t n = strlen(host.names[i]);
+        bool is_device = !str_ncasecmp(host.names[i], "\\Device\\", 8);
+        if (n && is_device == device && !str_ncasecmp(rest, host.names[i], n) && (!rest[n] || rest[n] == '\\'))
+            return true;
+    }
     return false;
+}
+
+static void finish_request(struct request *r)
+{
+    r->done = 1;
+}
+
+/* the host's side of one request, in the host process */
+static void serve(struct request *r)
+{
+    switch (r->kind) {
+    case REQ_LOAD:
+        r->error = local_load(r->name, r->path[0] ? r->path : NULL);
+        break;
+    case REQ_UNLOAD:
+        r->error = local_unload(r->name);
+        break;
+    case REQ_OPEN: {
+        HANDLE h = local_open(r->name, r->access, &r->matched);
+        r->error = h == INVALID_HANDLE_VALUE ? w32_error() : 0;
+        r->handle = h == INVALID_HANDLE_VALUE ? 0 : (uint32_t)(uintptr_t)h;
+        break;
+    }
+    case REQ_IOCTL: {
+        uint8_t *in = r->in_len ? w32_alloc(r->in_len) : NULL, *out = r->out_len ? w32_zalloc(r->out_len) : NULL;
+        if ((r->in_len && !in) || (r->out_len && !out)) {
+            r->status = ST_INSUFFICIENT_RESOURCES;
+        } else {
+            if (in)
+                memcpy(in, r->in, r->in_len);
+            r->status = local_ioctl((HANDLE)(uintptr_t)r->handle, r->code, in, r->in_len, out, r->out_len, &r->info,
+                                    &r->matched);
+            if (out && r->info)
+                memcpy(r->out, out, (size_t)MIN(r->info, (uint64_t)r->out_len));
+        }
+        w32_free(in);
+        w32_free(out);
+        break;
+    }
+    case REQ_CLOSE:
+        w32_handle_close((HANDLE)(uintptr_t)r->handle);
+        break;
+    }
+    publish_names();
+}
+
+/* drvhost.exe's whole life: SynthDriverHost() serves requests until no driver is left */
+static uint64_t h_driver_host(uint64_t *a, const uint64_t *f, void *t)
+{
+    if (host_alive() || !w32->win64 || !state())
+        return 0;
+    host.pid = w32_current_pid();
+    host.ready = true;
+    klog("ntoskrnl: driver host is pid %u", host.pid);
+    for (int idle = 0; host.drivers || idle < 3000;) {
+        struct request *r = host.head;
+        if (!r) { /* a quick answer while requests come, then a slower look */
+            uint32_t nap = idle < 200 ? 1 : 10;
+            w32_sleep(nap);
+            idle += (int)nap;
+            continue;
+        }
+        host.head = r->next;
+        idle = 0;
+        serve(r);
+        finish_request(r);
+    }
+    host.ready = false;
+    host.pid = 0;
+    for (struct request *r = host.head; r; r = host.head) { /* posted while the host was leaving */
+        host.head = r->next;
+        r->error = 1062;
+        r->status = ST_UNSUCCESSFUL;
+        finish_request(r);
+    }
+    klog("ntoskrnl: driver host ends, no driver is loaded");
+    return 0;
+}
+
+static bool start_host(void)
+{
+    if (host_alive())
+        return true;
+    uint32_t info[4] = {0};
+    if (!w32_create_process(HOST_EXE, NULL, info)) {
+        klog("ntoskrnl: cannot start %s", HOST_EXE);
+        return false;
+    }
+    w32_handle_close((HANDLE)(uintptr_t)info[0]);
+    w32_handle_close((HANDLE)(uintptr_t)info[1]);
+    for (int waited = 0; waited < 10000 && !host_alive(); waited += 5)
+        w32_sleep(5);
+    return host_alive();
+}
+
+/* posts a request and waits for the host to serve it; false when there is no host */
+static bool ask_host(struct request *r)
+{
+    if (!host_alive())
+        return false;
+    r->next = NULL;
+    r->done = 0;
+    struct request **at = &host.head;
+    while (*at)
+        at = &(*at)->next;
+    *at = r;
+    while (!r->done) {
+        w32_sleep(1);
+        if (!r->done && !host_alive()) {
+            for (at = &host.head; *at; at = &(*at)->next) /* the host is gone without serving it */
+                if (*at == r) {
+                    *at = r->next;
+                    break;
+                }
+            return false;
+        }
+    }
+    return true;
+}
+
+uint32_t w32_driver_host_pid(void)
+{
+    return host_alive() ? host.pid : 0;
+}
+
+bool w32_driver_load(const char *service, const char *raw_path)
+{
+    if (in_host()) {
+        uint32_t err = local_load(service, raw_path);
+        publish_names();
+        w32_set_error(err);
+        return !err;
+    }
+    if (!start_host()) {
+        w32_set_error(1053); /* ERROR_SERVICE_REQUEST_TIMEOUT: no driver host */
+        return false;
+    }
+    struct request *r = kzalloc(sizeof(*r));
+    if (!r) {
+        w32_set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    r->kind = REQ_LOAD;
+    str_copy(r->name, service, sizeof(r->name));
+    str_copy(r->path, raw_path ? raw_path : "", sizeof(r->path));
+    uint32_t err = ask_host(r) ? r->error : 1053; /* ERROR_SERVICE_REQUEST_TIMEOUT */
+    kfree(r);
+    w32_set_error(err);
+    return !err;
+}
+
+bool w32_driver_unload(const char *service)
+{
+    struct request *r = kzalloc(sizeof(*r));
+    if (!r) {
+        w32_set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    r->kind = REQ_UNLOAD;
+    str_copy(r->name, service, sizeof(r->name));
+    uint32_t err;
+    if (in_host()) {
+        err = local_unload(service);
+        publish_names();
+    } else {
+        err = ask_host(r) ? r->error : 1062; /* ERROR_SERVICE_NOT_ACTIVE: the host is gone */
+    }
+    kfree(r);
+    w32_set_error(err);
+    return !err;
+}
+
+/* a handle of another process to a hosted device: the host's handle in value, the host's pid in owner */
+HANDLE w32_device_open(const char *name, DWORD access, bool *matched)
+{
+    *matched = false;
+    if (!name || !host_alive())
+        return INVALID_HANDLE_VALUE;
+    if (in_host())
+        return local_open(name, access, matched);
+    if (!hosted_name(name))
+        return INVALID_HANDLE_VALUE;
+    struct request *r = kzalloc(sizeof(*r));
+    if (!r)
+        return INVALID_HANDLE_VALUE;
+    r->kind = REQ_OPEN;
+    str_copy(r->name, name, sizeof(r->name));
+    r->access = access;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    if (ask_host(r) && r->matched) {
+        *matched = true;
+        if (r->handle && (h = w32_handle_new(WH_DEVICE)) != INVALID_HANDLE_VALUE) {
+            struct w32_object *o = w32_handle_get(h);
+            o->value = r->handle;
+            o->owner = host.pid;
+            o->access = access;
+            o->path = kstrdup(name);
+        } else if (!r->handle) {
+            w32_set_error(r->error);
+        }
+    }
+    kfree(r);
+    if (h != INVALID_HANDLE_VALUE)
+        w32_set_error(0);
+    return h;
+}
+
+void w32_device_close(struct w32_object *o)
+{
+    if (o->type != WH_DEVICE)
+        return;
+    if (!o->owner) {
+        local_close(o);
+        return;
+    }
+    struct request *r = kzalloc(sizeof(*r));
+    if (r && o->owner == host.pid) {
+        r->kind = REQ_CLOSE;
+        r->handle = o->value;
+        ask_host(r);
+    }
+    kfree(r);
+    o->value = 0;
+    o->owner = 0;
+}
+
+uint32_t w32_device_ioctl_nt(HANDLE h, uint32_t code, void *in, uint32_t in_len, void *out, uint32_t out_len,
+                             uint64_t *info, bool *matched)
+{
+    struct w32_object *o = w32_handle_get(h);
+    *info = 0;
+    *matched = false;
+    if (!o || o->type != WH_DEVICE)
+        return ST_INVALID_DEVICE_REQUEST;
+    if (!o->owner)
+        return local_ioctl(h, code, in, in_len, out, out_len, info, matched);
+    *matched = true;
+    if (o->owner != host.pid || !host_alive())
+        return ST_INVALID_DEVICE_REQUEST; /* the host, and the driver, have gone */
+    struct request *r = kzalloc(sizeof(*r));
+    uint8_t *kin = in_len ? kmalloc(in_len) : NULL, *kout = out_len ? kzalloc(out_len) : NULL;
+    uint32_t status = ST_INSUFFICIENT_RESOURCES;
+    if (r && (!in_len || kin) && (!out_len || kout)) {
+        if (kin)
+            memcpy(kin, in, in_len);
+        r->kind = REQ_IOCTL;
+        r->handle = o->value;
+        r->code = code;
+        r->in = kin;
+        r->in_len = in && in_len ? in_len : 0;
+        r->out = kout;
+        r->out_len = out && out_len ? out_len : 0;
+        if (ask_host(r)) {
+            status = r->status;
+            *info = r->info;
+            if (out && *info)
+                memcpy(out, kout, (size_t)MIN(*info, (uint64_t)out_len));
+        } else {
+            status = ST_INVALID_DEVICE_REQUEST;
+        }
+    }
+    kfree(kin);
+    kfree(kout);
+    kfree(r);
+    return status;
 }
 
 /* ---- ntoskrnl.exe */
@@ -1257,5 +1588,33 @@ static const struct w64_export hal_exports[] = {
     W64_FN("HalSetBusDataByOffset", h_zero),
 };
 W64_EXPORTS(hal_module, "hal.dll", hal_exports);
+
+/* NtLoadDriver / NtUnloadDriver(UNICODE_STRING *key) for 64-bit programs */
+static uint64_t h_load_driver(uint64_t *a, const uint64_t *f, void *t)
+{
+    char key[260];
+    ustr_text(a[0], key, sizeof(key));
+    return w64_sx(key[0] ? w32_service_driver(key, true) : ST_INVALID_PARAMETER);
+}
+
+static uint64_t h_unload_driver(uint64_t *a, const uint64_t *f, void *t)
+{
+    char key[260];
+    ustr_text(a[0], key, sizeof(key));
+    return w64_sx(key[0] ? w32_service_driver(key, false) : ST_INVALID_PARAMETER);
+}
+
+static const struct w64_export ntdll_driver_exports[] = {
+    W64_FN("NtLoadDriver", h_load_driver),
+    W64_FN("ZwLoadDriver", h_load_driver),
+    W64_FN("NtUnloadDriver", h_unload_driver),
+    W64_FN("ZwUnloadDriver", h_unload_driver),
+};
+W64_EXPORTS(ntdll_driver_module, "ntdll.dll", ntdll_driver_exports);
+
+static const struct w64_export host_exports[] = {
+    W64_FN("SynthDriverHost", h_driver_host),
+};
+W64_EXPORTS(host_module, "kernel32.dll", host_exports);
 
 #endif
