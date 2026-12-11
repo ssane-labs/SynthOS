@@ -249,6 +249,14 @@ struct pci_device {
 uint32_t pci_read(const struct pci_device *d, uint8_t offset);
 void pci_write(const struct pci_device *d, uint8_t offset, uint32_t value);
 void pci_foreach(void (*fn)(const struct pci_device *d, void *ctx), void *ctx);
+
+/* a PCI function as plain numbers, the same in 64-bit and x32 code (the Windows subsystem's device tree) */
+struct pci_info {
+    uint8_t bus, dev, fn, rev;
+    uint16_t vendor, device, subvendor, subdevice;
+    uint8_t class_code, subclass, prog_if, irq;
+};
+int pci_list(struct pci_info *out, int max);
 void pci_power_on(const struct pci_device *d);
 void pci_foreach_storage(void (*fn)(const struct pci_device *d, void *ctx), void *ctx);
 bool pci_is_vmd(const struct pci_device *d);

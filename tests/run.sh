@@ -1772,6 +1772,14 @@ audio64
 wasapi: Speakers (SynthOS Audio), flow 0, 1 device, mic no, 48000 Hz 2 ch float, buffer ok, again refused, early refused, full refused, volume 0.5, wakes ok, paced 1, clock 1, after stop kept, s16 ok, mp3 refused, resampled 1
 sys64 | grep dinput
 dinput load=1 create=0 devices=2 kbd=0 acquire=0 state=0 events=0 mouse=0 xinput=1167
+sys64 | grep devices64
+devices64 found=1 devinst=1 hw=PCI\VEN_1234&DEV_1111 need>0=1 path=\\?\pci
+sys64 | grep inf64
+inf64 open=1 class=Net key=Second int=16 fields=3
+wincompat devices
+devices count>0=1 display=PCI\VEN_1234&DEV_1111&SUBSYS_11001AF4&REV_02 class=Display instance=PCI\VEN_1234&DEV_1111 iface=\\?\pci#ven_1234&dev_111 cm=1 root=HTREE\ROOT\0 started=1 listed=1
+wincompat inf
+inf class=Display desc=SynthOS Test Display int=42 text=hello,   world strings=3 oem=1/oem part=1 update=1/0 reboot=0 devdesc=SynthOS Test Display service=synthtst file=1 type=1 value=42 image=\SystemRoot\System32\drivers\synthtst.sys none=0/e000020b
 EOF
 else
     # Direct3D 11, Core Audio and DirectInput for 64-bit programs are in the 64-bit kernel only: here they say so

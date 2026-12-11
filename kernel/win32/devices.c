@@ -47,8 +47,7 @@ ARGS(11);
         return value;                                                                                                  \
     }
 
-/* setupapi: an empty device tree */
-STUB(CM_Locate_DevNode_ExW, 4, CR_NO_SUCH_DEVNODE, 0)
+/* setupapi and cfgmgr32: the device tree itself is devtree.c; here what changes devices */
 STUB(CM_Request_Device_EjectW, 5, CR_NO_SUCH_DEVNODE, 0)
 STUB(CM_Request_Device_Eject_ExW, 6, CR_NO_SUCH_DEVNODE, 0)
 STUB(CM_Disconnect_Machine, 1, 0, 0)
@@ -62,39 +61,18 @@ static uint32_t WINAPI CM_Connect_MachineW(const uint16_t *name, uint32_t *machi
     return 0;
 }
 
-STUB(SetupDiGetClassDevsW, 4, 0x5e7d0001u, 0)
-STUB(SetupDiGetClassDevsExW, 7, 0x5e7d0001u, 0)
-STUB(SetupDiCreateDeviceInfoList, 2, 0x5e7d0001u, 0)
-STUB(SetupDiEnumDeviceInfo, 3, 0, ERROR_NO_MORE_ITEMS)
-STUB(SetupDiEnumDeviceInterfaces, 5, 0, ERROR_NO_MORE_ITEMS)
-STUB(SetupDiGetDeviceInterfaceDetailW, 6, 0, ERROR_NO_MORE_ITEMS)
-STUB(SetupDiGetDevicePropertyW, 8, 0, ERROR_NOT_FOUND)
-STUB(SetupDiGetDeviceRegistryPropertyW, 7, 0, ERROR_NOT_FOUND)
 STUB(SetupDiOpenDevRegKey, 6, 0xffffffffu, ERROR_NOT_FOUND)
-STUB(SetupDiOpenDeviceInfoW, 5, 0, ERROR_NO_SUCH_DEVINST)
 STUB(SetupDiOpenDeviceInterfaceW, 4, 0, ERROR_NO_SUCH_DEVINST)
 STUB(SetupDiCallClassInstaller, 3, 0, ERROR_NO_SUCH_DEVINST)
 STUB(SetupDiRemoveDevice, 2, 0, ERROR_NO_SUCH_DEVINST)
 STUB(SetupDiSetClassInstallParamsW, 4, 0, ERROR_NO_SUCH_DEVINST)
 
 static const struct w32_export setupapi_exports[] = {
-    W32_FN(SetupDiGetClassDevsW),
-    W32_AS("SetupDiGetClassDevsA", SetupDiGetClassDevsW),
-    W32_FN(SetupDiGetClassDevsExW),
-    W32_AS("SetupDiGetClassDevsExA", SetupDiGetClassDevsExW),
     W32_FN(SetupDiCallClassInstaller),
     W32_FN(SetupDiRemoveDevice),
     W32_FN(SetupDiSetClassInstallParamsW),
     W32_AS("SetupDiSetClassInstallParamsA", SetupDiSetClassInstallParamsW),
-    W32_FN(SetupDiCreateDeviceInfoList),
-    W32_AS("SetupDiDestroyDeviceInfoList", w32_one1),
-    W32_FN(SetupDiEnumDeviceInfo),
-    W32_FN(SetupDiEnumDeviceInterfaces),
-    W32_FN(SetupDiGetDeviceInterfaceDetailW),
-    W32_FN(SetupDiGetDevicePropertyW),
-    W32_FN(SetupDiGetDeviceRegistryPropertyW),
     W32_FN(SetupDiOpenDevRegKey),
-    W32_FN(SetupDiOpenDeviceInfoW),
     W32_FN(SetupDiOpenDeviceInterfaceW),
 };
 
@@ -135,18 +113,8 @@ static const struct w32_export hid_exports[] = {
 };
 
 STUB(CM_Get_DevNode_PropertyW, 6, CR_NO_SUCH_DEVNODE, 0)
-STUB(CM_Get_Device_IDW, 4, CR_NO_SUCH_DEVNODE, 0)
-STUB(CM_Get_Parent, 3, CR_NO_SUCH_DEVNODE, 0)
-STUB(CM_Locate_DevNodeW, 3, CR_NO_SUCH_DEVNODE, 0)
 static const struct w32_export cfgmgr32_exports[] = {
     W32_FN(CM_Get_DevNode_PropertyW),
-    W32_FN(CM_Get_Device_IDW),
-    W32_FN(CM_Get_Parent),
-    W32_AS("CM_Get_Child", CM_Get_Parent),
-    W32_AS("CM_Get_Sibling", CM_Get_Parent),
-    W32_FN(CM_Locate_DevNodeW),
-    W32_FN(CM_Locate_DevNode_ExW),
-    W32_AS("CM_Locate_DevNode_ExA", CM_Locate_DevNode_ExW),
     W32_FN(CM_Request_Device_EjectW),
     W32_AS("CM_Request_Device_EjectA", CM_Request_Device_EjectW),
     W32_FN(CM_Request_Device_Eject_ExW),
@@ -568,28 +536,7 @@ STUB(ConvertInterfaceGuidToLuid, 2, 87, 0)
 STUB(CompleteAuthToken, 2, 0x80090302u, 0)
 STUB(WSASendMsg, 6, 0xffffffffu, 10045u)
 STUB(VariantChangeType, 4, 0x80020005u, 0)
-STUB(SetupDiGetDeviceInstanceIdA, 5, 0, ERROR_NO_SUCH_DEVINST)
-STUB(CM_Get_DevNode_Status, 4, 0xd, 0)
-
-static BOOL WINAPI SetupDiClassGuidsFromNameA(const char *name, void *guids, DWORD size, DWORD *required)
-{
-    UNUSED(name);
-    UNUSED(guids);
-    UNUSED(size);
-    if (required)
-        *required = 0;
-    return TRUE;
-}
-
 static const struct w32_export probe_setupapi[] = {
-    W32_FN(SetupDiClassGuidsFromNameA),
-    W32_AS("SetupDiGetDeviceRegistryPropertyA", SetupDiGetDeviceRegistryPropertyW),
-    W32_FN(SetupDiGetDeviceInstanceIdA),
-    W32_AS("CM_Locate_DevNodeA", CM_Locate_DevNodeW),
-    W32_AS("CM_Locate_DevNodeW", CM_Locate_DevNodeW),
-    W32_FN(CM_Get_DevNode_Status),
-    W32_FN(CM_Locate_DevNode_ExW),
-    W32_AS("CM_Locate_DevNode_ExA", CM_Locate_DevNode_ExW),
     W32_FN(CM_Request_Device_EjectW),
     W32_AS("CM_Request_Device_EjectA", CM_Request_Device_EjectW),
     W32_FN(CM_Request_Device_Eject_ExW),
@@ -770,3 +717,68 @@ W32_EXPORTS(esent_module, "esent.dll", esent_exports);
 W32_EXPORTS(credui_module, "credui.dll", credui_exports);
 W32_EXPORTS(cryptui_module, "cryptui.dll", cryptui_exports);
 W32_EXPORTS(ndfapi_module, "ndfapi.dll", ndfapi_exports);
+
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG)
+/* the 32-bit kernel has no room for devtree.c and inf.c (it must stay below 3.5 MiB): an empty device tree */
+STUB(CM_Locate_DevNode_ExW, 4, CR_NO_SUCH_DEVNODE, 0)
+STUB(CM_Get_Device_IDW, 4, CR_NO_SUCH_DEVNODE, 0)
+STUB(CM_Get_Parent, 3, CR_NO_SUCH_DEVNODE, 0)
+STUB(CM_Locate_DevNodeW, 3, CR_NO_SUCH_DEVNODE, 0)
+STUB(CM_Get_DevNode_Status, 4, 0xd, 0)
+STUB(SetupDiGetClassDevsW, 4, 0x5e7d0001u, 0)
+STUB(SetupDiGetClassDevsExW, 7, 0x5e7d0001u, 0)
+STUB(SetupDiCreateDeviceInfoList, 2, 0x5e7d0001u, 0)
+STUB(SetupDiEnumDeviceInfo, 3, 0, ERROR_NO_MORE_ITEMS)
+STUB(SetupDiEnumDeviceInterfaces, 5, 0, ERROR_NO_MORE_ITEMS)
+STUB(SetupDiGetDeviceInterfaceDetailW, 6, 0, ERROR_NO_MORE_ITEMS)
+STUB(SetupDiGetDevicePropertyW, 8, 0, ERROR_NOT_FOUND)
+STUB(SetupDiGetDeviceRegistryPropertyW, 7, 0, ERROR_NOT_FOUND)
+STUB(SetupDiOpenDeviceInfoW, 5, 0, ERROR_NO_SUCH_DEVINST)
+STUB(SetupDiGetDeviceInstanceIdA, 5, 0, ERROR_NO_SUCH_DEVINST)
+
+static BOOL WINAPI SetupDiClassGuidsFromNameA(const char *name, void *guids, DWORD size, DWORD *required)
+{
+    UNUSED(name);
+    UNUSED(guids);
+    UNUSED(size);
+    if (required)
+        *required = 0;
+    return TRUE;
+}
+
+static const struct w32_export empty_setupapi_exports[] = {
+    W32_FN(SetupDiGetClassDevsW),
+    W32_AS("SetupDiGetClassDevsA", SetupDiGetClassDevsW),
+    W32_FN(SetupDiGetClassDevsExW),
+    W32_AS("SetupDiGetClassDevsExA", SetupDiGetClassDevsExW),
+    W32_FN(SetupDiCreateDeviceInfoList),
+    W32_AS("SetupDiDestroyDeviceInfoList", w32_one1),
+    W32_FN(SetupDiEnumDeviceInfo),
+    W32_FN(SetupDiEnumDeviceInterfaces),
+    W32_FN(SetupDiGetDeviceInterfaceDetailW),
+    W32_FN(SetupDiGetDevicePropertyW),
+    W32_FN(SetupDiGetDeviceRegistryPropertyW),
+    W32_AS("SetupDiGetDeviceRegistryPropertyA", SetupDiGetDeviceRegistryPropertyW),
+    W32_FN(SetupDiOpenDeviceInfoW),
+    W32_FN(SetupDiGetDeviceInstanceIdA),
+    W32_FN(SetupDiClassGuidsFromNameA),
+    W32_AS("CM_Locate_DevNodeA", CM_Locate_DevNodeW),
+    W32_FN(CM_Locate_DevNodeW),
+    W32_FN(CM_Get_DevNode_Status),
+    W32_FN(CM_Locate_DevNode_ExW),
+    W32_AS("CM_Locate_DevNode_ExA", CM_Locate_DevNode_ExW),
+};
+
+static const struct w32_export empty_cfgmgr32_exports[] = {
+    W32_FN(CM_Get_Device_IDW),
+    W32_FN(CM_Get_Parent),
+    W32_AS("CM_Get_Child", CM_Get_Parent),
+    W32_AS("CM_Get_Sibling", CM_Get_Parent),
+    W32_FN(CM_Locate_DevNodeW),
+    W32_FN(CM_Locate_DevNode_ExW),
+    W32_AS("CM_Locate_DevNode_ExA", CM_Locate_DevNode_ExW),
+};
+
+W32_EXPORTS(empty_setupapi_module, "setupapi.dll", empty_setupapi_exports);
+W32_EXPORTS(empty_cfgmgr32_module, "cfgmgr32.dll", empty_cfgmgr32_exports);
+#endif
