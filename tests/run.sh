@@ -1628,6 +1628,8 @@ grep "kdrv stop" /tmp/kdrv.txt; grep "kdrv gone" /tmp/kdrv.txt
 kdrv gone 1
 grep "kdrv missing" /tmp/kdrv.txt
 kdrv missing 0 err 2
+grep "kdrv ntload" /tmp/kdrv.txt
+kdrv ntload 0 open 1 unload 0
 EOF
     cat >> "$work/cases" <<'EOF'
 ls /mnt/hdcp1; cat /mnt/hdcp1/README.txt
