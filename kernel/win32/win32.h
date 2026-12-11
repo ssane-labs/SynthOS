@@ -707,6 +707,10 @@ struct reg_key;
 void w32_reg_key_ref(struct reg_key *k);
 void w32_reg_key_unref(struct reg_key *k);
 void w32_registry_flush(void);
+/* devtree.c: the PCI devices programs see through setupapi and cfgmgr32 */
+int w32_dev_count(void);
+bool w32_dev_property(int i, uint32_t spdrp, char *text, size_t cap);
+bool w32_dev_instance(int i, char *out, size_t cap);
 bool w32_reg_read(const char *path, const char *name, char *out, size_t cap);
 bool w32_reg_write(const char *path, const char *name, const char *text);
 bool w32_reg_set(const char *path, const char *name, uint32_t type, const void *data, uint32_t size);

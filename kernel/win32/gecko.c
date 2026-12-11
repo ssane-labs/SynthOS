@@ -81,6 +81,8 @@ STUB(CommitTransaction, 1, 0, ERROR_CALL_NOT_IMPLEMENTED)
 STUB(CM_Register_Notification, 4, 19, 0)
 STUB(CM_Unregister_Notification, 1, 0, 0)
 
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG)
+/* the 32-bit kernel has no device tree (devtree.c is 64-bit only): no interfaces */
 static DWORD WINAPI CM_Get_Device_Interface_List_SizeW(ULONG *len, const void *guid, const WCHAR *id, ULONG flags)
 {
     UNUSED(guid);
@@ -100,6 +102,7 @@ static DWORD WINAPI CM_Get_Device_Interface_ListW(const void *guid, const WCHAR 
         buf[0] = 0;
     return 0;
 }
+#endif
 
 /* comdlg32, crypt32, d3dcompiler, dbghelp, dnsapi, dwmapi */
 STUB(CertNameToStrA, 5, 0, 0)
@@ -276,7 +279,6 @@ STUB(NtQuerySymbolicLinkObject, 3, 0xc0000008u, 0)
 STUB(NtLoadDriver, 1, 0xc0000061u, 0)
 STUB(NtUnloadDriver, 1, 0xc0000061u, 0)
 STUB0(RtlGetUnloadEventTrace, 0)
-STUB(DevNodeStatus, 4, 0xd, 0)
 
 /* the unload trace: element size, count and the array; none recorded */
 static void WINAPI RtlGetUnloadEventTraceEx(uint32_t **size, uint32_t **count, void **trace)
@@ -469,10 +471,9 @@ static const struct w32_export gecko_ktmw32[] = {W32_FN(CreateTransaction), W32_
 static const struct w32_export gecko_cfgmgr32[] = {
     W32_FN(CM_Register_Notification),
     W32_FN(CM_Unregister_Notification),
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG)
     W32_FN(CM_Get_Device_Interface_List_SizeW),
     W32_FN(CM_Get_Device_Interface_ListW),
-#if defined(SYNTH_X32) || defined(SYNTH_W32SIG)
-    W32_AS("CM_Get_DevNode_Status", DevNodeStatus),
 #endif
 };
 static const struct w32_export gecko_crypt32[] = {W32_FN(CertNameToStrA), W32_FN(CryptMsgOpenToDecode),
