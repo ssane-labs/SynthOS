@@ -376,10 +376,12 @@ $(OUT)/obj/biosblob.o: arch/x86/biosblob.asm $(OUT)/biosthunk.bin $(OUT)/smpboot
 	@echo "  NASM    $<"
 	@$(NASM) -f $(NASM_OBJ) -DTHUNK_FILE='"$(OUT)/biosthunk.bin"' -DSMP_FILE='"$(OUT)/smpboot.bin"' -o $@ $<
 
-$(BUILD)/ramdisk.bin: $(BUILD)/tools/mkrd tools/lzmapack.py $(ROOTFS_SRC) $(SX_BIN) $(DOS_BIN) $(W32_BIN) $(wildcard programs/sx/*)
+$(BUILD)/ramdisk.bin: $(BUILD)/tools/mkrd tools/lzmapack.py $(ROOTFS_SRC) $(SX_BIN) $(DOS_BIN) $(W32_BIN) $(wildcard programs/sx/*) \
+                     $(BUILD)/drvhost.exe
 	@mkdir -p $(BUILD)/rootfs
 	@for d in system etc docs home; do rm -rf "$(BUILD)/rootfs/$$d"; done
 	@cp -r rootfs/. $(BUILD)/rootfs/
+	@mkdir -p $(BUILD)/rootfs/system/win32 && cp $(BUILD)/drvhost.exe $(BUILD)/rootfs/system/win32/
 	@mkdir -p $(BUILD)/rootfs/home/src
 	@cp programs/sx/*.sasm programs/sx/*.inc $(BUILD)/rootfs/home/src/
 	@$(BUILD)/tools/mkrd --raw $(BUILD)/rootfs $@.raw && python3 -I tools/lzmapack.py $@.raw $@ || $(BUILD)/tools/mkrd $(BUILD)/rootfs $@
@@ -457,6 +459,34 @@ $(BUILD)/rootfs/apps/tls64.dll: programs/win64/dll/tls64.c
 ifneq ($(W64CC),)
 	@echo "  W64CC   $<"
 	@$(W64CC) -O2 -s -shared -o $@ $<
+	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
+else
+	@echo "  COPY    programs/win64/prebuilt/$(@F)"
+	@cp programs/win64/prebuilt/$(@F) $@
+endif
+
+# C:\Windows\System32\drvhost.exe, the process that holds the kernel drivers programs start (kernel/win32/ntkrnl.c)
+$(BUILD)/drvhost.exe: programs/win64/dll/drvhost.c
+	@mkdir -p $(@D)
+ifneq ($(W64CC),)
+	@echo "  W64CC   $<"
+	@$(W64CC) -O2 -s -nostdlib -Wall -Wextra -Wl,--entry,start -Wl,--subsystem,windows -Wl,--image-base,0x400000 -o $@ $< -lkernel32
+	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
+else
+	@echo "  COPY    programs/win64/prebuilt/$(@F)"
+	@cp programs/win64/prebuilt/$(@F) $@
+endif
+
+# a Windows kernel driver for the driver test of sys64 (kernel/win32/ntkrnl.c)
+$(BUILD)/rootfs/apps/sys64.exe: $(BUILD)/rootfs/apps/synthdrv.sys
+
+$(BUILD)/rootfs/apps/synthdrv.sys: programs/win64/dll/synthdrv.c
+	@mkdir -p $(@D)
+ifneq ($(W64CC),)
+	@echo "  W64CC   $< (driver)"
+	@$(W64CC) -O2 -s -nostdlib -Wall -Wextra -I$(dir $(W64CC))../x86_64-w64-mingw32/include/ddk \
+		-Wl,--subsystem,native -Wl,--entry,DriverEntry -Wl,--image-base,0x140000000 -Wl,--dynamicbase \
+		-o $@ $< -lntoskrnl
 	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
 else
 	@echo "  COPY    programs/win64/prebuilt/$(@F)"

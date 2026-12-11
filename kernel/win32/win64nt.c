@@ -87,8 +87,31 @@ static bool named(uint64_t attr, const char *prefix)
     return true;
 }
 
+/* a device a kernel driver made, by its object name (\Device\X or \??\X) */
+static bool driver_device(uint64_t attr, uint32_t access, uint32_t *h)
+{
+    if (!attr || !rd64((const uint8_t *)P(attr) + 16))
+        return false;
+    const uint8_t *s = P(rd64((const uint8_t *)P(attr) + 16));
+    uint16_t len = (uint16_t)(s[0] | s[1] << 8);
+    char name[160];
+    if (!rd64(s + 8) || len / 2 >= sizeof(name))
+        return false;
+    w32_wide_to_cp(P(rd64(s + 8)), len / 2, name, sizeof(name), 65001);
+    name[len / 2] = 0;
+    bool matched;
+    HANDLE d = w32_device_open(name, access, &matched);
+    *h = d == INVALID_HANDLE_VALUE ? 0 : (uint32_t)(uintptr_t)d;
+    return matched;
+}
+
 static uint64_t h_create_file(uint64_t *a, const uint64_t *f, void *t)
 {
+    uint32_t dev;
+    if (driver_device(a[2], (uint32_t)a[1], &dev)) {
+        uint32_t io[2] = {0, 1};
+        return dev ? done(a[0], dev, a[3], io, 0) : w64_sx(0xc0000001u);
+    }
     if (named(a[2], "\\Device\\Afd")) {
         uint32_t io[2] = {0, 1}; /* FILE_OPENED */
         HANDLE h = w32_afd_open();
@@ -123,7 +146,17 @@ static uint64_t h_device_io(uint64_t *a, const uint64_t *f, void *t)
     if (is_afd(a[0]) && (uint32_t)a[5] == 0x12024u) /* IOCTL_AFD_POLL */
         return w32_afd_poll((HANDLE)(uintptr_t)(uint32_t)a[0], a[4], a[3], a[6], (uint32_t)a[7], a[8],
                             (uint32_t)a[9]);
-    return 0xc0000010u; /* STATUS_INVALID_DEVICE_REQUEST */
+    uint64_t info;
+    bool matched;
+    uint32_t status = w32_device_ioctl_nt((HANDLE)(uintptr_t)(uint32_t)a[0], (uint32_t)a[5], P(a[6]), (uint32_t)a[7],
+                                          P(a[8]), (uint32_t)a[9], &info, &matched);
+    if (matched && a[4]) {
+        put64(P(a[4]), w64_sx(status));
+        put64((uint8_t *)P(a[4]) + 8, info);
+    }
+    if (matched && a[1] && status < 0x80000000u) /* the event of the request: completed already */
+        CALL("kernel32.dll", "SetEvent", (uint32_t)a[1]);
+    return matched ? w64_sx(status) : 0xc0000010u; /* STATUS_INVALID_DEVICE_REQUEST */
 }
 
 /* NtCancelIoFileEx(file, iosb of the request, iosb) */

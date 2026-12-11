@@ -222,14 +222,18 @@ bool w32_handle_close(HANDLE h)
         return true;
     if (o->type == WH_PIPE)
         w32_io_drop(h);
+#ifdef __x86_64__
+    if (o->type == WH_DEVICE)
+        w32_device_close(o);
+#endif
     w32_object_release(o);
     return true;
 }
 
 bool w32_object_clone(struct w32_object *dst, struct w32_object *src)
 {
-    if (src->type == WH_FIND || src->type == WH_PORT || src->type == WH_THREAD || src->type == WH_FREE ||
-        src->type <= WH_STDERR)
+    if (src->type == WH_FIND || src->type == WH_DEVICE || src->type == WH_PORT || src->type == WH_THREAD ||
+        src->type == WH_FREE || src->type <= WH_STDERR)
         return false;
     bool sync = src->type == WH_EVENT || src->type == WH_MUTEX || src->type == WH_SEMAPHORE;
     if (sync && !src->sync) {
@@ -907,6 +911,9 @@ static void cleanup(void)
     w32_inet_cleanup();
 #if CONFIG_GUI
     w32_gui_cleanup();
+#endif
+#ifdef __x86_64__
+    w32_drivers_cleanup();
 #endif
     for (int i = 0; i < W32_MAX_HANDLES; i++)
         if (w32->handles[i].type != WH_FREE)

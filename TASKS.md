@@ -620,6 +620,31 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
 (ntoskrnl.exe, HAL, IRP, PnP, DPC/IRQL, NDIS‑обёртки) — по объёму это отдельная ОС, как ReactOS. Реалистичный
 первый шаг: NDIS‑обёртка для сетевых драйверов (как ndiswrapper в Linux) только для 64‑битного ядра.
 
+- [x] 42.1. Дерево устройств для программ Windows (setupapi/cfgmgr32). Сделано (64 бита, `kernel/win32/devtree.c`):
+  настоящие устройства PCI с кодами `PCI\VEN_…&DEV_…&SUBSYS_…&REV_…`, классы с GUID Windows (Display, Net,
+  HDC, USB, MEDIA, System…), интерфейсы устройств (`\\?\pci#…`), SetupDiGetClassDevs/EnumDeviceInfo/
+  GetDeviceRegistryProperty/GetDeviceInterfaceDetail, CM_Locate_DevNode/Get_Child/Get_Sibling/Get_Device_ID/
+  Get_Device_Interface_List и др. Программы, которые ищут видеокарту или сетевую карту через setupapi
+  (установщики драйверов, утилиты сведений о системе), видят их; с настоящими утилитами пока не проверено. В 32‑битном ядре места нет — там дерево пустое, как раньше.
+- [x] 42.2. Пакеты драйверов (INF). Сделано (64 бита, `kernel/win32/inf.c`): чтение INF (UTF‑16/UTF‑8/ANSI,
+  [Strings], %dirid%), SetupOpenInfFile/SetupFindFirstLine/SetupGetStringField и др., SetupCopyOEMInf (в
+  C:\Windows\INF\oemN.inf), SetupInstallFromInfSection, InstallHinfSection, UpdateDriverForPlugAndPlayDevices
+  (newdev.dll), DiInstallDriver, DriverPackagePreinstall/Install (difxapi.dll): выбор модели по коду устройства,
+  CopyFiles, AddReg, AddService, запись в Enum и Control\Class. Установщик драйвера с сайта производителя
+  проходит этап «установить INF» и регистрирует службу драйвера. Сам драйвер (.sys) пока не загружается.
+- [x] 42.3. Загрузка драйверов ядра (.sys), первый шаг (kernel/win32/ntkrnl.c, только 64-битное ядро): 64-битная
+  программа, запустившая службу SERVICE_KERNEL_DRIVER через StartService, получает драйвер (с 42.4 — в процессе-хозяине):
+  DriverEntry с DRIVER_OBJECT как в 64-битной Windows, IoCreateDevice, символьные ссылки, CreateFile(\\.\Имя),
+  DeviceIoControl и NtDeviceIoControlFile (BUFFERED, IN/OUT_DIRECT, NEITHER), CloseHandle, ControlService(STOP) →
+  DriverUnload; пул, события, MDL, DbgPrint в журнал. Проверено тестовым драйвером (sys64, driver64).
+- [x] 42.4. Драйверы для всей системы: все драйверы живут в процессе-хозяине C:\Windows\System32\drvhost.exe
+  (запускается с первым драйвером и завершается, когда выгружен последний); любая программа, 32- или 64-битная,
+  запускает драйвер (StartService, NtLoadDriver), открывает его устройства, шлёт DeviceIoControl и останавливает его
+  (ControlService, NtUnloadDriver). Проверено: sys64 (driver64) и wincompat driver.
+- [ ] 42.5. Драйверы ядра дальше: системные потоки, Plug and Play (AddDevice, IRP_MJ_PNP), порты и физическая
+  память (MmMapIoSpace сейчас отказывает), KMDF (wdfldr.sys), фильтры файловой системы; проверить на настоящих
+  драйверах утилит. Драйверы видеокарт (WDDM, dxgkrnl) — очень далеко.
+
 ## 43. Отзыв от 08.12.2026: стекло, Dock с ИИ, экран блокировки, значки, виджеты
 
 - [x] 43.1. Убрать размытие вокруг Dock, когда открыт ИИ; включать его отдельной настройкой (по умолчанию выключено).

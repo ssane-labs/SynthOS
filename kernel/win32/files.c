@@ -98,6 +98,12 @@ HANDLE w32_create_file(const char *name, DWORD access, DWORD disposition)
         return std_dup(0);
     if (is_device(name, "NUL"))
         return w32_handle_new(WH_NULL);
+#ifdef __x86_64__
+    bool driver_device;
+    HANDLE device = w32_device_open(name, access, &driver_device);
+    if (driver_device)
+        return device;
+#endif
     if (w32_is_pipe_name(name))
         return w32_npipe_open(name);
     char path[PATH_MAX_LEN];

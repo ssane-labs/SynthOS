@@ -890,6 +890,19 @@ static BOOL WINAPI false8(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32
     return false7(a, b, c, d, e, f, g);
 }
 
+#if defined(SYNTH_X32) || defined(SYNTH_W32SIG)
+/* the devices of kernel drivers a 64-bit program loaded (ntkrnl.c); requests complete before the call returns */
+static BOOL WINAPI DeviceIoControl(HANDLE h, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len,
+                                   DWORD *returned, void *overlapped)
+{
+    struct w32_object *o = w32_handle_get(h);
+    if (!o || o->type != WH_DEVICE)
+        return false8((uint32_t)(uintptr_t)h, code, (uint32_t)(uintptr_t)in, in_len, (uint32_t)(uintptr_t)out,
+                      out_len, (uint32_t)(uintptr_t)returned, (uint32_t)(uintptr_t)overlapped);
+    return w32_device_ioctl(h, code, in, in_len, out, out_len, returned);
+}
+#endif
+
 
 static uint32_t WINAPI pss_failed4(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 {
@@ -1099,7 +1112,11 @@ static const struct w32_export vista_exports[] = {
     W32_FN(GetOverlappedResult),
     W32_FN(CancelIoEx),
     W32_FN(CancelIo),
+#if defined(SYNTH_X32) || defined(SYNTH_W32SIG)
+    W32_FN(DeviceIoControl),
+#else
     W32_AS("DeviceIoControl", false8),
+#endif
     W32_FN(InitializeProcThreadAttributeList),
     W32_FN(UpdateProcThreadAttribute),
     W32_AS("DeleteProcThreadAttributeList", w32_zero1),

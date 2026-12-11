@@ -297,6 +297,15 @@ void *w64_lookup(const char *module, const char *symbol, uint32_t ordinal, bool 
             return s;
     const struct w64_export *e = find_export(module, symbol);
     void *target = w32_builtin_lookup(module, e && e->target ? e->target : symbol);
+    if (!(e && (e->fn || e->flags)) && !target && (!strcmp(module, "ntoskrnl.exe") || !strcmp(module, "hal.dll"))) {
+        /* a kernel driver's Rtl, Zw and C library functions are the ones user programs have */
+        static const char *const user[] = {"ntdll.dll", "msvcrt.dll"};
+        for (size_t i = 0; i < ARRAY_SIZE(user); i++) {
+            void *p = w64_lookup(user[i], symbol, 0, false);
+            if (p)
+                return p;
+        }
+    }
     if (e && (e->flags & W64F_NATIVE))
         return (void *)e->data;
     if (e && (e->flags & W64F_DATA))

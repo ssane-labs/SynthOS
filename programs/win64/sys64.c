@@ -1,9 +1,10 @@
-/* 64-bit layouts of system information: processors, UI language, class info. */
+/* 64-bit layouts of system information: processors, UI language, class info, the device tree. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 #include <commctrl.h>
+#include <setupapi.h>
 #define DIRECTINPUT_VERSION 0x0800
 #include <dinput.h>
 
@@ -174,6 +175,161 @@ static void input_test(void)
            dll != NULL, made, devices, kbd, acq, state, events, mouse, get ? get(0, pad) : 0);
 }
 
+/* the device tree through the 64-bit layouts of SP_DEVINFO_DATA and the interface structures */
+static void devices_test(void)
+{
+    static const GUID display_class = {0x4d36e968, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
+    static const GUID display_iface = {0x5b45201d, 0xf2f2, 0x4f3b, {0x85, 0xbb, 0x30, 0xff, 0x1f, 0x95, 0x35, 0x99}};
+    HMODULE dll = LoadLibraryA("setupapi.dll");
+    typedef HANDLE(WINAPI * get_fn)(const GUID *, const WCHAR *, HWND, DWORD);
+    typedef BOOL(WINAPI * enum_fn)(HANDLE, DWORD, SP_DEVINFO_DATA *);
+    typedef BOOL(WINAPI * prop_fn)(HANDLE, SP_DEVINFO_DATA *, DWORD, DWORD *, BYTE *, DWORD, DWORD *);
+    typedef BOOL(WINAPI * eni_fn)(HANDLE, SP_DEVINFO_DATA *, const GUID *, DWORD, SP_DEVICE_INTERFACE_DATA *);
+    typedef BOOL(WINAPI * det_fn)(HANDLE, SP_DEVICE_INTERFACE_DATA *, SP_DEVICE_INTERFACE_DETAIL_DATA_W *, DWORD,
+                                  DWORD *, SP_DEVINFO_DATA *);
+    get_fn get = dll ? (get_fn)(void *)GetProcAddress(dll, "SetupDiGetClassDevsW") : NULL;
+    enum_fn en = dll ? (enum_fn)(void *)GetProcAddress(dll, "SetupDiEnumDeviceInfo") : NULL;
+    prop_fn prop = dll ? (prop_fn)(void *)GetProcAddress(dll, "SetupDiGetDeviceRegistryPropertyW") : NULL;
+    eni_fn eni = dll ? (eni_fn)(void *)GetProcAddress(dll, "SetupDiEnumDeviceInterfaces") : NULL;
+    det_fn det = dll ? (det_fn)(void *)GetProcAddress(dll, "SetupDiGetDeviceInterfaceDetailW") : NULL;
+    if (!get || !en || !prop || !eni || !det) {
+        printf("devices64 missing\n");
+        return;
+    }
+    HANDLE set = get(&display_class, NULL, NULL, DIGCF_PRESENT);
+    SP_DEVINFO_DATA d = {sizeof(d)};
+    WCHAR hw[512] = L"";
+    BOOL found = en(set, 0, &d);
+    if (found)
+        prop(set, &d, SPDRP_HARDWAREID, NULL, (BYTE *)hw, sizeof(hw), NULL);
+    HANDLE ifs = get(&display_iface, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    SP_DEVICE_INTERFACE_DATA f = {sizeof(f)};
+    DWORD need = 0;
+    WCHAR path[8] = L"";
+    if (eni(ifs, NULL, &display_iface, 0, &f)) {
+        det(ifs, &f, NULL, 0, &need, NULL);
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W *dd = malloc(need);
+        dd->cbSize = sizeof(*dd);
+        if (det(ifs, &f, dd, need, NULL, NULL))
+            lstrcpynW(path, dd->DevicePath, 8);
+        free(dd);
+    }
+    printf("devices64 found=%d devinst=%d hw=%.21ls need>0=%d path=%ls\n", found, d.DevInst > 1, hw, need > 0, path);
+}
+
+/* INF files through the 64-bit INFCONTEXT, whose two pointers take 8 bytes each */
+static void inf_test(void)
+{
+    static const char text[] = "[Version]\r\nClass=Net\r\n[Models]\r\nFirst = a, b\r\nSecond = c, 0x10, d\r\n";
+    HANDLE f = CreateFileA("C:\\inf64.inf", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD done;
+    WriteFile(f, text, sizeof(text) - 1, &done, NULL);
+    CloseHandle(f);
+    HMODULE dll = LoadLibraryA("setupapi.dll");
+    typedef HANDLE(WINAPI * open_fn)(const WCHAR *, const WCHAR *, DWORD, UINT *);
+    typedef BOOL(WINAPI * first_fn)(HANDLE, const WCHAR *, const WCHAR *, INFCONTEXT *);
+    typedef BOOL(WINAPI * next_fn)(INFCONTEXT *, INFCONTEXT *);
+    typedef BOOL(WINAPI * str_fn)(INFCONTEXT *, DWORD, WCHAR *, DWORD, DWORD *);
+    typedef BOOL(WINAPI * int_fn)(INFCONTEXT *, DWORD, INT *);
+    typedef DWORD(WINAPI * count_fn)(INFCONTEXT *);
+    open_fn open = dll ? (open_fn)(void *)GetProcAddress(dll, "SetupOpenInfFileW") : NULL;
+    first_fn first = dll ? (first_fn)(void *)GetProcAddress(dll, "SetupFindFirstLineW") : NULL;
+    next_fn next = dll ? (next_fn)(void *)GetProcAddress(dll, "SetupFindNextLine") : NULL;
+    str_fn str = dll ? (str_fn)(void *)GetProcAddress(dll, "SetupGetStringFieldW") : NULL;
+    int_fn num = dll ? (int_fn)(void *)GetProcAddress(dll, "SetupGetIntField") : NULL;
+    count_fn fields = dll ? (count_fn)(void *)GetProcAddress(dll, "SetupGetFieldCount") : NULL;
+    if (!open || !first || !next || !str || !num || !fields) {
+        printf("inf64 missing\n");
+        return;
+    }
+    HANDLE inf = open(L"C:\\inf64.inf", NULL, 2, NULL);
+    INFCONTEXT c;
+    WCHAR cls[16] = L"", key[16] = L"";
+    INT n = 0;
+    DWORD count = 0;
+    if (inf != INVALID_HANDLE_VALUE && first(inf, L"Version", L"Class", &c))
+        str(&c, 1, cls, 16, NULL);
+    if (inf != INVALID_HANDLE_VALUE && first(inf, L"Models", NULL, &c) && next(&c, &c)) {
+        str(&c, 0, key, 16, NULL);
+        num(&c, 2, &n);
+        count = fields(&c);
+    }
+    printf("inf64 open=%d class=%ls key=%ls int=%d fields=%lu\n", inf != INVALID_HANDLE_VALUE, cls, key, n, count);
+    DeleteFileA("C:\\inf64.inf");
+}
+
+/* a kernel driver (programs/win64/dll/synthdrv.c) started as a service, then used through its device */
+#define SYNTH_IOCTL(n, method) CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800 + (n), method, FILE_ANY_ACCESS)
+
+static void driver_test(void)
+{
+    char path[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, path, sizeof(path));
+    while (n && path[n - 1] != '\\')
+        n--;
+    strcpy(path + n, "synthdrv.sys");
+    SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+    SC_HANDLE svc = CreateServiceA(scm, "synthdrv", "SynthOS test driver", SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER,
+                                   SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, path, NULL, NULL, NULL, NULL, NULL);
+    if (!svc)
+        svc = OpenServiceA(scm, "synthdrv", SERVICE_ALL_ACCESS);
+    BOOL started = StartServiceA(svc, 0, NULL);
+    DWORD start_err = started ? 0 : GetLastError();
+    SERVICE_STATUS st = {0};
+    QueryServiceStatus(svc, &st);
+    HANDLE dev = CreateFileA("\\\\.\\SynthTest", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    char text[] = "hello", reversed[8] = {0};
+    DWORD got = 0;
+    DeviceIoControl(dev, SYNTH_IOCTL(0, METHOD_BUFFERED), text, 5, reversed, sizeof(reversed), &got, NULL);
+    ULONG numbers[3] = {10, 20, 30}, sum = 0;
+    DWORD sum_len = 0;
+    DeviceIoControl(dev, SYNTH_IOCTL(1, METHOD_NEITHER), numbers, sizeof(numbers), &sum, sizeof(sum), &sum_len,
+                    NULL);
+    char filled[5] = {0};
+    DWORD fill_len = 0;
+    DeviceIoControl(dev, SYNTH_IOCTL(2, METHOD_OUT_DIRECT), NULL, 0, filled, 4, &fill_len, NULL);
+    ULONG info[5] = {0};
+    DWORD info_len = 0;
+    DeviceIoControl(dev, SYNTH_IOCTL(3, METHOD_BUFFERED), NULL, 0, info, sizeof(info), &info_len, NULL);
+    /* the native call, as programs that skip kernel32 make it */
+    typedef LONG(NTAPI * nt_ioctl)(HANDLE, HANDLE, void *, void *, ULONG_PTR *, ULONG, void *, ULONG, void *,
+                                   ULONG);
+    nt_ioctl native = (nt_ioctl)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDeviceIoControlFile");
+    ULONG_PTR iosb[2] = {1, 1};
+    ULONG native_info[5] = {0};
+    LONG native_status = native ? native(dev, NULL, NULL, NULL, iosb, SYNTH_IOCTL(3, METHOD_BUFFERED), NULL, 0,
+                                         native_info, sizeof(native_info))
+                                : -1;
+    DWORD dummy;
+    BOOL bad = DeviceIoControl(dev, SYNTH_IOCTL(9, METHOD_BUFFERED), NULL, 0, NULL, 0, &dummy, NULL);
+    DWORD bad_err = GetLastError();
+    CloseHandle(dev);
+    SERVICE_STATUS stopped = {0};
+    BOOL stop = ControlService(svc, SERVICE_CONTROL_STOP, &stopped);
+    HANDLE again = CreateFileA("\\\\.\\SynthTest", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD again_err = GetLastError();
+    typedef struct {
+        USHORT Length, MaximumLength;
+        PWSTR Buffer;
+    } ustr;
+    typedef LONG(NTAPI * nt_driver)(ustr *);
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    nt_driver load = (nt_driver)(void *)GetProcAddress(ntdll, "NtLoadDriver");
+    nt_driver unload = (nt_driver)(void *)GetProcAddress(ntdll, "NtUnloadDriver");
+    WCHAR key[] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\synthdrv";
+    ustr us = {(USHORT)(wcslen(key) * 2), (USHORT)sizeof(key), key};
+    LONG loaded = load ? load(&us) : -1, unloaded = unload ? unload(&us) : -1;
+    DeleteService(svc);
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    printf("driver64 start=%d/%lu state=%lu open=%d reverse=%s/%lu neither=%lu/%lu direct=%s/%lu "
+           "info=%lu/%lu/%lu/%lu len=%lu native=%lx/%lu/%lu bad=%d/%lu stop=%d/%lu reopen=%d/%lu ntload=%lx/%lx\n",
+           started, start_err, st.dwCurrentState, dev != INVALID_HANDLE_VALUE, reversed, got, sum, sum_len, filled,
+           fill_len, info[0], info[1], info[3], info[4], info_len, (unsigned long)native_status,
+           (unsigned long)iosb[1], native_info[0], bad, bad_err, stop, stopped.dwCurrentState,
+           again != INVALID_HANDLE_VALUE, again_err, (unsigned long)loaded, (unsigned long)unloaded);
+}
+
 int main(void)
 {
     DWORD len = 0;
@@ -207,5 +363,8 @@ int main(void)
     sandbox_test();
     window_test();
     input_test();
+    devices_test();
+    inf_test();
+    driver_test();
     return 0;
 }
