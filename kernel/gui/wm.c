@@ -36,6 +36,8 @@ struct screen {
 static struct screen screens[MAX_SCREENS];
 #ifdef __x86_64__
 static void stop_page(const char *msg, int seconds);
+static bool hang_ask(void);
+static struct window *guarded_now; /* the window whose app code runs under a guard now */
 #endif
 static int screen_count;
 static struct rect compose_area;
@@ -745,7 +747,8 @@ struct rect wm_client_rect(const struct window *w)
    small one. */
 static bool shadowed(const struct window *w)
 {
-    return !(w->flags & (WIN_NOSHADOW | WIN_POPUP)) && floating(w);
+    (void)w; /* no shadows anywhere */
+    return false;
 }
 
 static struct rect outer_rect(const struct window *w)
@@ -921,7 +924,14 @@ static void guarded(struct window *w, void (*fn)(void *), struct app_call *a)
         return;
     }
 #endif
+#ifdef __x86_64__
+    struct window *was = guarded_now;
+    guarded_now = w;
     int r = hal_guard(fn, a);
+    guarded_now = was;
+#else
+    int r = hal_guard(fn, a);
+#endif
     if (!r)
         return;
 #ifdef __x86_64__
@@ -1121,6 +1131,11 @@ static struct ghost *ghost_new(enum anim_kind kind, struct window *w)
     g->ms = ghost_ms(kind, w->flags);
     g->anchor = w->anchor;
 #ifdef __x86_64__
+    /* a menu opened where the pointer is (a context menu) pours out of that point like a genie too */
+    if (rect_empty(g->anchor) && (w->flags & WIN_POPUP) && !(w->flags & (WIN_OVERLAY | WIN_PASSIVE)) &&
+        rect_contains((struct rect){w->frame.x - 24, w->frame.y - 24, w->frame.w + 48, w->frame.h + 48},
+                      mouse_x, mouse_y))
+        g->anchor = (struct rect){mouse_x - 6, mouse_y - 6, 12, 12};
     if (!rect_empty(w->anchor) && !(w->flags & WIN_POPUP)) /* a window pouring out of an icon takes longer */
         g->ms = (kind == ANIM_OPEN ? 380 : 260) * 100 / anim_speed;
 #endif
@@ -1371,7 +1386,8 @@ static void draw_ghosts(struct canvas *c, bool above)
                 continue;
             g->frame = w->frame;
             g->flags = w->flags;
-            g->anchor = w->anchor;
+            if (!rect_empty(w->anchor))
+                g->anchor = w->anchor;
             if (w->glass && style.glass != GLASS_SOLID) {
                 struct glass_look look;
                 glass_look_for(&look, w->flags & WIN_OVERLAY ? GLASS_OVERLAY : w->flags & WIN_POPUP ? GLASS_MENU : GLASS_WINDOW,
@@ -3743,15 +3759,7 @@ static uint32_t *render_cursor(const int *pts, int n)
         }
     for (int y = 0; y < CURSOR_SIZE; y++)
         for (int x = 0; x < CURSOR_SIZE; x++) {
-            unsigned shadow = 0;
-            for (int dy = -1; dy <= 1; dy++)
-                for (int dx = -1; dx <= 1; dx++) {
-                    int sx = x - 1 + dx, sy = y - 2 + dy;
-                    if (sx >= 0 && sy >= 0 && sx < CURSOR_SIZE && sy < CURSOR_SIZE)
-                        shadow += outline[sy * CURSOR_SIZE + sx];
-                }
-            shadow = shadow / 9 * 90 / 255;
-            uint32_t p = shadow ? ALPHA(0, shadow) : 0;
+            uint32_t p = 0; /* no shadow under the pointer, only its outline */
             unsigned o = outline[y * CURSOR_SIZE + x], f = fill[y * CURSOR_SIZE + x];
             if (o) {
                 unsigned a = o + (p >> 24) * (255 - o) / 255;
@@ -3822,8 +3830,10 @@ static bool setup_screens(const struct framebuffer *fbs, const struct rect *orig
     }
     screen_count = made;
 #ifdef __x86_64__
-    if (made)
+    if (made) {
         panic_page = stop_page;
+        guard_hang_ask = hang_ask;
+    }
 #endif
     return made > 0;
 }
@@ -3831,6 +3841,122 @@ static bool setup_screens(const struct framebuffer *fbs, const struct rect *orig
 #ifdef __x86_64__
 /* The stop page, when the system has to restart: what happened in plain words, the countdown and the two
    keys, the technical line last (seconds < 0: the countdown is held). Drawn straight into the screens. */
+/* "Not responding", asked in the stuck app's place (arch_guard_ask): the desktop cannot draw while the app
+   holds it, so the question is drawn straight on the screens over what they show, and answered with the
+   pointer or the keys (Enter closes, Esc waits). Wait puts the picture back and returns into the app;
+   arch_guard_ask asks again 30 seconds later if it is still stuck. */
+#define HANG_W 448
+#define HANG_H 196
+
+static void hang_draw(struct canvas *c, struct rect card, const char *name, int hot)
+{
+    bool dark = style.dark;
+    gfx_round(c, card, 38, dark ? RGBA(30, 30, 34, 236) : RGBA(250, 250, 252, 236));
+    gfx_round_frame(c, card, 38, dark ? ALPHA(0xffffffffu, 70) : ALPHA(0, 22));
+    uint32_t text = dark ? RGB(245, 245, 247) : RGB(28, 28, 30);
+    char title[96];
+    ksnprintf(title, sizeof(title), "\"%s\" is not responding", name);
+    gfx_text_box(c, (struct rect){card.x + 22, card.y + 23, card.w - 44, 26}, &font_title, title, text,
+                 ALIGN_CENTER);
+    gfx_text_box(c, (struct rect){card.x + 22, card.y + 56, card.w - 44, 20}, &font_sans,
+                 "You can wait for it to respond or close it.", ALPHA(text, 170), ALIGN_CENTER);
+    gfx_text_box(c, (struct rect){card.x + 22, card.y + 76, card.w - 44, 20}, &font_sans,
+                 "If you close it, changes you have not saved may be lost.", ALPHA(text, 170), ALIGN_CENTER);
+    static const char *const labels[] = {"Close the App", "Wait"};
+    int bw = (card.w - 14 * 2 - 10) / 2;
+    for (int i = 0; i < 2; i++) {
+        struct rect b = {card.x + 14 + i * (bw + 10), card.y + card.h - 14 - 48, bw, 48};
+        uint32_t fill = i == 0 ? style.accent | 0xff000000u
+                        : dark ? RGBA(255, 255, 255, 40)
+                               : RGBA(0, 0, 0, 14);
+        if (hot == i)
+            fill = i == 0 ? color_shade(fill, 18) : dark ? RGBA(255, 255, 255, 64) : RGBA(0, 0, 0, 26);
+        gfx_round(c, b, 24, fill);
+        gfx_text_box(c, b, &font_bold, labels[i], i == 0 ? RGB(255, 255, 255) : text, ALIGN_CENTER);
+    }
+}
+
+static int hang_button(struct rect card, int x, int y)
+{
+    int bw = (card.w - 14 * 2 - 10) / 2;
+    for (int i = 0; i < 2; i++)
+        if (rect_contains((struct rect){card.x + 14 + i * (bw + 10), card.y + card.h - 14 - 48, bw, 48}, x,
+                          y))
+            return i;
+    return -1;
+}
+
+static bool hang_ask(void)
+{
+    if (!screen_count)
+        return true;
+    char name[48];
+    struct window *w = guarded_now;
+    str_copy(name,
+             w && wm_window_alive(w) ? (w->app        ? w->app->name
+                                        : w->title[0] ? w->title
+                                                      : "The app")
+                                     : "The app",
+             sizeof(name));
+    struct screen *sc = &screens[0];
+    struct rect a = sc->area;
+    struct rect card = {a.x + (a.w - MIN(HANG_W, a.w - 32)) / 2, a.y + (a.h - HANG_H) / 2,
+                        MIN(HANG_W, a.w - 32), HANG_H};
+    struct rect saved = rect_intersect((struct rect){card.x - 40, card.y - 30, card.w + 80, card.h + 80}, a);
+    uint32_t *keep = kmalloc((size_t)saved.w * (size_t)saved.h * 4);
+    struct canvas c = sc->back;
+    c.clip = a;
+    if (keep)
+        for (int y = 0; y < saved.h; y++)
+            memcpy(keep + y * saved.w, c.px + (saved.y + y) * c.stride + saved.x, (size_t)saved.w * 4);
+    bool was_rendering = rendering, was_busy = fb_busy;
+    rendering = false;
+    fb_busy = false;
+    int hot = -2, choice = -1;
+    unsigned buttons = 0;
+    while (choice < 0) {
+        int now_hot = hang_button(card, hw_x, hw_y);
+        if (now_hot != hot) {
+            hot = now_hot;
+            if (keep)
+                for (int y = 0; y < saved.h; y++)
+                    memcpy(c.px + (saved.y + y) * c.stride + saved.x, keep + y * saved.w,
+                           (size_t)saved.w * 4);
+            hang_draw(&c, card, name, hot);
+            flush(sc, saved);
+            hw_cursor_sync();
+        }
+        struct pointer_event ev;
+        while (hal_pointer_read(&ev)) {
+            if (buttons & 1 && !(ev.buttons & 1)) {
+                int b = hang_button(card, hw_x, hw_y);
+                if (b >= 0)
+                    choice = b;
+            }
+            buttons = ev.buttons;
+        }
+        int key = hal_key_read(0);
+        if (key == KEY_ENTER || key == '\r')
+            choice = 0;
+        else if (key == KEY_ESC)
+            choice = 1;
+        hal_delay_ms(10);
+    }
+    if (keep) {
+        for (int y = 0; y < saved.h; y++)
+            memcpy(c.px + (saved.y + y) * c.stride + saved.x, keep + y * saved.w, (size_t)saved.w * 4);
+        kfree(keep);
+    }
+    flush(sc, saved);
+    rendering = was_rendering;
+    fb_busy = was_busy;
+    hw_cursor_refresh();
+    if (choice == 1)
+        input_pump_at =
+            hal_ticks_ms(); /* waited: a new beat, so the next question is a full 30 seconds away */
+    return choice == 0;
+}
+
 static void stop_page(const char *msg, int seconds)
 {
     fb_busy = true;

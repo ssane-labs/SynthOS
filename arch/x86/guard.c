@@ -57,9 +57,25 @@ void arch_guard_catch(int vector, uintptr_t pc, uintptr_t address)
 extern char __apps_text_start[], __apps_text_end[];
 volatile uint64_t guard_sas_at;
 
+#ifdef __x86_64__
+/* An app stuck that long is asked about, as Windows does, instead of being closed at once: the timer
+   interrupt sends it to guard_ask_entry (isr.asm), which saves its registers and calls arch_guard_ask. The
+   desktop shows "not responding" there (guard_hang_ask): Close unwinds to the guard as before, Wait returns
+   into the app where it was, and the question comes again after WAIT_MS if it is still stuck. */
+#define WAIT_MS 30000
+bool (*guard_hang_ask)(void);
+uintptr_t guard_resume_pc;
+static volatile bool asking;
+static uint64_t quiet_until;
+#endif
+
 bool arch_guard_tick(uintptr_t pc)
 {
     uint64_t now = hal_ticks_ms();
+#ifdef __x86_64__
+    if (asking)
+        return false;
+#endif
 #ifdef __x86_64__
     static uint64_t prev, fresh;
     if (now - prev > 1000) /* the clock jumped: back from sleep */
@@ -80,7 +96,11 @@ bool arch_guard_tick(uintptr_t pc)
         return false;
 #ifdef __x86_64__ /* the 32-bit kernel has no room below 3.5 MiB for this */
     uint64_t beat = MAX(MAX(input_pump_at, g->start), fresh);
-    if (now - beat > HANG_ANY_MS || (now - beat > HANG_SAS_MS && guard_sas_at > beat))
+    if (now - beat > HANG_SAS_MS && guard_sas_at > beat)
+        return true; /* Ctrl+Alt+Del asks at once, even while waiting */
+    if (now < quiet_until)
+        return false;
+    if (now - beat > HANG_ANY_MS)
         return true;
 #endif
     g->ticks++;
@@ -90,6 +110,38 @@ bool arch_guard_tick(uintptr_t pc)
         return false;
     return now - g->start > HANG_MS && g->in_app * 4 >= g->ticks * 3;
 }
+
+#ifdef __x86_64__
+extern char guard_ask_entry[];
+
+/* where the timer interrupt resumes a stuck app: the question, or the unwind */
+uintptr_t arch_guard_redirect(uintptr_t pc)
+{
+    if (current && guard_hang_ask) {
+        guard_resume_pc = pc;
+        asking = true;
+        return (uintptr_t)guard_ask_entry;
+    }
+    return (uintptr_t)arch_guard_escape;
+}
+
+/* called by guard_ask_entry, in the stuck app's place with interrupts on */
+void arch_guard_ask(void)
+{
+    bool close = !current || guard_hang_ask();
+    uint64_t now = hal_ticks_ms();
+    guard_sas_at = 0;
+    if (close) {
+        asking = false;
+        arch_guard_escape();
+    }
+    klog("guard: an app stopped responding, the user chose to wait");
+    quiet_until = now + WAIT_MS;
+    current->start = now;
+    current->ticks = current->in_app = 0;
+    asking = false;
+}
+#endif
 
 void arch_guard_escape(void)
 {

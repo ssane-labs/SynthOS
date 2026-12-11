@@ -403,9 +403,10 @@ static const struct shadow_table *shadow_lookup(int radius, int size, int streng
 
 static void shadow_impl(struct canvas *c, struct rect r, int radius, int size, int strength, int dy, uint32_t color);
 
+/* No shadows anywhere: everything sits flat, set apart by its glass alone. */
 void gfx_drop_shadow(struct canvas *c, struct rect r, int radius, int size, int strength, int dy)
 {
-    shadow_impl(c, r, radius, size, strength, dy, 0);
+    (void)c, (void)r, (void)radius, (void)size, (void)strength, (void)dy;
 }
 
 void gfx_glow(struct canvas *c, struct rect r, int radius, int size, int strength, uint32_t color)
@@ -995,10 +996,8 @@ static void paint_tile(uint32_t *px, int size, const struct icon_tile *t)
     int64_t half = size * 39 * 8 / 96, mid = size * 4;
     int gx = size * 48 * 16 / 96, gy = size * 9 * 16 / 96, gr = size * 702 * 16 / 960;
 #ifdef __x86_64__
-    /* as macOS tiles: a soft shadow under the tile, a light rim along its top and a darker one at the bottom
-     */
-    int64_t drop = MAX(8, size * 12 * 8 / 960), soft = MAX(8, size * 22 * 8 / 960),
-            rim = MAX(8, size * 8 / 96);
+    /* as macOS tiles: a light rim along its top and a darker one at the bottom (no shadow) */
+    int64_t rim = MAX(8, size * 8 / 96);
 #endif
     for (int y = 0; y < size; y++) {
         uint32_t base = color_mix(t->top | 0xff000000u, t->bottom | 0xff000000u, (y * 2 + 1) * 255 / (size * 2));
@@ -1015,17 +1014,7 @@ static void paint_tile(uint32_t *px, int size, const struct icon_tile *t)
             }
 #ifdef __x86_64__
             int64_t cx = x * 8 + 4 - mid, cy = y * 8 + 4 - mid;
-            if (cover < 16) { /* the shadow, under what the edge leaves */
-                int sh = 0;
-                for (int j = 0; j < 4; j++)
-                    sh += in_shape(cx, cy - drop, half + soft * j / 3);
-                unsigned sa = (unsigned)sh * 16, fa0 = fg >> 24;
-                if (sa && fa0 < 255 && !cover) {
-                    unsigned oa = fa0 + sa * (255 - fa0) / 255;
-                    uint32_t m = color_mix(0xff000000u, fg | 0xff000000u, oa ? (int)(fa0 * 255 / oa) : 0);
-                    *dst = (m & 0xffffffu) | (uint32_t)oa << 24;
-                }
-            }
+            (void)fg;
 #endif
             if (!cover)
                 continue;

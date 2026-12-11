@@ -94,4 +94,42 @@ isr_table:
 %assign i i + 1
 %endrep
 
+
+section .text
+
+; A stuck app asked about (arch_guard_redirect): the timer interrupt returns here instead of into the app.
+; Its registers and flags are kept, arch_guard_ask shows the question, and "Wait" returns where it was.
+extern guard_resume_pc
+extern arch_guard_ask
+global guard_ask_entry
+guard_ask_entry:
+    push qword [rel guard_resume_pc]
+    pushfq
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push rbx
+    mov rbx, rsp
+    and rsp, -16
+    call arch_guard_ask
+    mov rsp, rbx
+    pop rbx
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    popfq
+    ret
+
 section .note.GNU-stack noalloc noexec nowrite progbits

@@ -1476,6 +1476,18 @@ static BOOL create_process(const char *app, const char *cmdline, const void *sta
                                                           : NULL;
         handles = w32_inherit_collect(list, count);
     }
+    /* a pseudo console (ConPTY): the child's standard handles are its pipes */
+    uint32_t with_pty[18];
+    void *pc =
+        (flags & 0x80000) && startup ? w32_attribute_value(((void *const *)startup)[17], 0x20016u) : NULL;
+    HANDLE pty_in, pty_out;
+    if (pc && w32_pseudo_console(pc, &pty_in, &pty_out)) {
+        memcpy(with_pty, startup, sizeof(with_pty));
+        with_pty[11] |= 0x100; /* STARTF_USESTDHANDLES */
+        with_pty[14] = (uint32_t)(uintptr_t)pty_in;
+        with_pty[15] = with_pty[16] = (uint32_t)(uintptr_t)pty_out;
+        startup = with_pty;
+    }
     w32_spawn_suspended = (flags & 4) != 0;
     int err = spawn(app, cmdline, startup, &code, &child, env, wide_env, dir, handles);
     w32_spawn_suspended = false;

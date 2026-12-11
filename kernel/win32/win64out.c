@@ -24,6 +24,7 @@ static const struct w64_export out_exports[] = {
     W64_OUT("ConvertSecurityDescriptorToStringSecurityDescriptorW", A(3)),
     W64_OUT("CreateEnvironmentBlock", A(0)),
     W64_OUT("CreatePipe", A(0) | A(1)),
+    W64_OUT("CreatePseudoConsole", A(4)),
     W64_OUT("CryptAcquireContextA", A(0)),
     W64_OUT("CryptAcquireContextW", A(0)),
     W64_OUT("CryptCreateHash", A(4)),
@@ -145,8 +146,26 @@ static uint64_t h_unprotect(uint64_t *a, const uint64_t *f, void *t)
     return ok;
 }
 
+/* a 64-bit integer argument takes two 32-bit slots, low half first */
+#define LO(v) ((uint32_t)(v))
+#define HI(v) ((uint32_t)((uint64_t)(v) >> 32))
+
+/* GetDurationFormat(Ex)(locale, flags, SYSTEMTIME *, ULONGLONG duration, format, out, cap) */
+static uint64_t h_duration(uint64_t *a, const uint64_t *f, void *t)
+{
+    return w64_sx((uint32_t)T32(t, U(w64_ptr(a[0])), (uint32_t)a[1], U(w64_ptr(a[2])), LO(a[3]), HI(a[3]),
+                                U(w64_ptr(a[4])), U(w64_ptr(a[5])), (uint32_t)a[6]));
+}
+
+/* SetXStateFeaturesMask(CONTEXT *, DWORD64 mask) */
+static uint64_t h_xstate_mask(uint64_t *a, const uint64_t *f, void *t)
+{
+    return (uint32_t)T32(t, U(w64_ptr(a[0])), LO(a[1]), HI(a[1]));
+}
+
 static const struct w64_export blob_exports[] = {
-    W64_FN("CryptProtectData", h_protect),
+    W64_FN("GetDurationFormat", h_duration),        W64_FN("GetDurationFormatEx", h_duration),
+    W64_FN("SetXStateFeaturesMask", h_xstate_mask), W64_FN("CryptProtectData", h_protect),
     W64_FN("CryptUnprotectData", h_unprotect),
 };
 W64_EXPORTS(blob_module, "*", blob_exports);

@@ -12,6 +12,7 @@
 #include <synth/log.h>
 #include <synth/module.h>
 #include <synth/net.h>
+#include <synth/ntk.h>
 #include <synth/path.h>
 #include <synth/picture.h>
 #include <synth/power.h>
@@ -87,6 +88,12 @@ static int want_w[MAX_SCREENS], want_h[MAX_SCREENS];
 static int main_hal; /* which display is the main one, setting maindisplay */
 #endif
 static char arrange[8] = "right";
+#ifdef __x86_64__
+/* setting displaypos: where each display was dragged to in Settings, by display, from the main one's corner
+ */
+static int pos_x[MAX_SCREENS], pos_y[MAX_SCREENS];
+static bool pos_set[MAX_SCREENS];
+#endif
 static int display_hal[MAX_SCREENS];
 static int display_count;
 
@@ -129,15 +136,34 @@ static int open_displays(struct framebuffer *fbs, struct rect *origins)
     int w0, h0;
     wm_display_size(&fbs[0], 0, &w0, &h0, NULL, NULL);
     origins[0] = (struct rect){0, 0, w0, h0};
-    int right = w0, bottom = h0;
+    int right = w0, bottom = h0, left = 0, top = 0;
     for (int i = 1; i < n; i++) {
         int w, h;
         wm_display_size(&fbs[i], i, &w, &h, NULL, NULL);
-        if (!strcmp(arrange, "left"))
-            origins[i] = (struct rect){-w * i, 0, w, h};
-        else if (!strcmp(arrange, "above"))
-            origins[i] = (struct rect){0, -h * i, w, h};
-        else if (!strcmp(arrange, "below")) {
+#ifdef __x86_64__
+        int hal = display_hal[i];
+        if (pos_set[hal]) { /* where it was dragged to in Settings, unless that now overlaps another */
+            struct rect at = {pos_x[hal], pos_y[hal], w, h};
+            bool free = true;
+            for (int k = 0; k < i && free; k++)
+                free = rect_empty(rect_intersect(at, origins[k]));
+            if (free) {
+                origins[i] = at;
+                right = MAX(right, at.x + w);
+                bottom = MAX(bottom, at.y + h);
+                left = MIN(left, at.x);
+                top = MIN(top, at.y);
+                continue;
+            }
+        }
+#endif
+        if (!strcmp(arrange, "left")) {
+            left -= w;
+            origins[i] = (struct rect){left, 0, w, h};
+        } else if (!strcmp(arrange, "above")) {
+            top -= h;
+            origins[i] = (struct rect){0, top, w, h};
+        } else if (!strcmp(arrange, "below")) {
             origins[i] = (struct rect){0, bottom, w, h};
             bottom += h;
         } else {
@@ -2545,6 +2571,9 @@ static void pump_turn(void *arg)
         net_at = now;
         net_poll();
     }
+#ifdef __x86_64__
+    ntk_service(); /* timers of Windows kernel drivers */
+#endif
     if (busy)
         last_input = now;
     else if (lock_minutes && now - last_input > (uint64_t)lock_minutes * 60000 && !gui_locked() &&
@@ -3048,7 +3077,7 @@ int gui_glass_effect(void)
 }
 
 #ifdef __x86_64__
-static bool glass_frame = true; /* a clear line round every glass surface (setting "glassframe") */
+static bool glass_frame = false; /* a clear line round every glass surface (setting "glassframe") */
 
 bool gui_glass_frame(void)
 {
@@ -3278,6 +3307,53 @@ static int set_main(struct shell *sh, const char *value)
         gui_displays_changed();
     return 0;
 }
+
+static void get_pos(char *buf, size_t cap)
+{
+    buf[0] = 0;
+    for (int i = 0; i < MAX_SCREENS; i++)
+        if (pos_set[i]) {
+            char one[32];
+            ksnprintf(one, sizeof(one), "%s%d:%d:%d", buf[0] ? "," : "", i + 1, pos_x[i], pos_y[i]);
+            str_append(buf, one, cap);
+        }
+}
+
+/* "display:x:y,…" (display from 1, x and y in points from the main display's top left), or empty */
+static int set_pos(struct shell *sh, const char *value)
+{
+    UNUSED(sh);
+    int x[MAX_SCREENS] = {0}, y[MAX_SCREENS] = {0};
+    bool set[MAX_SCREENS] = {0};
+    const char *p = value;
+    while (*p) {
+        const char *end;
+        long d = str_to_long(p, &end, 10), vx, vy;
+        if (end == p || *end != ':' || d < 1 || d > MAX_SCREENS)
+            return E_INVAL;
+        p = end + 1;
+        vx = str_to_long(p, &end, 10);
+        if (end == p || *end != ':' || vx < -32000 || vx > 32000)
+            return E_INVAL;
+        p = end + 1;
+        vy = str_to_long(p, &end, 10);
+        if (end == p || (*end && *end != ',') || vy < -32000 || vy > 32000)
+            return E_INVAL;
+        p = *end ? end + 1 : end;
+        x[d - 1] = (int)vx, y[d - 1] = (int)vy, set[d - 1] = true;
+    }
+    memcpy(pos_x, x, sizeof(x));
+    memcpy(pos_y, y, sizeof(y));
+    memcpy(pos_set, set, sizeof(set));
+    if (active)
+        gui_displays_changed();
+    return 0;
+}
+
+static const struct setting s_pos = {
+    "displaypos", "display:x:y,…", "where each other display sits next to the main one (Settings > Displays)",
+    get_pos, set_pos};
+SETTING(s_pos);
 
 static const struct setting s_main = {"maindisplay", "1|2|…", "which monitor has the Dock and the menu bar",
                                       get_main, set_main};

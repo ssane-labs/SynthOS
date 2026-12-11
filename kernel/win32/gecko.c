@@ -273,8 +273,27 @@ STUB(NtQueryDirectoryObject, 7, 0x8000001au, 0)
 /* no object-manager links to open and no drivers to load; programs probing for them carry on without */
 STUB(NtOpenSymbolicLinkObject, 3, 0xc0000034u, 0)
 STUB(NtQuerySymbolicLinkObject, 3, 0xc0000008u, 0)
-STUB(NtLoadDriver, 1, 0xc0000061u, 0)
-STUB(NtUnloadDriver, 1, 0xc0000061u, 0)
+/* drivers load into the driver host (kernel/ntk) as the service the registry path names */
+static uint32_t load_driver(const uint16_t *us, bool load)
+{
+    if (!us)
+        return 0xc000000du; /* STATUS_INVALID_PARAMETER */
+    const WCHAR *buf = (const WCHAR *)(uintptr_t)(us[2] | (uint32_t)us[3] << 16);
+    char path[260];
+    size_t n = w32_wide_to_cp(buf, us[0] / 2, path, sizeof(path) - 1, 65001);
+    path[MIN(n, sizeof(path) - 1)] = 0;
+    return w32_nt_load_driver(path, load);
+}
+
+static uint32_t WINAPI NtLoadDriver(const uint16_t *us)
+{
+    return load_driver(us, true);
+}
+
+static uint32_t WINAPI NtUnloadDriver(const uint16_t *us)
+{
+    return load_driver(us, false);
+}
 STUB0(RtlGetUnloadEventTrace, 0)
 STUB(DevNodeStatus, 4, 0xd, 0)
 
@@ -516,6 +535,7 @@ static const struct w32_export gecko_ntdll[] = {
     W32_FN(NtUnloadDriver),
     W32_AS("ZwOpenSymbolicLinkObject", NtOpenSymbolicLinkObject),
     W32_AS("ZwLoadDriver", NtLoadDriver),
+    W32_AS("ZwUnloadDriver", NtUnloadDriver),
     W32_FN(RtlGetUnloadEventTrace),
     W32_FN(RtlGetUnloadEventTraceEx),
 #endif

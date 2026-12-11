@@ -559,6 +559,29 @@ int vmm_high_alias(uint64_t vaddr, uintptr_t low)
     return 0;
 }
 
+/* a page of the top half (0xffff8... and up, outside DIRECT) the same in every address space; the PML4 entry
+   it needs goes into every existing space as well as the boot one new spaces copy */
+int vmm_kernel_alias(uint64_t vaddr, uintptr_t low)
+{
+    uint64_t e = pte_value(low & ~4095ull);
+    unsigned slot = (unsigned)((vaddr >> 39) & 511);
+    if (!(e & P_PRESENT) || slot < 257 || vaddr >> 48 != 0xffff)
+        return -1;
+    bool fresh = !(boot_pml4[slot] & P_PRESENT);
+    uint64_t *t = boot_pml4;
+    for (int sh = 39; sh >= 21; sh -= 9) {
+        t = next_level(&t[(vaddr >> sh) & 511], true, 0);
+        if (!t)
+            return -1;
+    }
+    t[(vaddr >> 12) & 511] = (e & P_ADDR) | P_PRESENT | P_WRITE;
+    if (fresh)
+        for (struct vmm_space *sp = spaces; sp; sp = sp->next)
+            sp->pml4[slot] = boot_pml4[slot];
+    flush_all();
+    return 0;
+}
+
 void vmm_high_unmap(uint64_t vaddr, uint64_t size)
 {
     bool any = false;

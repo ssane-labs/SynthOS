@@ -134,6 +134,7 @@ enum w32_object_type {
     WH_SCM,
     WH_SNAPSHOT,
     WH_AFD,
+    WH_KDEV, /* a device a kernel driver created (\\.\Name); value is the driver host's handle */
 };
 
 enum w32_engine {
@@ -461,6 +462,8 @@ struct w32_inherit {
 struct w32_inherit *w32_inherit_collect(const HANDLE *list, int count);
 void w32_inherit_free(struct w32_inherit *in);
 HANDLE w32_handle_put(struct w32_process *p, struct w32_object *o);
+void *w32_attribute_value(const void *attributes, uint32_t attribute);
+bool w32_pseudo_console(void *hpc, HANDLE *in, HANDLE *out);
 const HANDLE *w32_attribute_handles(const void *attributes, int *count);
 HANDLE w32_inheritable(HANDLE h, const void *sa);
 const char *w32_pipe_name(HANDLE h);
@@ -708,6 +711,9 @@ void w32_reg_key_ref(struct reg_key *k);
 void w32_reg_key_unref(struct reg_key *k);
 void w32_registry_flush(void);
 bool w32_reg_read(const char *path, const char *name, char *out, size_t cap);
+bool w32_reg_get(const char *path, const char *name, uint32_t *type, void *data, uint32_t *size);
+bool w32_reg_key(const char *path, bool create);
+bool w32_reg_nth(const char *path, bool values, uint32_t n, char *out, size_t cap);
 bool w32_reg_write(const char *path, const char *name, const char *text);
 bool w32_reg_set(const char *path, const char *name, uint32_t type, const void *data, uint32_t size);
 bool w32_reg_delete_value(const char *path, const char *name);
@@ -745,6 +751,9 @@ void w32_desktop_turn(void);
 void w32_preempt(void);
 void w32_input_boost(void);
 uint32_t w32_thread_id(void);
+DWORD w32_kdev_error(int status);
+uint32_t w32_nt_load_driver(const char *registry_path, bool load);
+    /* an NTSTATUS */ /* the Win32 error for a kernel driver's NTSTATUS */
 bool w32_readable(const void *p, size_t size);
 void w32_idle(int ms);
 void w32_gui_cleanup(void);
