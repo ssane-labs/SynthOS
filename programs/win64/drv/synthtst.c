@@ -6,6 +6,7 @@
 #define IOCTL_SUM_DIRECT CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_OUT_DIRECT, FILE_ANY_ACCESS)
 #define IOCTL_INFO CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_NEITHER, FILE_ANY_ACCESS)
 #define IOCTL_TIMER CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_REGISTRY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 static UNICODE_STRING dev_name = RTL_CONSTANT_STRING(L"\\Device\\SynthTest");
 static UNICODE_STRING link_name = RTL_CONSTANT_STRING(L"\\DosDevices\\SynthTest");
@@ -16,6 +17,7 @@ static FAST_MUTEX lock;
 static KTIMER ticker, once;
 static KDPC tick_dpc;
 static volatile LONG ticks;
+static ULONG reg_found[4]; /* what DriverEntry read from its service key */
 
 static void on_tick(PKDPC dpc, PVOID ctx, PVOID a, PVOID b)
 {
@@ -126,6 +128,11 @@ static NTSTATUS on_ioctl(PDEVICE_OBJECT dev, PIRP irp)
         b[1] = (w == STATUS_SUCCESS) | (was ? 2 : 0) | (KeReadStateTimer(&once) ? 4 : 0);
         return finish(irp, STATUS_SUCCESS, 8);
     }
+    case IOCTL_REGISTRY:
+        if (out < sizeof(reg_found))
+            return finish(irp, STATUS_BUFFER_TOO_SMALL, 0);
+        RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, reg_found, sizeof(reg_found));
+        return finish(irp, STATUS_SUCCESS, sizeof(reg_found));
     }
     return finish(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
 }
@@ -138,9 +145,53 @@ static void on_unload(PDRIVER_OBJECT drv)
     DbgPrint("synthtst: unloaded\n");
 }
 
+/* the service key: its Type through ZwQueryValueKey, Parameters\Magic through RtlQueryRegistryValues (with a
+   default for one that is missing), the number of values, and Loaded written back */
+static void read_registry(PUNICODE_STRING registry)
+{
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key;
+    InitializeObjectAttributes(&oa, registry, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(ZwOpenKey(&key, KEY_READ | KEY_WRITE, &oa))) {
+        UNICODE_STRING type = RTL_CONSTANT_STRING(L"Type"), loaded = RTL_CONSTANT_STRING(L"Loaded");
+        UCHAR buf[64];
+        ULONG got = 0;
+        if (NT_SUCCESS(ZwQueryValueKey(key, &type, KeyValuePartialInformation, buf, sizeof(buf), &got)))
+            reg_found[0] = *(ULONG *)((KEY_VALUE_PARTIAL_INFORMATION *)buf)->Data;
+        ULONG n = 0;
+        while (ZwEnumerateValueKey(key, n, KeyValueBasicInformation, buf, sizeof(buf), &got) !=
+                   STATUS_NO_MORE_ENTRIES &&
+               n < 100)
+            n++;
+        reg_found[2] = n;
+        ULONG one = 1;
+        ZwSetValueKey(key, &loaded, 0, REG_DWORD, &one, sizeof(one));
+        ZwClose(key);
+    }
+    WCHAR path[200];
+    UNICODE_STRING p = {0, sizeof(path), path};
+    RtlCopyUnicodeString(&p, registry);
+    RtlAppendUnicodeToString(&p, L"\\Parameters");
+    ULONG magic = 0, missing = 0, fallback = 7;
+    RTL_QUERY_REGISTRY_TABLE table[3];
+    RtlZeroMemory(table, sizeof(table));
+    table[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
+    table[0].Name = L"Magic";
+    table[0].EntryContext = &magic;
+    table[1].Flags = RTL_QUERY_REGISTRY_DIRECT;
+    table[1].Name = L"Missing";
+    table[1].EntryContext = &missing;
+    table[1].DefaultType = REG_DWORD;
+    table[1].DefaultData = &fallback;
+    table[1].DefaultLength = sizeof(fallback);
+    if (NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, path, table, NULL, NULL)))
+        reg_found[1] = magic * 100 + missing;
+    reg_found[3] = 1;
+}
+
 NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING registry)
 {
-    UNREFERENCED_PARAMETER(registry);
+    read_registry(registry);
     PDEVICE_OBJECT dev;
     NTSTATUS s = IoCreateDevice(drv, 0, &dev_name, FILE_DEVICE_UNKNOWN, 0, FALSE, &dev);
     if (!NT_SUCCESS(s))

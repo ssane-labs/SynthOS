@@ -911,5 +911,8 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
 - [ ] Не поддерживаются и отклоняются с понятным сообщением: драйверы WDF/KMDF (`WDFLDR.SYS`), видеодрайверы WDDM
   (`dxgkrnl`, `VIDEOPRT`) — то есть официальные драйверы видеокарт NVIDIA/AMD/Intel работать не будут; им нужен
   весь графический стек Windows.
-- [ ] PnP (AddDevice, IRP_MJ_PNP), прерывания (IoConnectInterrupt), DMA‑адаптеры, реестр для драйверов, таймеры
-  Ke (сейчас не срабатывают), 32‑битные драйверы.
+- [x] Таймеры Ke с DPC (срабатывают из ожиданий ядра), NtLoadDriver/NtUnloadDriver.
+- [x] Реестр для драйверов: Zw*Key (открыть/создать/прочитать/перечислить/записать), RtlQueryRegistryValues
+  (DIRECT, обратные вызовы, SUBKEY, значения по умолчанию), RtlWriteRegistryValue — тот же реестр, что у программ.
+- [ ] PnP (AddDevice, IRP_MJ_PNP), прерывания (IoConnectInterrupt), DMA‑адаптеры, системные потоки
+  (PsCreateSystemThread), 32‑битные драйверы.

@@ -9,6 +9,7 @@
 #define IOCTL_SUM_DIRECT CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_OUT_DIRECT, FILE_ANY_ACCESS)
 #define IOCTL_INFO CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_NEITHER, FILE_ANY_ACCESS)
 #define IOCTL_TIMER CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_REGISTRY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 int main(void)
 {
@@ -23,6 +24,13 @@ int main(void)
                        SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, path, NULL, NULL, NULL, NULL, NULL);
     if (!svc)
         svc = OpenServiceA(scm, "SynthTst", SERVICE_ALL_ACCESS);
+    HKEY params;
+    DWORD magic = 42;
+    if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\SynthTst\\Parameters", 0,
+                        NULL, 0, KEY_ALL_ACCESS, NULL, &params, NULL) == ERROR_SUCCESS) {
+        RegSetValueExA(params, "Magic", 0, REG_DWORD, (const BYTE *)&magic, 4);
+        RegCloseKey(params);
+    }
     BOOL started = svc && StartServiceA(svc, 0, NULL);
     printf("kdrv start %d err %lu\n", started, started ? 0 : GetLastError());
     HANDLE none = CreateFileA("\\\\.\\NoSuchDevice", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
@@ -49,6 +57,13 @@ int main(void)
     DWORD got = 0;
     BOOL rd = ReadFile(h, buf, sizeof(buf), &got, NULL);
     printf("kdrv rw %d %lu %d %lu %s\n", ok, n, rd, got, buf);
+    DWORD rv[4] = {0};
+    ok = DeviceIoControl(h, IOCTL_REGISTRY, NULL, 0, rv, sizeof(rv), &n, NULL);
+    DWORD loaded = 0, size = 4;
+    RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\SynthTst", "Loaded",
+                 RRF_RT_REG_DWORD, NULL, &loaded, &size);
+    printf("kdrv registry %d type %lu params %lu values %d read %lu loaded %lu\n", ok, rv[0], rv[1],
+           rv[2] >= 4, rv[3], loaded);
     DWORD t[2] = {0, 0};
     DeviceIoControl(h, IOCTL_TIMER, t, 4, t, 8, &n, NULL);
     Sleep(200);

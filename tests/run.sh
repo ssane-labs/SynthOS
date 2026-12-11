@@ -1622,6 +1622,8 @@ grep "kdrv bad" /tmp/kdrv.txt
 kdrv bad 0 err 1
 grep "kdrv rw" /tmp/kdrv.txt
 kdrv rw 1 6 1 6 stored
+grep "kdrv registry" /tmp/kdrv.txt
+kdrv registry 1 type 1 params 4207 values 1 read 1 loaded 1
 grep "kdrv timer" /tmp/kdrv.txt
 kdrv timer 1 ticks 1 wait 7
 grep "kdrv stop" /tmp/kdrv.txt; grep "kdrv gone" /tmp/kdrv.txt

@@ -940,11 +940,422 @@ static MS uint8_t PsGetVersion(uint32_t *major, uint32_t *minor, uint32_t *build
     return 0;
 }
 
-static MS NTSTATUS RtlQueryRegistryValues(uint32_t relative, const uint16_t *path, void *table, void *ctx,
-                                          void *env)
+/* ---- the registry: the Windows subsystem's (kernel/win32/registry.c), the same one programs see */
+
+bool w32_reg_get(const char *path, const char *name, uint32_t *type, void *data, uint32_t *size);
+bool w32_reg_key(const char *path, bool create);
+bool w32_reg_nth(const char *path, bool values, uint32_t n, char *out, size_t cap);
+bool w32_reg_set(const char *path, const char *name, uint32_t type, const void *data, uint32_t size);
+bool w32_reg_delete_value(const char *path, const char *name);
+
+#define STATUS_NO_MORE_ENTRIES ((NTSTATUS)0x8000001au)
+#define STATUS_BUFFER_OVERFLOW ((NTSTATUS)0x80000005u)
+#define REG_PATH 260
+#define MAX_KEYS 64
+#define KEY_HANDLE_BASE 0x7e000000u
+
+static char *open_keys[MAX_KEYS]; /* the registry path of each key a driver holds open */
+
+static void narrow_w(const uint16_t *w, size_t len, char *out, size_t cap)
 {
-    (void)relative, (void)path, (void)table, (void)ctx, (void)env;
-    return STATUS_OBJECT_NAME_NOT_FOUND;
+    size_t n = 0;
+    for (size_t i = 0; w && i < len && w[i] && n + 1 < cap; i++)
+        out[n++] = w[i] < 128 ? (char)w[i] : '?';
+    out[n] = 0;
+}
+
+static size_t wlen(const uint16_t *w)
+{
+    size_t n = 0;
+    while (w && w[n])
+        n++;
+    return n;
+}
+
+/* \Registry\Machine\X -> HKLM\X, \Registry\User\X -> HKU\X; anything else as it is */
+static void reg_native(const char *in, char *out, size_t cap)
+{
+    if (!str_ncasecmp(in, "\\Registry\\Machine", 17))
+        ksnprintf(out, cap, "HKLM%s", in + 17);
+    else if (!str_ncasecmp(in, "\\Registry\\User", 14))
+        ksnprintf(out, cap, "HKU%s", in + 14);
+    else
+        ksnprintf(out, cap, "%s", in);
+    size_t n = strlen(out);
+    while (n && out[n - 1] == '\\')
+        out[--n] = 0;
+}
+
+static const char *key_path(void *h)
+{
+    uintptr_t v = (uintptr_t)h;
+    if (v < KEY_HANDLE_BASE || v >= KEY_HANDLE_BASE + MAX_KEYS * 4u || (v & 3))
+        return NULL;
+    return open_keys[(v - KEY_HANDLE_BASE) / 4];
+}
+
+struct obj_attr { /* OBJECT_ATTRIBUTES */
+    uint32_t length, pad;
+    void *root;
+    const struct ustr *name;
+    uint32_t attributes;
+};
+
+/* the registry path OBJECT_ATTRIBUTES name, under its root key when it has one */
+static bool attr_path(const struct obj_attr *oa, char *out, size_t cap)
+{
+    char name[REG_PATH] = "";
+    if (!oa)
+        return false;
+    narrow(oa->name, name, sizeof(name));
+    if (oa->root) {
+        const char *base = key_path(oa->root);
+        if (!base)
+            return false;
+        ksnprintf(out, cap, name[0] ? "%s\\%s" : "%s", base, name);
+        return true;
+    }
+    reg_native(name, out, cap);
+    return true;
+}
+
+static NTSTATUS key_open(const char *path, bool create, void **out)
+{
+    if (!w32_reg_key(path, create))
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    for (int i = 0; i < MAX_KEYS; i++) {
+        if (open_keys[i])
+            continue;
+        size_t n = strlen(path) + 1;
+        if (!(open_keys[i] = kmalloc(n)))
+            return STATUS_INSUFFICIENT_RESOURCES;
+        memcpy(open_keys[i], path, n);
+        *out = (void *)(uintptr_t)(KEY_HANDLE_BASE + (uint32_t)i * 4u);
+        return STATUS_SUCCESS;
+    }
+    return STATUS_INSUFFICIENT_RESOURCES;
+}
+
+static MS NTSTATUS ZwOpenKey(void **out, uint32_t access, const struct obj_attr *oa)
+{
+    (void)access;
+    char path[REG_PATH];
+    if (!out || !attr_path(oa, path, sizeof(path)))
+        return STATUS_INVALID_PARAMETER;
+    *out = NULL;
+    return key_open(path, false, out);
+}
+
+static MS NTSTATUS ZwOpenKeyEx(void **out, uint32_t access, const struct obj_attr *oa, uint32_t options)
+{
+    (void)options;
+    return ZwOpenKey(out, access, oa);
+}
+
+static MS NTSTATUS ZwCreateKey(void **out, uint32_t access, const struct obj_attr *oa, uint32_t title,
+                               const struct ustr *cls, uint32_t options, uint32_t *disposition)
+{
+    (void)access, (void)title, (void)cls, (void)options;
+    char path[REG_PATH];
+    if (!out || !attr_path(oa, path, sizeof(path)))
+        return STATUS_INVALID_PARAMETER;
+    bool existed = w32_reg_key(path, false);
+    NTSTATUS st = key_open(path, true, out);
+    if (st == STATUS_SUCCESS && disposition)
+        *disposition = existed ? 2 : 1; /* REG_OPENED_EXISTING_KEY, REG_CREATED_NEW_KEY */
+    return st;
+}
+
+static MS NTSTATUS ZwClose(void *h)
+{
+    uintptr_t v = (uintptr_t)h;
+    if (key_path(h)) {
+        kfree(open_keys[(v - KEY_HANDLE_BASE) / 4]);
+        open_keys[(v - KEY_HANDLE_BASE) / 4] = NULL;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* KEY_VALUE_BASIC (0), FULL (1) or PARTIAL (2) information about one value */
+static NTSTATUS value_info(const char *path, const char *name, int cls, uint8_t *buf, uint32_t len,
+                           uint32_t *result)
+{
+    uint32_t type = 0, size = 0;
+    if (!w32_reg_get(path, name, &type, NULL, &size))
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    uint32_t nlen = (uint32_t)strlen(name) * 2;
+    uint32_t head = cls == 0 ? 12 : cls == 1 ? 20 : cls == 2 ? 12 : 0;
+    if (!head)
+        return STATUS_INVALID_PARAMETER;
+    uint32_t data_at = cls == 1 ? (head + nlen + 7) & ~7u : head;
+    uint32_t need = cls == 0 ? head + nlen : data_at + size;
+    if (result)
+        *result = need;
+    if (len < head)
+        return STATUS_BUFFER_TOO_SMALL;
+    uint32_t w[5] = {0, type, 0, 0, 0};
+    if (cls == 0)
+        w[2] = nlen;
+    else if (cls == 1)
+        w[2] = data_at, w[3] = size, w[4] = nlen;
+    else
+        w[2] = size;
+    memcpy(buf, w, head);
+    if (cls != 2)
+        for (uint32_t i = 0; i < nlen / 2 && head + i * 2 + 2 <= len; i++) {
+            uint16_t c = (uint8_t)name[i];
+            memcpy(buf + head + i * 2, &c, 2);
+        }
+    if (cls != 0 && len > data_at) {
+        uint32_t room = len - data_at;
+        w32_reg_get(path, name, NULL, buf + data_at, &room);
+    }
+    return len < need ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+}
+
+static MS NTSTATUS ZwQueryValueKey(void *h, const struct ustr *value, int cls, void *buf, uint32_t len,
+                                   uint32_t *result)
+{
+    const char *path = key_path(h);
+    char name[128] = "";
+    if (!path)
+        return STATUS_INVALID_HANDLE;
+    narrow(value, name, sizeof(name));
+    return value_info(path, name, cls, buf, len, result);
+}
+
+static MS NTSTATUS ZwEnumerateValueKey(void *h, uint32_t index, int cls, void *buf, uint32_t len,
+                                       uint32_t *result)
+{
+    const char *path = key_path(h);
+    char name[128];
+    if (!path)
+        return STATUS_INVALID_HANDLE;
+    if (!w32_reg_nth(path, true, index, name, sizeof(name)))
+        return STATUS_NO_MORE_ENTRIES;
+    return value_info(path, name, cls, buf, len, result);
+}
+
+/* KEY_BASIC_INFORMATION (0) or KEY_NODE_INFORMATION (1) of the nth subkey */
+static MS NTSTATUS ZwEnumerateKey(void *h, uint32_t index, int cls, void *buf, uint32_t len, uint32_t *result)
+{
+    const char *path = key_path(h);
+    char name[128];
+    if (!path)
+        return STATUS_INVALID_HANDLE;
+    if (!w32_reg_nth(path, false, index, name, sizeof(name)))
+        return STATUS_NO_MORE_ENTRIES;
+    uint32_t nlen = (uint32_t)strlen(name) * 2, head = cls == 0 ? 16 : cls == 1 ? 24 : 0;
+    if (!head)
+        return STATUS_INVALID_PARAMETER;
+    if (result)
+        *result = head + nlen;
+    if (len < head)
+        return STATUS_BUFFER_TOO_SMALL;
+    uint8_t *b = buf;
+    memset(b, 0, head);
+    if (cls == 1) { /* time, title index, class offset (none), class length, name length */
+        uint32_t no_class = 0xffffffffu;
+        memcpy(b + 12, &no_class, 4);
+    }
+    memcpy(b + head - 4, &nlen, 4); /* the name length comes last before the name */
+    for (uint32_t i = 0; i < nlen / 2 && head + i * 2 + 2 <= len; i++) {
+        uint16_t c = (uint8_t)name[i];
+        memcpy(b + head + i * 2, &c, 2);
+    }
+    return len < head + nlen ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+}
+
+static MS NTSTATUS ZwSetValueKey(void *h, const struct ustr *value, uint32_t title, uint32_t type,
+                                 const void *data, uint32_t size)
+{
+    (void)title;
+    const char *path = key_path(h);
+    char name[128] = "";
+    if (!path)
+        return STATUS_INVALID_HANDLE;
+    narrow(value, name, sizeof(name));
+    return w32_reg_set(path, name, type, data, size) ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+}
+
+static MS NTSTATUS ZwDeleteValueKey(void *h, const struct ustr *value)
+{
+    const char *path = key_path(h);
+    char name[128] = "";
+    if (!path)
+        return STATUS_INVALID_HANDLE;
+    narrow(value, name, sizeof(name));
+    return w32_reg_delete_value(path, name) ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+/* the key RtlQueryRegistryValues and RtlWriteRegistryValue mean by RelativeTo and Path */
+static bool relative_path(uint32_t relative, const uint16_t *path, char *out, size_t cap)
+{
+    static const char *const bases[] = {"",
+                                        "HKLM\\System\\CurrentControlSet\\Services",
+                                        "HKLM\\System\\CurrentControlSet\\Control",
+                                        "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion",
+                                        "HKLM\\Hardware\\DeviceMap",
+                                        "HKCU"};
+    char p[REG_PATH];
+    if (relative & 0x40000000u) { /* RTL_REGISTRY_HANDLE */
+        const char *k = key_path((void *)path);
+        if (!k)
+            return false;
+        ksnprintf(out, cap, "%s", k);
+        return true;
+    }
+    uint32_t r = relative & 0xffffu;
+    narrow_w(path, wlen(path), p, sizeof(p));
+    if (r == 0) {
+        reg_native(p, out, cap);
+        return true;
+    }
+    if (r >= ARRAY_SIZE(bases))
+        return false;
+    ksnprintf(out, cap, p[0] ? "%s\\%s" : "%s", bases[r], p[0] == '\\' ? p + 1 : p);
+    return true;
+}
+
+struct query_entry { /* RTL_QUERY_REGISTRY_TABLE */
+    NTSTATUS(MS *routine)
+    (uint16_t *name, uint32_t type, void *data, uint32_t len, void *ctx, void *entry_ctx);
+    uint32_t flags, pad;
+    uint16_t *name;
+    void *entry_ctx;
+    uint32_t default_type, pad2;
+    void *default_data;
+    uint32_t default_len, pad3;
+};
+
+/* RTL_QUERY_REGISTRY_DIRECT: a DWORD, a UNICODE_STRING (allocated when it has no buffer) or sized data */
+static void query_direct(void *dst, uint32_t type, const uint8_t *data, uint32_t len)
+{
+    if (type == 1 || type == 2 || type == 7) { /* strings */
+        struct ustr *u = dst;
+        uint32_t n = len >= 2 && !data[len - 1] && !data[len - 2] ? len - 2 : len;
+        if (!u->buf) {
+            u->buf = kmalloc(n + 2);
+            if (!u->buf)
+                return;
+            u->max = (uint16_t)(n + 2);
+        }
+        n = MIN(n, (uint32_t)(u->max >= 2 ? u->max - 2 : 0));
+        memcpy(u->buf, data, n);
+        u->buf[n / 2] = 0;
+        u->len = (uint16_t)n;
+    } else if (len <= 4 && type == 4) {
+        memset(dst, 0, 4);
+        memcpy(dst, data, len);
+    } else { /* a buffer whose size, as a negative LONG, is in its first four bytes */
+        int32_t room;
+        memcpy(&room, dst, 4);
+        if (room < 0)
+            memcpy(dst, data, MIN(len, (uint32_t)-room));
+        else
+            memcpy(dst, data, MIN(len, 4u));
+    }
+}
+
+static NTSTATUS query_one(const char *path, struct query_entry *e, void *ctx)
+{
+    char name[128];
+    narrow_w(e->name, wlen(e->name), name, sizeof(name));
+    uint32_t type = 0, size = 0;
+    uint8_t *data = NULL;
+    if (w32_reg_get(path, name, &type, NULL, &size)) {
+        data = kmalloc(size ? size : 1);
+        if (!data)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        w32_reg_get(path, name, NULL, data, &size);
+    } else if (e->default_type) {
+        type = e->default_type;
+        size = e->default_len;
+        if (!size && (type == 1 || type == 2) && e->default_data)
+            size = (uint32_t)(wlen(e->default_data) * 2 + 2);
+        data = kmalloc(size ? size : 1);
+        if (!data)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        if (e->default_data)
+            memcpy(data, e->default_data, size);
+    } else {
+        return (e->flags & 4) ? STATUS_OBJECT_NAME_NOT_FOUND
+                              : STATUS_SUCCESS; /* RTL_QUERY_REGISTRY_REQUIRED */
+    }
+    NTSTATUS st = STATUS_SUCCESS;
+    if (e->flags & 0x20)
+        query_direct(e->entry_ctx, type, data, size);
+    else if (e->routine)
+        st = DRIVER_CALL(e->routine(e->name, type, data, size, ctx, e->entry_ctx));
+    kfree(data);
+    return st;
+}
+
+static MS NTSTATUS RtlQueryRegistryValues(uint32_t relative, const uint16_t *path, struct query_entry *table,
+                                          void *ctx, void *env)
+{
+    (void)env;
+    char top[REG_PATH], key[REG_PATH];
+    if (!relative_path(relative, path, top, sizeof(top)) || !w32_reg_key(top, false))
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    ksnprintf(key, sizeof(key), "%s", top);
+    for (struct query_entry *e = table; e && (e->routine || e->name); e++) {
+        if (e->flags & 2) /* TOPKEY */
+            ksnprintf(key, sizeof(key), "%s", top);
+        if (e->flags & 1) { /* SUBKEY: this and later entries read under it */
+            char sub[128];
+            narrow_w(e->name, wlen(e->name), sub, sizeof(sub));
+            ksnprintf(key, sizeof(key), "%s\\%s", top, sub);
+            if (!w32_reg_key(key, false))
+                return STATUS_OBJECT_NAME_NOT_FOUND;
+            continue;
+        }
+        if (!e->name && e->routine) { /* each value of the key */
+            char vname[128];
+            for (uint32_t i = 0; w32_reg_nth(key, true, i, vname, sizeof(vname)); i++) {
+                uint16_t wide[128];
+                size_t n = strlen(vname);
+                for (size_t j = 0; j <= n; j++)
+                    wide[j] = (uint8_t)vname[j];
+                struct query_entry one = *e;
+                one.name = wide;
+                NTSTATUS st = query_one(key, &one, ctx);
+                if (st < 0)
+                    return st;
+            }
+            continue;
+        }
+        NTSTATUS st = e->name ? query_one(key, e, ctx) : STATUS_SUCCESS;
+        if (st < 0)
+            return st;
+    }
+    return STATUS_SUCCESS;
+}
+
+static MS NTSTATUS RtlWriteRegistryValue(uint32_t relative, const uint16_t *path, const uint16_t *value,
+                                         uint32_t type, const void *data, uint32_t len)
+{
+    char key[REG_PATH], name[128];
+    if (!relative_path(relative, path, key, sizeof(key)))
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    narrow_w(value, wlen(value), name, sizeof(name));
+    return w32_reg_set(key, name, type, data, len) ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+}
+
+static MS NTSTATUS RtlCheckRegistryKey(uint32_t relative, const uint16_t *path)
+{
+    char key[REG_PATH];
+    return relative_path(relative, path, key, sizeof(key)) && w32_reg_key(key, false)
+               ? STATUS_SUCCESS
+               : STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+static MS NTSTATUS RtlCreateRegistryKey(uint32_t relative, const uint16_t *path)
+{
+    char key[REG_PATH];
+    return relative_path(relative, path, key, sizeof(key)) && w32_reg_key(key, true)
+               ? STATUS_SUCCESS
+               : STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
 static MS NTSTATUS registry_none(void)
@@ -1861,18 +2272,20 @@ static const struct ntk_export ntk_exports[] = {
     E(RtlGetVersion),
     E(PsGetVersion),
     E(RtlQueryRegistryValues),
-    A("RtlWriteRegistryValue", registry_none),
-    A("RtlCheckRegistryKey", registry_none),
-    A("ZwOpenKey", registry_none),
-    A("ZwCreateKey", registry_none),
-    A("ZwQueryValueKey", registry_none),
-    A("ZwSetValueKey", registry_none),
-    A("ZwDeleteValueKey", registry_none),
-    A("ZwEnumerateKey", registry_none),
-    A("ZwEnumerateValueKey", registry_none),
+    E(RtlWriteRegistryValue),
+    E(RtlCheckRegistryKey),
+    E(RtlCreateRegistryKey),
+    E(ZwOpenKey),
+    E(ZwOpenKeyEx),
+    E(ZwCreateKey),
+    E(ZwQueryValueKey),
+    E(ZwSetValueKey),
+    E(ZwDeleteValueKey),
+    E(ZwEnumerateKey),
+    E(ZwEnumerateValueKey),
     A("ZwOpenFile", registry_none),
     A("ZwCreateFile", registry_none),
-    A("ZwClose", status_ok),
+    E(ZwClose),
     A("ZwFlushKey", status_ok),
     A("IoOpenDeviceRegistryKey", registry_none),
     E(ExAllocatePoolWithTag),
