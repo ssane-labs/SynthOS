@@ -8,6 +8,7 @@
 
 #include "io.h"
 #include "virtio_gpu.h"
+#include "vmsvga.h"
 
 #ifdef __x86_64__
 #define MAX_OUTPUTS 8
@@ -41,6 +42,7 @@ enum kind {
     K_BOCHS,
     K_VIRTIO,
     K_VIRTUAL,
+    K_VMSVGA,
 };
 
 struct output {
@@ -56,6 +58,7 @@ struct output {
     struct framebuffer fb;
 #ifdef __x86_64__
     struct virtio_screen vs;
+    struct vmsvga vm;
 #endif
 };
 
@@ -120,6 +123,18 @@ static void found_pci(const struct pci_device *d, void *ctx)
             ksnprintf(o.name, sizeof(o.name), scanouts > 1 ? "Virtio GPU display %d" : "Virtio GPU", i + 1);
             add_output(&o);
         }
+        return;
+    }
+    if (d->vendor == 0x15ad && d->device == 0x0405 && output_count < MAX_OUTPUTS) {
+        struct output o = {.kind = K_VMSVGA, .pci = *d, .primary = d->subclass == 0x00};
+        if (!vmsvga_probe(d, &o.vm))
+            return;
+        o.vram = o.vm.vram;
+        o.boot_w = (uint16_t)o.vm.boot_w;
+        o.boot_h = (uint16_t)o.vm.boot_h;
+        str_copy(o.name, (pci_read(d, 0x2c) & 0xffff) == 0x80ee ? "VirtualBox SVGA" : "VMware SVGA",
+                 sizeof(o.name));
+        add_output(&o);
         return;
     }
 #endif
@@ -264,7 +279,12 @@ int hal_screen_modes(int index, struct display_mode *out, int max)
     }
     int n = 0;
     for (size_t i = 0; i < ARRAY_SIZE(common) && n < max; i++)
-        if ((uint32_t)common[i].width * common[i].height <= max_pixels(o))
+        if ((uint32_t)common[i].width * common[i].height <= max_pixels(o)
+#ifdef __x86_64__
+            && (o->kind != K_VMSVGA || ((!o->vm.max_w || common[i].width <= o->vm.max_w) &&
+                                        (!o->vm.max_h || common[i].height <= o->vm.max_h)))
+#endif
+        )
             out[n++] = common[i];
     return n;
 }
@@ -339,6 +359,14 @@ bool hal_screen_open(int index, int width, int height, struct framebuffer *fb)
         ok = virtual_set(o, width, height, fb);
 #endif
         break;
+    case K_VMSVGA: {
+#ifdef __x86_64__
+        bool keep = is_uefi() && o->boot_w >= 800; /* the firmware's mode; a BIOS leaves 640x480 */
+        int w = width ? width : keep ? o->boot_w : 1024, h = height ? height : keep ? o->boot_h : 768;
+        ok = vmsvga_set(&o->vm, w, h, fb) || ((width || height) && vmsvga_set(&o->vm, 1024, 768, fb));
+#endif
+        break;
+    }
     case K_BOCHS: {
         int w = width, h = height;
         if (!w || !bochs_set(o, w, h, fb)) {
@@ -366,6 +394,20 @@ void hal_screen_close(int index)
     o->active = false;
     if (o->kind == K_VIRTUAL)
         return;
+#ifdef __x86_64__
+    if (o->kind == K_VMSVGA) {
+        if (o->primary && is_uefi()) { /* the firmware's mode back, for the console on its framebuffer */
+            struct framebuffer fb;
+            vmsvga_set(&o->vm, o->boot_w, o->boot_h, &fb);
+            fbcon_invalidate();
+        } else {
+            vmsvga_off(&o->vm);
+            if (o->primary)
+                vbe_leave();
+        }
+        return;
+    }
+#endif
     if (o->kind == K_GOP) {
         if (!o->more)
             fbcon_invalidate();
@@ -393,6 +435,8 @@ void hal_screen_present(const struct framebuffer *fb, int x, int y, int w, int h
     for (int i = 0; i < output_count; i++)
         if (outputs[i].kind == K_VIRTIO && outputs[i].active && outputs[i].vs.pixels == fb->base)
             virtio_gpu_present(&outputs[i].vs, x, y, w, h);
+        else if (outputs[i].kind == K_VMSVGA && outputs[i].active && outputs[i].vm.pixels == fb->base)
+            vmsvga_update(&outputs[i].vm, x, y, w, h);
 #else
     UNUSED(fb), UNUSED(x), UNUSED(y), UNUSED(w), UNUSED(h);
 #endif
@@ -474,6 +518,11 @@ void display_resume(void)
             klog("display: %s did not come back", o->name);
         if (o->kind == K_VBE && !vbe_enter((int)o->fb.width, (int)o->fb.height, &fb))
             klog("display: %s did not come back", o->name);
+#ifdef __x86_64__
+        if (o->kind == K_VMSVGA &&
+            (!vmsvga_probe(&o->pci, &o->vm) || !vmsvga_set(&o->vm, (int)o->fb.width, (int)o->fb.height, &fb)))
+            klog("display: %s did not come back", o->name);
+#endif
     }
     if (any || !output_count)
         return;
