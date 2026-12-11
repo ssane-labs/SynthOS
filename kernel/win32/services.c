@@ -3,7 +3,8 @@
    on Windows, so installers that write it directly are seen too. StartService runs ImagePath as a process;
    when that process calls StartServiceCtrlDispatcher, each ServiceMain runs on a thread of its own and the
    dispatcher passes on controls (ControlService from any process) to the handler the service registered. The
-   running state of every service is shared by all processes. Kernel drivers are recorded but never started.
+   running state of every service is shared by all processes. A kernel driver starts inside the 64-bit program
+   that starts it (ntkrnl.c) and stops with ControlService(STOP) from that program or when the program ends.
  */
 
 #include <synth/arch_win32.h>
@@ -459,12 +460,27 @@ static bool start_service(struct service *s)
         w32_set_error(ERR_SERVICE_DISABLED);
         return false;
     }
-    if (config_dword(s->name, "Type", 0x10) & 0x0b) { /* kernel and file-system drivers */
-        w32_set_error(ERR_NOT_SUPPORTED);
-        return false;
-    }
     char key[128], raw[260], path[300];
     key_of(s->name, key, sizeof(key));
+    if (config_dword(s->name, "Type", 0x10) & 0x0b) { /* kernel and file-system drivers */
+        bool has_path = w32_reg_read(key, "ImagePath", raw, sizeof(raw));
+#ifdef __x86_64__
+        if (!w32_driver_load(s->name, has_path ? raw : NULL))
+            return false;
+        s->pid = w32_current_pid();
+        s->status[1] = RUNNING;
+        s->status[2] = 1; /* SERVICE_ACCEPT_STOP */
+        s->status[3] = 0;
+        s->dispatched = true;
+        s->control = 0;
+        klog("services: started driver %s in pid %u", s->name, s->pid);
+        return true;
+#else
+        UNUSED(has_path);
+        w32_set_error(ERR_NOT_SUPPORTED);
+        return false;
+#endif
+    }
     if (!w32_reg_read(key, "ImagePath", raw, sizeof(raw))) {
         w32_set_error(ERROR_FILE_NOT_FOUND);
         return false;
@@ -519,6 +535,24 @@ static BOOL WINAPI ControlService(HANDLE h, DWORD control, uint32_t *status)
             put_status(s, status, false);
         w32_set_error(ERR_SERVICE_NOT_ACTIVE);
         return FALSE;
+    }
+    if (s->status[0] & 0x0b) { /* a driver: only the process it was loaded into can stop it */
+        if (control == 1 && s->pid == w32_current_pid()) {
+#ifdef __x86_64__
+            if (!w32_driver_unload(s->name))
+                return FALSE;
+#endif
+            s->status[1] = STOPPED;
+            s->status[2] = 0;
+            s->pid = 0;
+            s->dispatched = false;
+        } else if (control != 4) {
+            w32_set_error(ERR_INVALID_SERVICE_CONTROL);
+            return FALSE;
+        }
+        if (status)
+            put_status(s, status, false);
+        return TRUE;
     }
     static const uint32_t needs[] = {0, 1, 2, 2, 0, 4};
     if (control != 4 && (control >= ARRAY_SIZE(needs) ? control < 128 : !(s->status[2] & needs[control]))) {

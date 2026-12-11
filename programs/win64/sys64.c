@@ -258,6 +258,67 @@ static void inf_test(void)
     DeleteFileA("C:\\inf64.inf");
 }
 
+/* a kernel driver (programs/win64/dll/synthdrv.c) started as a service, then used through its device */
+#define SYNTH_IOCTL(n, method) CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800 + (n), method, FILE_ANY_ACCESS)
+
+static void driver_test(void)
+{
+    char path[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, path, sizeof(path));
+    while (n && path[n - 1] != '\\')
+        n--;
+    strcpy(path + n, "synthdrv.sys");
+    SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+    SC_HANDLE svc = CreateServiceA(scm, "synthdrv", "SynthOS test driver", SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER,
+                                   SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, path, NULL, NULL, NULL, NULL, NULL);
+    if (!svc)
+        svc = OpenServiceA(scm, "synthdrv", SERVICE_ALL_ACCESS);
+    BOOL started = StartServiceA(svc, 0, NULL);
+    DWORD start_err = started ? 0 : GetLastError();
+    SERVICE_STATUS st = {0};
+    QueryServiceStatus(svc, &st);
+    HANDLE dev = CreateFileA("\\\\.\\SynthTest", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    char text[] = "hello", reversed[8] = {0};
+    DWORD got = 0;
+    DeviceIoControl(dev, SYNTH_IOCTL(0, METHOD_BUFFERED), text, 5, reversed, sizeof(reversed), &got, NULL);
+    ULONG numbers[3] = {10, 20, 30}, sum = 0;
+    DWORD sum_len = 0;
+    DeviceIoControl(dev, SYNTH_IOCTL(1, METHOD_NEITHER), numbers, sizeof(numbers), &sum, sizeof(sum), &sum_len,
+                    NULL);
+    char filled[5] = {0};
+    DWORD fill_len = 0;
+    DeviceIoControl(dev, SYNTH_IOCTL(2, METHOD_OUT_DIRECT), NULL, 0, filled, 4, &fill_len, NULL);
+    ULONG info[5] = {0};
+    DWORD info_len = 0;
+    DeviceIoControl(dev, SYNTH_IOCTL(3, METHOD_BUFFERED), NULL, 0, info, sizeof(info), &info_len, NULL);
+    /* the native call, as programs that skip kernel32 make it */
+    typedef LONG(NTAPI * nt_ioctl)(HANDLE, HANDLE, void *, void *, ULONG_PTR *, ULONG, void *, ULONG, void *,
+                                   ULONG);
+    nt_ioctl native = (nt_ioctl)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDeviceIoControlFile");
+    ULONG_PTR iosb[2] = {1, 1};
+    ULONG native_info[5] = {0};
+    LONG native_status = native ? native(dev, NULL, NULL, NULL, iosb, SYNTH_IOCTL(3, METHOD_BUFFERED), NULL, 0,
+                                         native_info, sizeof(native_info))
+                                : -1;
+    DWORD dummy;
+    BOOL bad = DeviceIoControl(dev, SYNTH_IOCTL(9, METHOD_BUFFERED), NULL, 0, NULL, 0, &dummy, NULL);
+    DWORD bad_err = GetLastError();
+    CloseHandle(dev);
+    SERVICE_STATUS stopped = {0};
+    BOOL stop = ControlService(svc, SERVICE_CONTROL_STOP, &stopped);
+    HANDLE again = CreateFileA("\\\\.\\SynthTest", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD again_err = GetLastError();
+    DeleteService(svc);
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    printf("driver64 start=%d/%lu state=%lu open=%d reverse=%s/%lu neither=%lu/%lu direct=%s/%lu "
+           "info=%lu/%lu/%lu/%lu len=%lu native=%lx/%lu/%lu bad=%d/%lu stop=%d/%lu reopen=%d/%lu\n",
+           started, start_err, st.dwCurrentState, dev != INVALID_HANDLE_VALUE, reversed, got, sum, sum_len, filled,
+           fill_len, info[0], info[1], info[3], info[4], info_len, (unsigned long)native_status,
+           (unsigned long)iosb[1], native_info[0], bad, bad_err, stop, stopped.dwCurrentState,
+           again != INVALID_HANDLE_VALUE, again_err);
+}
+
 int main(void)
 {
     DWORD len = 0;
@@ -293,5 +354,6 @@ int main(void)
     input_test();
     devices_test();
     inf_test();
+    driver_test();
     return 0;
 }

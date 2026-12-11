@@ -134,6 +134,7 @@ enum w32_object_type {
     WH_SCM,
     WH_SNAPSHOT,
     WH_AFD,
+    WH_DEVICE, /* a device a kernel driver made (ntkrnl.c) */
 };
 
 enum w32_engine {
@@ -711,6 +712,16 @@ void w32_registry_flush(void);
 int w32_dev_count(void);
 bool w32_dev_property(int i, uint32_t spdrp, char *text, size_t cap);
 bool w32_dev_instance(int i, char *out, size_t cap);
+
+/* kernel drivers loaded into a 64-bit process (ntkrnl.c, 64-bit kernel only) */
+bool w32_driver_load(const char *service, const char *image_path);
+bool w32_driver_unload(const char *service);
+HANDLE w32_device_open(const char *name, DWORD access, bool *matched);
+void w32_device_close(struct w32_object *o);
+void w32_drivers_cleanup(void);
+uint32_t w32_device_ioctl_nt(HANDLE h, uint32_t code, void *in, uint32_t in_len, void *out, uint32_t out_len,
+                             uint64_t *info, bool *matched);
+BOOL w32_device_ioctl(HANDLE h, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *returned);
 bool w32_reg_read(const char *path, const char *name, char *out, size_t cap);
 bool w32_reg_write(const char *path, const char *name, const char *text);
 bool w32_reg_set(const char *path, const char *name, uint32_t type, const void *data, uint32_t size);

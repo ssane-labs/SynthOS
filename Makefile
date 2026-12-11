@@ -463,6 +463,22 @@ else
 	@cp programs/win64/prebuilt/$(@F) $@
 endif
 
+# a Windows kernel driver for the driver test of sys64 (kernel/win32/ntkrnl.c)
+$(BUILD)/rootfs/apps/sys64.exe: $(BUILD)/rootfs/apps/synthdrv.sys
+
+$(BUILD)/rootfs/apps/synthdrv.sys: programs/win64/dll/synthdrv.c
+	@mkdir -p $(@D)
+ifneq ($(W64CC),)
+	@echo "  W64CC   $< (driver)"
+	@$(W64CC) -O2 -s -nostdlib -Wall -Wextra -I$(dir $(W64CC))../x86_64-w64-mingw32/include/ddk \
+		-Wl,--subsystem,native -Wl,--entry,DriverEntry -Wl,--image-base,0x140000000 -Wl,--dynamicbase \
+		-o $@ $< -lntoskrnl
+	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
+else
+	@echo "  COPY    programs/win64/prebuilt/$(@F)"
+	@cp programs/win64/prebuilt/$(@F) $@
+endif
+
 $(BUILD)/rootfs/apps/%.exe: programs/win64/%.c
 	@mkdir -p $(@D)
 ifneq ($(W64CC),)

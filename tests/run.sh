@@ -1737,6 +1737,8 @@ sys64 | grep devices64
 devices64 found=1 devinst=1 hw=PCI\VEN_1234&DEV_1111 need>0=1 path=\\?\pci
 sys64 | grep inf64
 inf64 open=1 class=Net key=Second int=16 fields=3
+sys64 | grep driver64
+driver64 start=1/0 state=4 open=1 reverse=olleh/5 neither=60/4 direct=xxxx/4 info=1/0/10/1 len=20 native=0/20/1 bad=0/1 stop=1/1 reopen=0/2
 wincompat devices
 devices count>0=1 display=PCI\VEN_1234&DEV_1111&SUBSYS_11001AF4&REV_02 class=Display instance=PCI\VEN_1234&DEV_1111 iface=\\?\pci#ven_1234&dev_111 cm=1 root=HTREE\ROOT\0 started=1 listed=1
 wincompat inf

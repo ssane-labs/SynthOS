@@ -632,9 +632,15 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
   (newdev.dll), DiInstallDriver, DriverPackagePreinstall/Install (difxapi.dll): выбор модели по коду устройства,
   CopyFiles, AddReg, AddService, запись в Enum и Control\Class. Установщик драйвера с сайта производителя
   проходит этап «установить INF» и регистрирует службу драйвера. Сам драйвер (.sys) пока не загружается.
-- [ ] 42.3. Загрузка драйверов ядра (.sys): эмуляция ntoskrnl/HAL (IoCreateDevice, символьные ссылки, IRP,
-  DeviceIoControl), служба SERVICE_KERNEL_DRIVER через StartService/NtLoadDriver. Начать с простых драйверов
-  без железа (как у утилит мониторинга и античитов); драйверы видеокарт (WDDM, dxgkrnl) — очень далеко.
+- [x] 42.3. Загрузка драйверов ядра (.sys), первый шаг (kernel/win32/ntkrnl.c, только 64-битное ядро): 64-битная
+  программа, запустившая службу SERVICE_KERNEL_DRIVER через StartService, получает драйвер в своём процессе:
+  DriverEntry с DRIVER_OBJECT как в 64-битной Windows, IoCreateDevice, символьные ссылки, CreateFile(\\.\Имя),
+  DeviceIoControl и NtDeviceIoControlFile (BUFFERED, IN/OUT_DIRECT, NEITHER), CloseHandle, ControlService(STOP) →
+  DriverUnload; пул, события, MDL, DbgPrint в журнал. Проверено тестовым драйвером (sys64, driver64).
+- [ ] 42.4. Драйверы ядра дальше: общие для всей системы (сейчас драйвер живёт в одном процессе и недоступен
+  32-битным установщикам), NtLoadDriver, системные потоки, Plug and Play (AddDevice, IRP_MJ_PNP), порты и
+  физическая память (MmMapIoSpace сейчас отказывает), KMDF (wdfldr.sys); проверить на настоящих драйверах утилит.
+  Драйверы видеокарт (WDDM, dxgkrnl) — очень далеко.
 
 ## 43. Отзыв от 08.12.2026: стекло, Dock с ИИ, экран блокировки, значки, виджеты
 

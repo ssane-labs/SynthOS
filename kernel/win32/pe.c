@@ -726,7 +726,11 @@ static bool system_dll(const char *name)
         "avrt.dll,ksuser.dll,mscms.dll,sensapi.dll,wlanapi.dll,dbgcore.dll,ntdsapi.dll,authz.dll";
     char norm[64];
     normalize(name, norm, sizeof(norm));
-    return str_starts(norm, "api-ms-win-") || str_starts(norm, "ext-ms-") || str_in_list(norm, known);
+    size_t len = strlen(norm);
+    /* the other kernel modules a driver may import (wdfldr.sys, cng.sys, fltmgr.sys...) */
+    bool kernel_module = len > 4 && !strcmp(norm + len - 4, ".sys");
+    return str_starts(norm, "api-ms-win-") || str_starts(norm, "ext-ms-") || str_in_list(norm, known) ||
+           kernel_module;
 }
 
 bool w32_is_system_dll(const char *name)
