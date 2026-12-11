@@ -24,6 +24,7 @@
 
 #include "../../arch/x86/io.h"
 #include "../win32/pe_parse.h"
+#include "rawdisk.h"
 
 #define MS __attribute__((ms_abi))
 typedef int32_t NTSTATUS;
@@ -34,6 +35,7 @@ typedef int32_t NTSTATUS;
 #define STATUS_NOT_IMPLEMENTED ((NTSTATUS)0xc0000002u)
 #define STATUS_INVALID_HANDLE ((NTSTATUS)0xc0000008u)
 #define STATUS_INVALID_PARAMETER ((NTSTATUS)0xc000000du)
+#define STATUS_ACCESS_DENIED ((NTSTATUS)0xc0000022u)
 #define STATUS_INVALID_DEVICE_REQUEST ((NTSTATUS)0xc0000010u)
 #define STATUS_OBJECT_NAME_NOT_FOUND ((NTSTATUS)0xc0000034u)
 #define STATUS_OBJECT_NAME_COLLISION ((NTSTATUS)0xc0000035u)
@@ -186,7 +188,9 @@ struct link {
 struct open_file {
     struct dev_obj *dev;
     struct file_obj *file;
-    bool used;
+    bool used, raw; /* raw: a disk or volume (rawdisk.c), not a driver's device */
+    struct rawdisk disk;
+    uint64_t pos; /* the file pointer: the ByteOffset of reads and writes */
 };
 
 static struct driver drivers[MAX_DRIVERS];
@@ -2685,7 +2689,8 @@ static struct dev_obj *device_for(const char *name)
 
 bool ntk_device_exists(const char *name)
 {
-    return device_for(name) != NULL;
+    struct rawdisk r;
+    return device_for(name) != NULL || rawdisk_find(name, &r);
 }
 
 void ntk_caller(uint32_t pid, uint32_t tid, bool is32)
@@ -2728,6 +2733,15 @@ static NTSTATUS send(struct dev_obj *dev, struct file_obj *file, uint8_t major, 
 int ntk_open(const char *name)
 {
     struct dev_obj *dev = device_for(name);
+    struct rawdisk disk;
+    if (!dev && rawdisk_find(name, &disk)) {
+        for (int i = 0; i < MAX_OPEN; i++)
+            if (!opened[i].used) {
+                opened[i] = (struct open_file){.used = true, .raw = true, .disk = disk};
+                return i + 1;
+            }
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     if (!dev)
         return STATUS_OBJECT_NAME_NOT_FOUND;
     int slot = -1;
@@ -2761,7 +2775,7 @@ void ntk_close(int h)
     if (h < 1 || h > MAX_OPEN || !opened[h - 1].used)
         return;
     struct open_file *o = &opened[h - 1];
-    if (o->dev) {
+    if (o->dev && !o->raw) {
         struct irp *irp = kzalloc(sizeof(struct irp));
         if (irp) {
             send(o->dev, o->file, IRP_MJ_CLEANUP, irp, NULL);
@@ -2779,9 +2793,14 @@ int ntk_ioctl(int h, uint32_t code, uint64_t in, uint32_t in_len, uint64_t out, 
               uint32_t *done)
 {
     *done = 0;
-    if (h < 1 || h > MAX_OPEN || !opened[h - 1].used || !opened[h - 1].dev)
+    if (h < 1 || h > MAX_OPEN || !opened[h - 1].used)
         return STATUS_INVALID_HANDLE;
     struct open_file *o = &opened[h - 1];
+    if (o->raw)
+        return rawdisk_ioctl(&o->disk, code, (const void *)(uintptr_t)in, in_len, (void *)(uintptr_t)out,
+                             out_len, done);
+    if (!o->dev)
+        return STATUS_INVALID_HANDLE;
     struct irp *irp = kzalloc(sizeof(struct irp));
     if (!irp)
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -2831,9 +2850,14 @@ int ntk_ioctl(int h, uint32_t code, uint64_t in, uint32_t in_len, uint64_t out, 
 int ntk_rw(int h, bool write, uint64_t buf, uint32_t len, uint32_t *done)
 {
     *done = 0;
-    if (h < 1 || h > MAX_OPEN || !opened[h - 1].used || !opened[h - 1].dev)
+    if (h < 1 || h > MAX_OPEN || !opened[h - 1].used)
         return STATUS_INVALID_HANDLE;
     struct open_file *o = &opened[h - 1];
+    if (o->raw)
+        return write ? STATUS_ACCESS_DENIED
+                     : rawdisk_read(&o->disk, &o->pos, (void *)(uintptr_t)buf, len, done);
+    if (!o->dev)
+        return STATUS_INVALID_HANDLE;
     struct irp *irp = kzalloc(sizeof(struct irp));
     if (!irp)
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -2852,8 +2876,11 @@ int ntk_rw(int h, bool write, uint64_t buf, uint32_t len, uint32_t *done)
     }
     irp->user_buffer = (void *)(uintptr_t)buf;
     irp->stack[0].params[0] = len;
+    irp->stack[0].params[2] = o->pos; /* Parameters.Read.ByteOffset */
     uint64_t info = 0;
     NTSTATUS s = send(o->dev, o->file, write ? IRP_MJ_WRITE : IRP_MJ_READ, irp, &info);
+    if (s >= 0)
+        o->pos += MIN(info, (uint64_t)len);
     if (sys && !write && s >= 0)
         memcpy((void *)(uintptr_t)buf, sys, MIN((uint32_t)info, len));
     *done = (uint32_t)MIN(info, (uint64_t)len);
@@ -2861,5 +2888,30 @@ int ntk_rw(int h, bool write, uint64_t buf, uint32_t len, uint32_t *done)
     kfree(m);
     kfree(irp);
     return s;
+}
+/* SetFilePointer on a device: FILE_BEGIN, FILE_CURRENT, FILE_END (a disk's size) */
+int ntk_seek(int h, int64_t distance, uint32_t method, uint64_t *pos)
+{
+    if (h < 1 || h > MAX_OPEN || !opened[h - 1].used)
+        return STATUS_INVALID_HANDLE;
+    struct open_file *o = &opened[h - 1];
+    int64_t base = method == 1 ? (int64_t)o->pos : 0;
+    if (method == 2) {
+        if (!o->raw)
+            return STATUS_INVALID_PARAMETER;
+        uint32_t len = 0;
+        uint8_t size[8];
+        if (rawdisk_ioctl(&o->disk, 0x7405c, NULL, 0, size, 8, &len) < 0)
+            return STATUS_INVALID_PARAMETER;
+        memcpy(&base, size, 8);
+    } else if (method > 2) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (base + distance < 0)
+        return STATUS_INVALID_PARAMETER;
+    o->pos = (uint64_t)(base + distance);
+    if (pos)
+        *pos = o->pos;
+    return STATUS_SUCCESS;
 }
 #endif

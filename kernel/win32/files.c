@@ -253,8 +253,9 @@ HANDLE w32_create_file(const char *name, DWORD access, DWORD disposition)
 static bool folder_without_backup(const char *name, DWORD flags)
 {
     char path[PATH_MAX_LEN];
-    if ((flags & 0x02000000u) || !name || w32_is_pipe_name(name) || w32_path(name, path, sizeof(path)) != 0 ||
-        !vfs_is_dir(path))
+    if ((flags & 0x02000000u) || !name || w32_is_pipe_name(name) || str_starts(name, "\\\\.\\") ||
+        w32_path(name, path, sizeof(path)) != 0 ||
+        !vfs_is_dir(path)) /* \\.\C: is the volume, not the folder */
         return false;
     w32_set_error(ERROR_ACCESS_DENIED);
     return true;
@@ -508,6 +509,21 @@ static struct w32_object *file_object(HANDLE h)
 static DWORD WINAPI SetFilePointer(HANDLE h, LONG distance, LONG *high, DWORD method)
 {
     struct w32_object *o = w32_handle_get(h);
+#ifdef __x86_64__
+    if (o && o->type == WH_KDEV) { /* a disk: positions past 4 GiB through high */
+        int64_t d = high ? (int64_t)((uint64_t)(uint32_t)*high << 32 | (uint32_t)distance) : distance;
+        uint64_t pos = 0;
+        int st = ntk_seek((int)o->value, d, method, &pos);
+        if (st < 0) {
+            w32_set_error(w32_kdev_error(st));
+            return INVALID_SET_FILE_POINTER;
+        }
+        if (high)
+            *high = (LONG)(pos >> 32);
+        w32_set_error(0);
+        return (DWORD)pos;
+    }
+#endif
     if (o && o->type != WH_FILE)
         return 0;
     if (!(o = file_object(h)))
@@ -530,6 +546,20 @@ static DWORD WINAPI SetFilePointer(HANDLE h, LONG distance, LONG *high, DWORD me
 
 static BOOL WINAPI SetFilePointerEx(HANDLE h, LONGLONG distance, LONGLONG *out, DWORD method)
 {
+#ifdef __x86_64__
+    struct w32_object *k = w32_handle_get(h);
+    if (k && k->type == WH_KDEV) {
+        uint64_t pos = 0;
+        int st = ntk_seek((int)k->value, distance, method, &pos);
+        if (st < 0) {
+            w32_set_error(w32_kdev_error(st));
+            return FALSE;
+        }
+        if (out)
+            *out = (LONGLONG)pos;
+        return TRUE;
+    }
+#endif
     struct w32_object *o = file_object(h);
     if (!o)
         return FALSE;

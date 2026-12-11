@@ -11,8 +11,48 @@
 #define IOCTL_TIMER CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_REGISTRY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
+/* \\.\PhysicalDrive0 and \\.\C: the way installers and disk tools read them */
+static void raw_disks(void)
+{
+    HANDLE d = CreateFileA("\\\\.\\PhysicalDrive0", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, 0, NULL);
+    DWORD n = 0;
+    DISK_GEOMETRY_EX geo;
+    GET_LENGTH_INFORMATION length;
+    BOOL g = DeviceIoControl(d, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, NULL, 0, &geo, sizeof(geo), &n, NULL);
+    BOOL l = DeviceIoControl(d, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &length, sizeof(length), &n, NULL);
+    static unsigned char sector[1024];
+    DWORD got = 0;
+    BOOL r = ReadFile(d, sector, 512, &got, NULL);
+    LARGE_INTEGER at = {.QuadPart = 512}, now;
+    BOOL seek = SetFilePointerEx(d, at, &now, FILE_BEGIN);
+    BOOL odd = ReadFile(d, sector, 100, &got, NULL);
+    DWORD odd_err = GetLastError();
+    BOOL w = WriteFile(d, sector, 512, &got, NULL);
+    STORAGE_PROPERTY_QUERY q = {StorageDeviceProperty, PropertyStandardQuery};
+    static unsigned char desc[512];
+    BOOL p = DeviceIoControl(d, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), desc, sizeof(desc), &n, NULL);
+    STORAGE_DEVICE_DESCRIPTOR *sd = (STORAGE_DEVICE_DESCRIPTOR *)desc;
+    printf("kdrv disk open %d geo %d %lu len %d %d read %d sector %d seek %d %lld odd %d %lu write %d prop "
+           "%d %d\n",
+           d != INVALID_HANDLE_VALUE, g, geo.Geometry.BytesPerSector, l,
+           length.Length.QuadPart == geo.DiskSize.QuadPart && length.Length.QuadPart > 0, r, got == 512 || r,
+           seek, now.QuadPart, odd, odd_err, w, p, p && sd->ProductIdOffset && desc[sd->ProductIdOffset]);
+    CloseHandle(d);
+    HANDLE v = CreateFileA("\\\\.\\C:", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                           0, NULL);
+    VOLUME_DISK_EXTENTS ext;
+    STORAGE_DEVICE_NUMBER num;
+    BOOL e = DeviceIoControl(v, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, NULL, 0, &ext, sizeof(ext), &n, NULL);
+    BOOL dn = DeviceIoControl(v, IOCTL_STORAGE_GET_DEVICE_NUMBER, NULL, 0, &num, sizeof(num), &n, NULL);
+    printf("kdrv volume open %d extents %d %lu disk %lu number %d %lu type %lu\n", v != INVALID_HANDLE_VALUE,
+           e, ext.NumberOfDiskExtents, ext.Extents[0].DiskNumber, dn, num.DeviceNumber, num.DeviceType);
+    CloseHandle(v);
+}
+
 int main(void)
 {
+    raw_disks();
     char path[MAX_PATH];
     GetModuleFileNameA(NULL, path, sizeof(path));
     char *slash = strrchr(path, '\\');

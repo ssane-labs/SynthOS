@@ -914,5 +914,8 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
 - [x] Таймеры Ke с DPC (срабатывают из ожиданий ядра), NtLoadDriver/NtUnloadDriver.
 - [x] Реестр для драйверов: Zw*Key (открыть/создать/прочитать/перечислить/записать), RtlQueryRegistryValues
   (DIRECT, обратные вызовы, SUBKEY, значения по умолчанию), RtlWriteRegistryValue — тот же реестр, что у программ.
+- [x] `\\.\PhysicalDriveN` и `\\.\C:` для программ: чтение секторов, SetFilePointer, IOCTL геометрии, длины,
+  номера устройства, STORAGE_QUERY_PROPERTY, экстентов тома, сведений о разделе. Запись на «сырой» диск
+  запрещена (защита смонтированных файловых систем).
 - [ ] PnP (AddDevice, IRP_MJ_PNP), прерывания (IoConnectInterrupt), DMA‑адаптеры, системные потоки
   (PsCreateSystemThread), 32‑битные драйверы.
