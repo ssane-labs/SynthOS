@@ -462,6 +462,8 @@ struct w32_inherit {
 struct w32_inherit *w32_inherit_collect(const HANDLE *list, int count);
 void w32_inherit_free(struct w32_inherit *in);
 HANDLE w32_handle_put(struct w32_process *p, struct w32_object *o);
+void *w32_attribute_value(const void *attributes, uint32_t attribute);
+bool w32_pseudo_console(void *hpc, HANDLE *in, HANDLE *out);
 const HANDLE *w32_attribute_handles(const void *attributes, int *count);
 HANDLE w32_inheritable(HANDLE h, const void *sa);
 const char *w32_pipe_name(HANDLE h);

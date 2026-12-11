@@ -919,6 +919,16 @@ static BOOL WINAPI UpdateProcThreadAttribute(uint32_t *list, DWORD flags, uintpt
     return TRUE;
 }
 
+/* the value of one attribute in a PROC_THREAD_ATTRIBUTE_LIST, NULL when it is not set */
+void *w32_attribute_value(const void *attributes, uint32_t attribute)
+{
+    const uint32_t *list = attributes;
+    for (uint32_t i = 0; list && i < list[1] && i < ATTRIBUTE_SLOTS_MAX; i++)
+        if (list[4 + i * 4] == attribute)
+            return (void *)(uintptr_t)list[4 + i * 4 + 1];
+    return NULL;
+}
+
 const HANDLE *w32_attribute_handles(const void *attributes, int *count)
 {
     const uint32_t *list = attributes;

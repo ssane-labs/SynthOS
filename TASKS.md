@@ -919,3 +919,15 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
   запрещена (защита смонтированных файловых систем).
 - [ ] PnP (AddDevice, IRP_MJ_PNP), прерывания (IoConnectInterrupt), DMA‑адаптеры, системные потоки
   (PsCreateSystemThread), 32‑битные драйверы.
+
+## 53. Совместимость программ Windows (продолжение)
+
+- [x] Пул потоков для ввода‑вывода: CreateThreadpoolIo/StartThreadpoolIo/CancelThreadpoolIo/
+  WaitForThreadpoolIoCallbacks/CloseThreadpoolIo, BindIoCompletionCallback (.NET, libuv/Node.js).
+- [x] Псевдоконсоль (ConPTY): CreatePseudoConsole/ResizePseudoConsole/ClosePseudoConsole и
+  PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE — терминалы VS Code, Windows Terminal, ssh‑клиенты. Вывод идёт в каналы
+  как есть (без перевода в VT‑последовательности).
+- [x] 42 недостающие функции kernel32: формы Ex/A объектов, NUMA, GetBinaryType, OpenFile, GetDurationFormat,
+  XState и др. (`kernel/win32/k32more.c`).
+- [ ] Многопоточность программ на всех ядрах (нужно SMP‑безопасное ядро).
+- [ ] .NET: проверить на настоящих программах .NET 8 / Framework.

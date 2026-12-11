@@ -137,7 +137,7 @@ static BOOL WINAPI GetNumaNodeProcessorMaskEx(DWORD node, uint8_t *affinity)
     }
     DWORD n = cpu_count();
     DWORD mask = n >= 32 ? 0xffffffffu : (1u << n) - 1;
-    memset(affinity, 0, 12);
+    memset(affinity, 0, w32->win64 ? 16 : 12); /* GROUP_AFFINITY: a KAFFINITY mask, then group 0 */
     memcpy(affinity, &mask, 4);
     return TRUE;
 }

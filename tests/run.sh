@@ -893,6 +893,16 @@ sys64 | grep dcwindow
 dcwindow screen=1 memory=0
 sys64 | grep dxgi
 dxgi made=1 vendor=1414 device=8c software=1 more=1 outputs=1 umd=1 Microsoft Basic Render Driver
+tpio64 | grep "tpio read"
+tpio read 1 0 wait 0 calls 1 result 0 bytes 13 data pool io works
+tpio64 | grep "tpio bind"
+tpio bind 1 wait 0 result 0 bytes 6 data thread
+pty64
+pty made 0 1 resize 0 output [child got hello]
+k32more64 | grep binary
+k32more binary 1 6 numa 1 1 1 1 group 0 node 0 large 1
+k32more64 | grep duration
+k32more duration 9 01:02:05
 sys64 | grep codehook
 codehook protect=1 old=20 rwx=40 result=40
 sys64 | grep sandbox
@@ -2002,12 +2012,12 @@ left-0-0
 EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
         "$work/cases" | sed -e 's|^1  /tmp/auto.txt$|  /tmp/auto.txt|' > "$work/cases.native" &&
         mv "$work/cases.native" "$work/cases"
 elif [ "$NO_WIN64" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
         "$work/cases" > "$work/cases.native" && mv "$work/cases.native" "$work/cases"
 fi
 
