@@ -9,7 +9,11 @@
 #include "io.h"
 #include "virtio_gpu.h"
 
+#ifdef __x86_64__
+#define MAX_OUTPUTS 8
+#else
 #define MAX_OUTPUTS 4
+#endif
 #define DISPI_INDEX 0x1ce
 #define DISPI_DATA 0x1cf
 #define DISPI_ENABLED 0x01
@@ -176,7 +180,7 @@ static void probe(void)
     memmove(&outputs[1], &outputs[0], sizeof(outputs[0]) * (size_t)output_count);
     outputs[0] = o;
     output_count++;
-    for (int i = 0; is_uefi() && i < 3 && output_count < MAX_OUTPUTS; i++)
+    for (int i = 0; is_uefi() && i < MAX_OUTPUTS - 1 && output_count < MAX_OUTPUTS; i++)
         if (uefi_more_framebuffer(i)) {
             struct output m = {.kind = K_GOP, .more = i + 1};
             ksnprintf(m.name, sizeof(m.name), "UEFI display %d", i + 2);

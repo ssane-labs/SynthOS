@@ -4,7 +4,11 @@
 #include <synth/gui.h>
 #include <synth/hal.h>
 
+#ifdef __x86_64__
+#define MAX_SCREENS 8 /* as many monitors as the cards light */
+#else
 #define MAX_SCREENS 4
+#endif
 #define Z_DESKTOP 1
 #define Z_MENUBAR 1000
 #define Z_DOCK 1001
