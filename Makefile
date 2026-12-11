@@ -343,6 +343,10 @@ CORE_SMALL := $(addprefix $(OUT)/obj/kernel/,core/install.o core/update.o core/r
               core/timeline.o core/trash.o core/power.o acpi/aml.o fs/versions.o) $(OUT)/obj/arch/x86/e1000.o $(OUT)/obj/arch/x86/realtek.o $(OUT)/obj/arch/x86/acpi.o $(OUT)/obj/arch/x86/virtio_gpu.o
 $(OUT)/obj/kernel/gui/apps/%.o $(OUT)/obj/kernel/cmds/%.o $(OUT)/obj/kernel/shell/%.o $(GUI_SMALL) $(CORE_SMALL): \
     CFLAGS += -Os
+# the 32-bit kernel: the desktop and the Dock small too, to keep room under 3.5 MiB for compiler differences
+ifeq ($(X64),)
+$(addprefix $(OUT)/obj/kernel/gui/,desktop.o dock.o): CFLAGS += -Os
+endif
 # the C runtime's hot parts are fast; the rest of it (wrappers the newer runtimes add, time, C++ exceptions) small
 $(addprefix $(OUT)/obj/kernel/win32/crt/,crt.o stdio.o stdlib.o format_fp.o math_fp.o): CFLAGS += -O2
 $(OUT)/obj/kernel/win32/thread.o $(OUT)/obj/kernel/win32/process.o $(OUT)/obj/kernel/win32/files.o $(OUT)/obj/kernel/win32/pe.o: CFLAGS += -O2
