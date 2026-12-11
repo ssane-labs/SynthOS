@@ -134,6 +134,7 @@ enum w32_object_type {
     WH_SCM,
     WH_SNAPSHOT,
     WH_AFD,
+    WH_KDEV, /* a device a kernel driver created (\\.\Name); value is the driver host's handle */
 };
 
 enum w32_engine {
@@ -745,6 +746,9 @@ void w32_desktop_turn(void);
 void w32_preempt(void);
 void w32_input_boost(void);
 uint32_t w32_thread_id(void);
+DWORD w32_kdev_error(int status);
+uint32_t w32_nt_load_driver(const char *registry_path, bool load);
+    /* an NTSTATUS */ /* the Win32 error for a kernel driver's NTSTATUS */
 bool w32_readable(const void *p, size_t size);
 void w32_idle(int ms);
 void w32_gui_cleanup(void);

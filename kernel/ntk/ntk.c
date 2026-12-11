@@ -1,0 +1,2452 @@
+/* Windows kernel drivers (.sys, x64). A driver is a PE32+ image linked against ntoskrnl.exe and hal.dll; it
+   runs in ring 0 like the rest of the kernel, so loading one is the program loader's work done in kernel
+   memory, its imports bound to ntk_exports (below: the parts of the NT kernel interface that software drivers
+   use, written with the Microsoft calling convention), and DriverEntry called with a DRIVER_OBJECT. Programs
+   then reach the devices it creates as Windows does: CreateFile("\\.\Name") through the symbolic link it
+   made, and DeviceIoControl, ReadFile, WriteFile and CloseHandle become IRPs sent to its dispatch routines,
+   with the buffers of the request's method (buffered, direct with an MDL, or neither). Started from the
+   service control manager (a service of type kernel driver) or NtLoadDriver; stopped by unloading it.
+
+   What it is not: the Plug and Play manager, interrupts and DMA for hardware drivers, KMDF (WdfLdr) and the
+   display driver model (dxgkrnl): a graphics card's driver from its maker's site needs all of these and the
+   card itself; such a driver is refused with a message naming what it imports. Every import with no
+   implementation here is bound to a stub that logs its name and returns STATUS_NOT_IMPLEMENTED. */
+#ifdef __x86_64__
+#include <synth/fmt.h>
+#include <synth/hal.h>
+#include <synth/heap.h>
+#include <synth/log.h>
+#include <synth/ntk.h>
+#include <synth/string.h>
+#include <synth/time.h>
+#include <synth/vfs.h>
+#include <synth/vmm.h>
+
+#include "../../arch/x86/io.h"
+#include "../win32/pe_parse.h"
+
+#define MS __attribute__((ms_abi))
+typedef int32_t NTSTATUS;
+
+#define STATUS_SUCCESS 0
+#define STATUS_PENDING 0x103
+#define STATUS_TIMEOUT 0x102
+#define STATUS_NOT_IMPLEMENTED ((NTSTATUS)0xc0000002u)
+#define STATUS_INVALID_HANDLE ((NTSTATUS)0xc0000008u)
+#define STATUS_INVALID_PARAMETER ((NTSTATUS)0xc000000du)
+#define STATUS_INVALID_DEVICE_REQUEST ((NTSTATUS)0xc0000010u)
+#define STATUS_OBJECT_NAME_NOT_FOUND ((NTSTATUS)0xc0000034u)
+#define STATUS_OBJECT_NAME_COLLISION ((NTSTATUS)0xc0000035u)
+#define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xc000009au)
+#define STATUS_NOT_SUPPORTED ((NTSTATUS)0xc00000bbu)
+#define STATUS_IMAGE_ALREADY_LOADED ((NTSTATUS)0xc000010eu)
+#define STATUS_DRIVER_ENTRYPOINT_NOT_FOUND ((NTSTATUS)0xc0000263u)
+#define STATUS_INVALID_IMAGE_FORMAT ((NTSTATUS)0xc000007bu)
+#define STATUS_BUFFER_TOO_SMALL ((NTSTATUS)0xc0000023u)
+
+#define IRP_MJ_CREATE 0x00
+#define IRP_MJ_CLOSE 0x02
+#define IRP_MJ_READ 0x03
+#define IRP_MJ_WRITE 0x04
+#define IRP_MJ_DEVICE_CONTROL 0x0e
+#define IRP_MJ_CLEANUP 0x12
+#define IRP_MJ_COUNT 28
+
+#define MAX_DRIVERS 16
+#define MAX_DEVICES 32
+#define MAX_LINKS 32
+#define MAX_OPEN 64
+#define KUSER_HIGH 0xfffff78000000000ull
+
+/* ---- the structures drivers read and write, in their x64 layouts */
+
+struct ustr { /* UNICODE_STRING */
+    uint16_t len, max;
+    uint32_t pad;
+    uint16_t *buf;
+};
+
+struct drv_obj { /* DRIVER_OBJECT, 0x150 bytes */
+    int16_t type, size;
+    uint32_t pad;
+    struct dev_obj *device;
+    uint32_t flags, pad2;
+    void *start;
+    uint32_t image_size, pad3;
+    void *section, *extension;
+    struct ustr name;
+    struct ustr *hw_database;
+    void *fast_io, *init, *start_io, *unload;
+    void *major[IRP_MJ_COUNT];
+};
+_Static_assert(sizeof(struct drv_obj) == 0x150, "DRIVER_OBJECT");
+
+struct dev_obj { /* DEVICE_OBJECT: the parts at fixed places, then the rest of its 0x150 bytes */
+    int16_t type;
+    uint16_t size;
+    int32_t refs;
+    struct drv_obj *driver;
+    struct dev_obj *next, *attached;
+    void *current_irp, *timer;
+    uint32_t flags, characteristics;
+    void *vpb, *extension;
+    uint32_t device_type;
+    int8_t stack_size;
+    uint8_t rest[0x150 - 0x4d];
+};
+_Static_assert(sizeof(struct dev_obj) == 0x150, "DEVICE_OBJECT");
+
+struct stack_loc { /* IO_STACK_LOCATION, 0x48 bytes */
+    uint8_t major, minor, flags, control;
+    uint32_t pad;
+    uint64_t params[4];
+    struct dev_obj *device;
+    void *file;
+    void *completion, *context;
+};
+_Static_assert(sizeof(struct stack_loc) == 0x48, "IO_STACK_LOCATION");
+
+struct irp { /* IRP, 0xd0 bytes, its one stack location after it */
+    int16_t type;
+    uint16_t size;
+    uint16_t cpu, pad;
+    void *mdl;
+    uint32_t flags, pad2;
+    void *system_buffer;
+    void *thread_list[2];
+    int32_t status;
+    uint32_t pad3;
+    uint64_t information;
+    int8_t requestor_mode;
+    uint8_t pending_returned;
+    int8_t stack_count, current_location;
+    uint8_t cancel, cancel_irql, apc_env, alloc_flags;
+    void *user_iosb, *user_event;
+    void *overlay[2];
+    void *cancel_routine, *user_buffer;
+    void *driver_context[4];
+    void *thread;
+    void *aux_buffer;
+    void *list[2];
+    struct stack_loc *current_stack;
+    void *original_file;
+    void *pad4;
+    struct stack_loc stack[1];
+};
+_Static_assert(__builtin_offsetof(struct irp, current_stack) == 0xb8, "IRP");
+_Static_assert(__builtin_offsetof(struct irp, stack) == 0xd0, "IRP");
+
+struct mdl { /* MDL */
+    struct mdl *next;
+    int16_t size, flags;
+    uint32_t pad;
+    void *process, *mapped, *start;
+    uint32_t count, offset;
+};
+#define MDL_MAPPED_TO_SYSTEM_VA 0x0001
+#define MDL_PAGES_LOCKED 0x0002
+#define MDL_SOURCE_IS_NONPAGED_POOL 0x0004
+
+struct file_obj { /* FILE_OBJECT: 0xd8 bytes; drivers keep their state in FsContext and FsContext2 */
+    int16_t type, size;
+    uint32_t pad;
+    struct dev_obj *device;
+    void *vpb, *fs_context, *fs_context2;
+    uint8_t rest[0xd8 - 0x28];
+};
+
+static int timers_set; /* driver timers waiting to fire (below) */
+
+struct dispatcher_header { /* the first 24 bytes of a KEVENT, KMUTEX, KSEMAPHORE, KTIMER */
+    uint8_t type, absolute, size, inserted;
+    int32_t signal;
+    void *list[2];
+};
+
+/* ---- what is loaded */
+
+struct driver {
+    char name[64];
+    uint8_t *image;
+    uint32_t size;
+    struct drv_obj *obj;
+    bool used;
+};
+
+struct device {
+    char name[64]; /* \Device\Name */
+    struct dev_obj *obj;
+};
+
+struct link {
+    char name[64]; /* what follows \DosDevices\ or \??\ */
+    char target[64];
+};
+
+struct open_file {
+    struct dev_obj *dev;
+    struct file_obj *file;
+    bool used;
+};
+
+static struct driver drivers[MAX_DRIVERS];
+static struct device devices[MAX_DEVICES];
+static struct link links[MAX_LINKS];
+static struct open_file opened[MAX_OPEN];
+static uint8_t *kuser;    /* KUSER_SHARED_DATA, aliased at KUSER_HIGH */
+static uint8_t *fake_pcr; /* GS for the driver: a KPCR whose Prcb.CurrentThread is fake_thread */
+static uint8_t *fake_thread, *fake_process;
+static uint32_t caller_pid, caller_tid;
+static bool caller_32;
+
+/* ---- the processor state a driver expects while it runs: GS at a KPCR, the shared page mapped */
+
+static uint64_t rdmsr_(uint32_t msr)
+{
+    uint32_t lo, hi;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return lo | (uint64_t)hi << 32;
+}
+
+static void wrmsr_(uint32_t msr, uint64_t v)
+{
+    __asm__ volatile("wrmsr" : : "c"(msr), "a"((uint32_t)v), "d"((uint32_t)(v >> 32)));
+}
+
+static void kuser_update(void)
+{
+    if (!kuser)
+        return;
+    uint64_t ms = hal_ticks_ms(), sys = (time_now_ms() + 11644473600000ull) * 10000ull, intr = ms * 10000ull;
+    volatile uint32_t *t = (volatile uint32_t *)(kuser + 0x08);
+    t[2] = (uint32_t)(intr >> 32), t[0] = (uint32_t)intr, t[1] = (uint32_t)(intr >> 32);
+    t = (volatile uint32_t *)(kuser + 0x14);
+    t[2] = (uint32_t)(sys >> 32), t[0] = (uint32_t)sys, t[1] = (uint32_t)(sys >> 32);
+    uint64_t ticks = ms * 10000ull / 156250ull;
+    t = (volatile uint32_t *)(kuser + 0x320);
+    t[2] = (uint32_t)(ticks >> 32), t[0] = (uint32_t)ticks, t[1] = (uint32_t)(ticks >> 32);
+    *(volatile uint32_t *)kuser = (uint32_t)ticks;
+}
+
+static bool world_init(void)
+{
+    if (!kuser) {
+        kuser = kmalloc_pages(4096);
+        fake_pcr = kzalloc(0x8000);
+        fake_thread = kzalloc(0x1000);
+        fake_process = kzalloc(0x1000);
+        if (!kuser || !fake_pcr || !fake_thread || !fake_process)
+            return false;
+        memset(kuser, 0, 4096);
+        uint32_t v;
+        v = 1u << 24, memcpy(kuser + 0x04, &v, 4);                   /* TickCountMultiplier */
+        v = 19045, memcpy(kuser + 0x260, &v, 4);                     /* NtBuildNumber */
+        v = 1, memcpy(kuser + 0x264, &v, 4);                         /* NtProductType: workstation */
+        v = 10, memcpy(kuser + 0x26c, &v, 4);                        /* NtMajorVersion */
+        v = (uint32_t)hal_cpu_count(), memcpy(kuser + 0x3c0, &v, 4); /* ActiveProcessorCount */
+        uint64_t self = (uint64_t)(uintptr_t)fake_pcr;
+        memcpy(fake_pcr + 0x18, &self, 8); /* KPCR.Self */
+        uint64_t prcb = self + 0x180;
+        memcpy(fake_pcr + 0x20, &prcb, 8); /* KPCR.CurrentPrcb */
+        uint64_t thread = (uint64_t)(uintptr_t)fake_thread;
+        memcpy(fake_pcr + 0x188, &thread, 8); /* KPRCB.CurrentThread */
+        uint64_t process = (uint64_t)(uintptr_t)fake_process;
+        memcpy(fake_thread + 0xb8, &process, 8); /* KTHREAD.ApcState.Process */
+        memcpy(fake_thread + 0x220, &process, 8);
+        if (vmm_kernel_alias(KUSER_HIGH, (uintptr_t)kuser) != 0)
+            klog("ntk: cannot map KUSER_SHARED_DATA");
+    }
+    kuser_update();
+    return true;
+}
+
+/* calls into a driver go through here: GS is the driver's KPCR meanwhile */
+#define DRIVER_CALL(expr)                                                                                    \
+    ({                                                                                                       \
+        uint64_t gs_ = rdmsr_(0xc0000101u);                                                                  \
+        wrmsr_(0xc0000101u, (uint64_t)(uintptr_t)fake_pcr);                                                  \
+        __auto_type r_ = (expr);                                                                             \
+        wrmsr_(0xc0000101u, gs_);                                                                            \
+        r_;                                                                                                  \
+    })
+
+/* ---- strings */
+
+static void narrow(const struct ustr *u, char *out, size_t cap)
+{
+    size_t n = 0;
+    for (size_t i = 0; u && u->buf && i < u->len / 2u && n + 1 < cap; i++)
+        out[n++] = u->buf[i] < 128 ? (char)u->buf[i] : '?';
+    out[n] = 0;
+}
+
+static struct ustr *widen(const char *s)
+{
+    size_t n = strlen(s);
+    struct ustr *u = kzalloc(sizeof(*u) + (n + 1) * 2);
+    if (!u)
+        return NULL;
+    u->buf = (uint16_t *)(u + 1);
+    for (size_t i = 0; i < n; i++)
+        u->buf[i] = (uint8_t)s[i];
+    u->len = (uint16_t)(n * 2);
+    u->max = (uint16_t)(n * 2 + 2);
+    return u;
+}
+
+/* \DosDevices\X, \??\X, \GLOBAL??\X, \DosDevices\Global\X: X */
+static const char *link_base(const char *name)
+{
+    static const char *const prefixes[] = {
+        "\\DosDevices\\Global\\", "\\DosDevices\\", "\\??\\Global\\", "\\??\\", "\\GLOBAL??\\", "\\\\.\\"};
+    for (size_t i = 0; i < ARRAY_SIZE(prefixes); i++)
+        if (!str_ncasecmp(name, prefixes[i], strlen(prefixes[i])))
+            return name + strlen(prefixes[i]);
+    return name;
+}
+
+/* ---- a small formatter for DbgPrint and the _vsnprintf family (the driver's own varargs) */
+
+static void put_ch(char *out, size_t cap, size_t *n, char c)
+{
+    if (*n + 1 < cap)
+        out[*n] = c;
+    (*n)++;
+}
+
+static size_t ms_format(char *out, size_t cap, const char *fmt, __builtin_ms_va_list ap, bool wide_fmt)
+{
+    size_t n = 0;
+    const uint16_t *wf = (const uint16_t *)fmt;
+    for (size_t i = 0;; i++) {
+        unsigned c = wide_fmt ? wf[i] : (uint8_t)fmt[i];
+        if (!c)
+            break;
+        if (c != '%') {
+            put_ch(out, cap, &n, c < 128 ? (char)c : '?');
+            continue;
+        }
+#define NEXT() (wide_fmt ? wf[++i] : (uint8_t)fmt[++i])
+        unsigned f = NEXT();
+        bool zero = false, left = false;
+        int width = 0, longs = 0;
+        bool wide_arg = wide_fmt;
+        while (f == '-' || f == '0' || f == '+' || f == ' ' || f == '#') {
+            zero |= f == '0';
+            left |= f == '-';
+            f = NEXT();
+        }
+        if (f == '*') {
+            width = __builtin_va_arg(ap, int);
+            f = NEXT();
+        }
+        while (f >= '0' && f <= '9') {
+            width = width * 10 + (int)(f - '0');
+            f = NEXT();
+        }
+        if (f == '.') {
+            f = NEXT();
+            if (f == '*') {
+                (void)__builtin_va_arg(ap, int);
+                f = NEXT();
+            }
+            while (f >= '0' && f <= '9')
+                f = NEXT();
+        }
+        for (;;) {
+            if (f == 'l') {
+                longs++;
+            } else if (f == 'h') {
+                wide_arg = false;
+            } else if (f == 'w') {
+                wide_arg = true;
+            } else if (f == 'z' || f == 'j' || f == 't') {
+                longs = 2;
+            } else if (f == 'I') {
+                if ((wide_fmt ? wf[i + 1] : fmt[i + 1]) == '6')
+                    i += 2, longs = 2;
+                else if ((wide_fmt ? wf[i + 1] : fmt[i + 1]) == '3')
+                    i += 2, longs = 0;
+                else
+                    longs = 2;
+            } else {
+                break;
+            }
+            f = NEXT();
+        }
+#undef NEXT
+        char num[32];
+        const char *s = num;
+        size_t len = 0;
+        if (f == 's' || f == 'S' || f == 'Z' || f == 'c' || f == 'C') {
+            bool w = (f == 'S' || f == 'C') ? !wide_fmt : wide_arg || longs;
+            if (f == 'Z') {
+                const struct ustr *u = __builtin_va_arg(ap, const struct ustr *);
+                char tmp[128];
+                narrow(u, tmp, sizeof(tmp));
+                for (size_t k = 0; tmp[k]; k++)
+                    put_ch(out, cap, &n, tmp[k]);
+                continue;
+            }
+            if (f == 'c' || f == 'C') {
+                put_ch(out, cap, &n, (char)__builtin_va_arg(ap, int));
+                continue;
+            }
+            const void *p = __builtin_va_arg(ap, const void *);
+            if (!p)
+                p = w ? (const void *)u"(null)" : "(null)";
+            if (w) {
+                const uint16_t *ws = p;
+                for (size_t k = 0; ws[k]; k++)
+                    put_ch(out, cap, &n, ws[k] < 128 ? (char)ws[k] : '?');
+            } else {
+                for (const char *cs = p; *cs; cs++)
+                    put_ch(out, cap, &n, *cs);
+            }
+            continue;
+        }
+        if (f == '%') {
+            put_ch(out, cap, &n, '%');
+            continue;
+        }
+        uint64_t v;
+        if (f == 'p')
+            v = (uint64_t)(uintptr_t) __builtin_va_arg(ap, void *), longs = 2, zero = true, width = 16;
+        else if (longs >= 2)
+            v = __builtin_va_arg(ap, uint64_t);
+        else
+            v = __builtin_va_arg(ap, uint32_t);
+        bool neg = false;
+        if ((f == 'd' || f == 'i') && (longs >= 2 ? (int64_t)v < 0 : (int32_t)v < 0)) {
+            neg = true;
+            v = longs >= 2 ? (uint64_t)(-(int64_t)v) : (uint64_t)(uint32_t)(-(int32_t)v);
+        }
+        unsigned base = (f == 'x' || f == 'X' || f == 'p') ? 16 : f == 'o' ? 8 : 10;
+        char rev[24];
+        size_t r = 0;
+        do {
+            unsigned d = (unsigned)(v % base);
+            rev[r++] = (char)(d < 10 ? '0' + d : (f == 'X' ? 'A' : 'a') + d - 10);
+            v /= base;
+        } while (v && r < sizeof(rev));
+        if (neg)
+            num[len++] = '-';
+        while (r)
+            num[len++] = rev[--r];
+        num[len] = 0;
+        int pad = width - (int)len;
+        while (!left && pad-- > 0)
+            put_ch(out, cap, &n, zero ? '0' : ' ');
+        for (size_t k = 0; k < len; k++)
+            put_ch(out, cap, &n, s[k]);
+        while (left && pad-- > 0)
+            put_ch(out, cap, &n, ' ');
+    }
+    if (cap)
+        out[n < cap ? n : cap - 1] = 0;
+    return n;
+}
+
+/* ---- the exports */
+
+static MS uint32_t DbgPrint(const char *fmt, ...)
+{
+    char buf[256];
+    __builtin_ms_va_list ap;
+    __builtin_ms_va_start(ap, fmt);
+    ms_format(buf, sizeof(buf), fmt, ap, false);
+    __builtin_ms_va_end(ap);
+    size_t n = strlen(buf);
+    while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
+        buf[--n] = 0;
+    klog("driver: %s", buf);
+    return 0;
+}
+
+static MS uint32_t DbgPrintEx(uint32_t component, uint32_t level, const char *fmt, ...)
+{
+    (void)component;
+    if (level > 3 && level < 32) /* DPFLTR_INFO_LEVEL and finer: off unless asked for, as on Windows */
+        return 0;
+    char buf[256];
+    __builtin_ms_va_list ap;
+    __builtin_ms_va_start(ap, fmt);
+    ms_format(buf, sizeof(buf), fmt, ap, false);
+    __builtin_ms_va_end(ap);
+    klog("driver: %s", buf);
+    return 0;
+}
+
+static MS uint32_t vDbgPrintEx(uint32_t component, uint32_t level, const char *fmt, __builtin_ms_va_list ap)
+{
+    (void)component, (void)level;
+    char buf[256];
+    ms_format(buf, sizeof(buf), fmt, ap, false);
+    klog("driver: %s", buf);
+    return 0;
+}
+
+static MS int k_vsnprintf(char *out, size_t cap, const char *fmt, __builtin_ms_va_list ap)
+{
+    size_t n = ms_format(out, cap, fmt, ap, false);
+    return n >= cap ? -1 : (int)n;
+}
+
+static MS int k_snprintf(char *out, size_t cap, const char *fmt, ...)
+{
+    __builtin_ms_va_list ap;
+    __builtin_ms_va_start(ap, fmt);
+    int r = k_vsnprintf(out, cap, fmt, ap);
+    __builtin_ms_va_end(ap);
+    return r;
+}
+
+static MS int k_sprintf(char *out, const char *fmt, ...)
+{
+    __builtin_ms_va_list ap;
+    __builtin_ms_va_start(ap, fmt);
+    int r = (int)ms_format(out, 4096, fmt, ap, false);
+    __builtin_ms_va_end(ap);
+    return r;
+}
+
+static MS int k_vsnwprintf(uint16_t *out, size_t cap, const uint16_t *fmt, __builtin_ms_va_list ap)
+{
+    char tmp[512];
+    size_t n = ms_format(tmp, sizeof(tmp), (const char *)fmt, ap, true), k = 0;
+    for (; k + 1 < cap && tmp[k]; k++)
+        out[k] = (uint8_t)tmp[k];
+    if (cap)
+        out[k] = 0;
+    return n >= cap ? -1 : (int)n;
+}
+
+static MS int k_snwprintf(uint16_t *out, size_t cap, const uint16_t *fmt, ...)
+{
+    __builtin_ms_va_list ap;
+    __builtin_ms_va_start(ap, fmt);
+    int r = k_vsnwprintf(out, cap, fmt, ap);
+    __builtin_ms_va_end(ap);
+    return r;
+}
+
+static MS int k_swprintf(uint16_t *out, const uint16_t *fmt, ...)
+{
+    __builtin_ms_va_list ap;
+    __builtin_ms_va_start(ap, fmt);
+    int r = k_vsnwprintf(out, 2048, fmt, ap);
+    __builtin_ms_va_end(ap);
+    return r;
+}
+
+static MS int k_swprintf_s(uint16_t *out, size_t cap, const uint16_t *fmt, ...)
+{
+    __builtin_ms_va_list ap;
+    __builtin_ms_va_start(ap, fmt);
+    int r = k_vsnwprintf(out, cap, fmt, ap);
+    __builtin_ms_va_end(ap);
+    return r;
+}
+
+static MS void *k_memcpy(void *d, const void *s, size_t n)
+{
+    return memcpy(d, s, n);
+}
+
+static MS void *k_memmove(void *d, const void *s, size_t n)
+{
+    return memmove(d, s, n);
+}
+
+static MS void *k_memset(void *d, int c, size_t n)
+{
+    return memset(d, c, n);
+}
+
+static MS int k_memcmp(const void *a, const void *b, size_t n)
+{
+    return memcmp(a, b, n);
+}
+
+static MS size_t k_strlen(const char *s)
+{
+    return strlen(s);
+}
+
+static MS int k_strcmp(const char *a, const char *b)
+{
+    return strcmp(a, b);
+}
+
+static MS int k_strncmp(const char *a, const char *b, size_t n)
+{
+    return strncmp(a, b, n);
+}
+
+static MS int k_stricmp(const char *a, const char *b)
+{
+    return str_casecmp(a, b);
+}
+
+static MS int k_strnicmp(const char *a, const char *b, size_t n)
+{
+    return str_ncasecmp(a, b, n);
+}
+
+static MS char *k_strcpy(char *d, const char *s)
+{
+    size_t i = 0;
+    for (; s[i]; i++)
+        d[i] = s[i];
+    d[i] = 0;
+    return d;
+}
+
+static MS char *k_strncpy(char *d, const char *s, size_t n)
+{
+    size_t i = 0;
+    for (; i < n && s[i]; i++)
+        d[i] = s[i];
+    for (; i < n; i++)
+        d[i] = 0;
+    return d;
+}
+
+static MS char *k_strchr(const char *s, int c)
+{
+    return strchr(s, c);
+}
+
+static MS char *k_strstr(const char *h, const char *n)
+{
+    return strstr(h, n);
+}
+
+static MS size_t k_wcslen(const uint16_t *s)
+{
+    size_t n = 0;
+    while (s[n])
+        n++;
+    return n;
+}
+
+static MS size_t k_wcsnlen(const uint16_t *s, size_t max)
+{
+    size_t n = 0;
+    while (n < max && s[n])
+        n++;
+    return n;
+}
+
+static unsigned wlower(unsigned c)
+{
+    return c >= 'A' && c <= 'Z' ? c + 32 : c;
+}
+
+static MS int k_wcscmp(const uint16_t *a, const uint16_t *b)
+{
+    while (*a && *a == *b)
+        a++, b++;
+    return (int)*a - (int)*b;
+}
+
+static MS int k_wcsicmp(const uint16_t *a, const uint16_t *b)
+{
+    while (*a && wlower(*a) == wlower(*b))
+        a++, b++;
+    return (int)wlower(*a) - (int)wlower(*b);
+}
+
+static MS int k_wcsnicmp(const uint16_t *a, const uint16_t *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (wlower(a[i]) != wlower(b[i]))
+            return (int)wlower(a[i]) - (int)wlower(b[i]);
+        if (!a[i])
+            break;
+    }
+    return 0;
+}
+
+static MS int k_wcsncmp(const uint16_t *a, const uint16_t *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (a[i] != b[i])
+            return (int)a[i] - (int)b[i];
+        if (!a[i])
+            break;
+    }
+    return 0;
+}
+
+static MS uint16_t *k_wcscpy(uint16_t *d, const uint16_t *s)
+{
+    size_t i = 0;
+    for (; s[i]; i++)
+        d[i] = s[i];
+    d[i] = 0;
+    return d;
+}
+
+static MS int k_wcscpy_s(uint16_t *d, size_t cap, const uint16_t *s)
+{
+    size_t n = k_wcslen(s);
+    if (!d || n >= cap)
+        return 34; /* ERANGE */
+    k_wcscpy(d, s);
+    return 0;
+}
+
+static MS uint16_t *k_wcscat(uint16_t *d, const uint16_t *s)
+{
+    k_wcscpy(d + k_wcslen(d), s);
+    return d;
+}
+
+static MS uint16_t *k_wcschr(const uint16_t *s, uint16_t c)
+{
+    for (; *s; s++)
+        if (*s == c)
+            return (uint16_t *)s;
+    return c ? NULL : (uint16_t *)s;
+}
+
+static MS uint16_t *k_wcsrchr(const uint16_t *s, uint16_t c)
+{
+    const uint16_t *last = NULL;
+    for (; *s; s++)
+        if (*s == c)
+            last = s;
+    return (uint16_t *)last;
+}
+
+static MS uint16_t *k_wcsstr(const uint16_t *h, const uint16_t *n)
+{
+    size_t ln = k_wcslen(n);
+    for (; *h; h++)
+        if (!k_wcsncmp(h, n, ln))
+            return (uint16_t *)h;
+    return ln ? NULL : (uint16_t *)h;
+}
+
+static MS int k_toupper(int c)
+{
+    return c >= 'a' && c <= 'z' ? c - 32 : c;
+}
+
+static MS int k_tolower(int c)
+{
+    return c >= 'A' && c <= 'Z' ? c + 32 : c;
+}
+
+static MS uint16_t k_towupper(uint16_t c)
+{
+    return c >= 'a' && c <= 'z' ? (uint16_t)(c - 32) : c;
+}
+
+static MS uint16_t k_towlower(uint16_t c)
+{
+    return (uint16_t)wlower(c);
+}
+
+static MS long k_atol(const char *s)
+{
+    return str_to_long(s, NULL, 10);
+}
+
+static MS void RtlInitUnicodeString(struct ustr *u, const uint16_t *s)
+{
+    size_t n = s ? k_wcslen(s) : 0;
+    u->buf = (uint16_t *)s;
+    u->len = (uint16_t)MIN(n * 2, 0xfffcu);
+    u->max = s ? (uint16_t)(u->len + 2) : 0;
+}
+
+struct astr {
+    uint16_t len, max;
+    uint32_t pad;
+    char *buf;
+};
+
+static MS void RtlInitAnsiString(struct astr *a, const char *s)
+{
+    size_t n = s ? strlen(s) : 0;
+    a->buf = (char *)s;
+    a->len = (uint16_t)MIN(n, 0xfffeu);
+    a->max = s ? (uint16_t)(a->len + 1) : 0;
+}
+
+static MS NTSTATUS RtlInitUnicodeStringEx(struct ustr *u, const uint16_t *s)
+{
+    RtlInitUnicodeString(u, s);
+    return STATUS_SUCCESS;
+}
+
+static MS void RtlCopyUnicodeString(struct ustr *d, const struct ustr *s)
+{
+    if (!s) {
+        d->len = 0;
+        return;
+    }
+    uint16_t n = MIN(s->len, d->max);
+    memcpy(d->buf, s->buf, n);
+    d->len = n;
+    if (n + 2 <= d->max)
+        d->buf[n / 2] = 0;
+}
+
+static MS NTSTATUS RtlAppendUnicodeStringToString(struct ustr *d, const struct ustr *s)
+{
+    if (d->len + s->len > d->max)
+        return STATUS_BUFFER_TOO_SMALL;
+    memcpy((uint8_t *)d->buf + d->len, s->buf, s->len);
+    d->len = (uint16_t)(d->len + s->len);
+    if (d->len + 2 <= d->max)
+        d->buf[d->len / 2] = 0;
+    return STATUS_SUCCESS;
+}
+
+static MS NTSTATUS RtlAppendUnicodeToString(struct ustr *d, const uint16_t *s)
+{
+    struct ustr t;
+    RtlInitUnicodeString(&t, s);
+    return RtlAppendUnicodeStringToString(d, &t);
+}
+
+static MS int32_t RtlCompareUnicodeString(const struct ustr *a, const struct ustr *b, uint8_t nocase)
+{
+    size_t n = MIN(a->len, b->len) / 2;
+    for (size_t i = 0; i < n; i++) {
+        unsigned x = nocase ? wlower(a->buf[i]) : a->buf[i], y = nocase ? wlower(b->buf[i]) : b->buf[i];
+        if (x != y)
+            return (int32_t)x - (int32_t)y;
+    }
+    return (int32_t)a->len - (int32_t)b->len;
+}
+
+static MS uint8_t RtlEqualUnicodeString(const struct ustr *a, const struct ustr *b, uint8_t nocase)
+{
+    return a->len == b->len && !RtlCompareUnicodeString(a, b, nocase);
+}
+
+static MS NTSTATUS RtlAnsiStringToUnicodeString(struct ustr *d, const struct astr *s, uint8_t alloc)
+{
+    size_t n = s->len;
+    if (alloc) {
+        d->buf = kzalloc(n * 2 + 2);
+        if (!d->buf)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        d->max = (uint16_t)(n * 2 + 2);
+    } else if (n * 2 > d->max) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    for (size_t i = 0; i < n; i++)
+        d->buf[i] = (uint8_t)s->buf[i];
+    d->len = (uint16_t)(n * 2);
+    if (d->len + 2 <= d->max)
+        d->buf[n] = 0;
+    return STATUS_SUCCESS;
+}
+
+static MS NTSTATUS RtlUnicodeStringToAnsiString(struct astr *d, const struct ustr *s, uint8_t alloc)
+{
+    size_t n = s->len / 2;
+    if (alloc) {
+        d->buf = kzalloc(n + 1);
+        if (!d->buf)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        d->max = (uint16_t)(n + 1);
+    } else if (n > d->max) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    for (size_t i = 0; i < n; i++)
+        d->buf[i] = s->buf[i] < 128 ? (char)s->buf[i] : '?';
+    d->len = (uint16_t)n;
+    if (n < d->max)
+        d->buf[n] = 0;
+    return STATUS_SUCCESS;
+}
+
+static MS void RtlFreeUnicodeString(struct ustr *u)
+{
+    kfree(u->buf);
+    u->buf = NULL;
+    u->len = u->max = 0;
+}
+
+static MS void RtlFreeAnsiString(struct astr *a)
+{
+    kfree(a->buf);
+    a->buf = NULL;
+    a->len = a->max = 0;
+}
+
+static MS NTSTATUS RtlIntegerToUnicodeString(uint32_t v, uint32_t base, struct ustr *u)
+{
+    char tmp[34];
+    base = base ? base : 10;
+    size_t n = 0;
+    char rev[34];
+    do {
+        unsigned d = v % base;
+        rev[n++] = (char)(d < 10 ? '0' + d : 'A' + d - 10);
+        v /= base;
+    } while (v);
+    for (size_t i = 0; i < n; i++)
+        tmp[i] = rev[n - 1 - i];
+    if (n * 2 > u->max)
+        return STATUS_BUFFER_TOO_SMALL;
+    for (size_t i = 0; i < n; i++)
+        u->buf[i] = (uint8_t)tmp[i];
+    u->len = (uint16_t)(n * 2);
+    if (u->len + 2 <= u->max)
+        u->buf[n] = 0;
+    return STATUS_SUCCESS;
+}
+
+static MS NTSTATUS RtlUnicodeStringToInteger(const struct ustr *u, uint32_t base, uint32_t *v)
+{
+    char tmp[34];
+    narrow(u, tmp, sizeof(tmp));
+    const char *end;
+    *v = (uint32_t)str_to_long(tmp, &end, (int)(base ? base : 10));
+    return end == tmp ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
+}
+
+static MS size_t RtlCompareMemory(const void *a, const void *b, size_t n)
+{
+    const uint8_t *x = a, *y = b;
+    size_t i = 0;
+    while (i < n && x[i] == y[i])
+        i++;
+    return i;
+}
+
+static MS NTSTATUS RtlGetVersion(uint32_t *info)
+{
+    info[1] = 10, info[2] = 0, info[3] = 19045, info[4] = 2; /* major, minor, build, VER_PLATFORM_WIN32_NT */
+    return STATUS_SUCCESS;
+}
+
+static MS uint8_t PsGetVersion(uint32_t *major, uint32_t *minor, uint32_t *build, struct ustr *csd)
+{
+    (void)csd;
+    if (major)
+        *major = 10;
+    if (minor)
+        *minor = 0;
+    if (build)
+        *build = 19045;
+    return 0;
+}
+
+static MS NTSTATUS RtlQueryRegistryValues(uint32_t relative, const uint16_t *path, void *table, void *ctx,
+                                          void *env)
+{
+    (void)relative, (void)path, (void)table, (void)ctx, (void)env;
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+static MS NTSTATUS registry_none(void)
+{
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+static MS NTSTATUS status_ok(void)
+{
+    return STATUS_SUCCESS;
+}
+
+static MS void nothing(void)
+{
+}
+
+static MS uint8_t yes(void)
+{
+    return 1;
+}
+
+static MS uint8_t no(void)
+{
+    return 0;
+}
+
+/* pools: the kernel heap */
+static MS void *ExAllocatePoolWithTag(uint32_t type, size_t size, uint32_t tag)
+{
+    (void)type, (void)tag;
+    return kmalloc(size ? size : 1);
+}
+
+static MS void *ExAllocatePool(uint32_t type, size_t size)
+{
+    return ExAllocatePoolWithTag(type, size, 0);
+}
+
+static MS void *ExAllocatePoolWithQuotaTag(uint32_t type, size_t size, uint32_t tag)
+{
+    return ExAllocatePoolWithTag(type, size, tag);
+}
+
+static MS void *ExAllocatePool2(uint64_t flags, size_t size, uint32_t tag)
+{
+    (void)tag;
+    void *p = kmalloc(size ? size : 1);
+    if (p && !(flags & 1)) /* POOL_FLAG_UNINITIALIZED */
+        memset(p, 0, size);
+    return p;
+}
+
+static MS void *ExAllocatePool3(uint64_t flags, size_t size, uint32_t tag, void *params, uint32_t count)
+{
+    (void)params, (void)count;
+    return ExAllocatePool2(flags, size, tag);
+}
+
+static MS void ExFreePoolWithTag(void *p, uint32_t tag)
+{
+    (void)tag;
+    kfree(p);
+}
+
+static MS void ExFreePool(void *p)
+{
+    kfree(p);
+}
+
+/* memory and I/O space */
+static MS void *MmMapIoSpace(uint64_t phys, size_t size, uint32_t cache)
+{
+    (void)cache;
+    if (!size)
+        return NULL;
+    uint64_t base = phys & ~0xfffull;
+    uint8_t *m = vmm_map_uncached(base, (size_t)(phys - base + size + 0xfff) & ~(size_t)0xfff);
+    return m ? m + (phys - base) : NULL;
+}
+
+static MS void *MmMapIoSpaceEx(uint64_t phys, size_t size, uint32_t protect)
+{
+    (void)protect;
+    return MmMapIoSpace(phys, size, 0);
+}
+
+static MS uint64_t MmGetPhysicalAddress(void *va)
+{
+    uintptr_t v = (uintptr_t)va;
+    return v < 0x100000000ull ? (uint64_t)vmm_phys(va) | (v & 0xfff) : 0;
+}
+
+static MS uint8_t MmIsAddressValid(void *va)
+{
+    uintptr_t v = (uintptr_t)va;
+    return v >> 32 ? (v >> 39 & 511) == (KUSER_HIGH >> 39 & 511) : vmm_mapped(v);
+}
+
+static MS void *MmAllocateContiguousMemory(size_t size, uint64_t highest)
+{
+    (void)highest;
+    void *p = kmalloc_pages((size + 0xfff) & ~(size_t)0xfff);
+    if (p)
+        memset(p, 0, size);
+    return p;
+}
+
+static MS void *MmAllocateContiguousMemorySpecifyCache(size_t size, uint64_t lowest, uint64_t highest,
+                                                       uint64_t boundary, uint32_t cache)
+{
+    (void)lowest, (void)boundary, (void)cache;
+    return MmAllocateContiguousMemory(size, highest);
+}
+
+static MS void MmFreeContiguousMemory(void *p)
+{
+    kfree_pages(p);
+}
+
+static MS void *MmAllocateNonCachedMemory(size_t size)
+{
+    return MmAllocateContiguousMemory(size, ~0ull);
+}
+
+static MS void MmFreeNonCachedMemory(void *p, size_t size)
+{
+    (void)size;
+    kfree_pages(p);
+}
+
+static MS struct mdl *IoAllocateMdl(void *va, uint32_t len, uint8_t secondary, uint8_t charge,
+                                    struct irp *irp)
+{
+    (void)secondary, (void)charge;
+    struct mdl *m = kzalloc(sizeof(*m) + 8 * ((len + 0x1fffu) / 0x1000u));
+    if (!m)
+        return NULL;
+    m->size = (int16_t)(sizeof(*m) + 8 * ((len + 0x1fffu) / 0x1000u));
+    m->start = (void *)((uintptr_t)va & ~(uintptr_t)0xfff);
+    m->offset = (uint32_t)((uintptr_t)va & 0xfff);
+    m->count = len;
+    m->mapped = va;
+    if (irp && !irp->mdl)
+        irp->mdl = m;
+    return m;
+}
+
+static MS void IoFreeMdl(struct mdl *m)
+{
+    kfree(m);
+}
+
+static MS void MmProbeAndLockPages(struct mdl *m, int mode, int op)
+{
+    (void)mode, (void)op;
+    m->flags |= MDL_PAGES_LOCKED;
+}
+
+static MS void MmBuildMdlForNonPagedPool(struct mdl *m)
+{
+    m->flags |= MDL_SOURCE_IS_NONPAGED_POOL;
+    m->mapped = (uint8_t *)m->start + m->offset;
+}
+
+static MS void *MmMapLockedPagesSpecifyCache(struct mdl *m, int mode, int cache, void *at, uint32_t bug,
+                                             uint32_t prio)
+{
+    (void)mode, (void)cache, (void)at, (void)bug, (void)prio;
+    m->flags |= MDL_MAPPED_TO_SYSTEM_VA;
+    return m->mapped = (uint8_t *)m->start + m->offset;
+}
+
+static MS void *MmMapLockedPages(struct mdl *m, int mode)
+{
+    return MmMapLockedPagesSpecifyCache(m, mode, 0, NULL, 0, 0);
+}
+
+/* time */
+static MS uint64_t KeQueryPerformanceCounter(uint64_t *freq)
+{
+    if (freq)
+        *freq = 10000000ull;
+    return hal_ticks_ms() * 10000ull;
+}
+
+static MS void KeQuerySystemTimePrecise(uint64_t *t)
+{
+    *t = (time_now_ms() + 11644473600000ull) * 10000ull;
+}
+
+static MS uint64_t KeQueryInterruptTime(void)
+{
+    return hal_ticks_ms() * 10000ull;
+}
+
+static MS uint64_t KeQueryUnbiasedInterruptTime(void)
+{
+    return hal_ticks_ms() * 10000ull;
+}
+
+static MS uint32_t KeQueryTimeIncrement(void)
+{
+    return 156250;
+}
+
+static MS void KeStallExecutionProcessor(uint32_t us)
+{
+    uint64_t end = hal_ticks_ms() + (us + 999) / 1000;
+    if (us >= 1000) {
+        while (hal_ticks_ms() < end)
+            __asm__ volatile("pause");
+        return;
+    }
+    for (uint32_t i = 0; i < us * 8; i++) /* about a microsecond per eight port reads */
+        inb(0x80);
+}
+
+static MS NTSTATUS KeDelayExecutionThread(int8_t mode, uint8_t alertable, const int64_t *interval)
+{
+    (void)mode, (void)alertable;
+    int64_t t = interval ? *interval : 0;
+    uint64_t ms = t < 0 ? (uint64_t)(-t) / 10000u : 0;
+    if (t > 0) { /* absolute, in 100 ns since 1601 */
+        uint64_t now = (time_now_ms() + 11644473600000ull) * 10000ull;
+        ms = (uint64_t)t > now ? ((uint64_t)t - now) / 10000u : 0;
+    }
+    hal_sleep_ms((uint32_t)MIN(ms, 60000u));
+    return STATUS_SUCCESS;
+}
+
+/* synchronisation: a driver's code runs on the calling thread to the end, so waits only look */
+static MS void KeInitializeEvent(struct dispatcher_header *e, int type, uint8_t state)
+{
+    memset(e, 0, sizeof(*e));
+    e->type = (uint8_t)type; /* 0 notification, 1 synchronization */
+    e->size = 6;
+    e->signal = state;
+    e->list[0] = e->list[1] = &e->list[0];
+}
+
+static MS int32_t KeSetEvent(struct dispatcher_header *e, int32_t boost, uint8_t wait)
+{
+    (void)boost, (void)wait;
+    int32_t was = e->signal;
+    e->signal = 1;
+    return was;
+}
+
+static MS int32_t KeResetEvent(struct dispatcher_header *e)
+{
+    int32_t was = e->signal;
+    e->signal = 0;
+    return was;
+}
+
+static MS void KeClearEvent(struct dispatcher_header *e)
+{
+    e->signal = 0;
+}
+
+static MS int32_t KeReadStateEvent(struct dispatcher_header *e)
+{
+    return e->signal;
+}
+
+static MS void KeInitializeMutex(struct dispatcher_header *m, uint32_t level)
+{
+    (void)level;
+    memset(m, 0, 56);
+    m->type = 2;
+    m->signal = 1;
+    m->list[0] = m->list[1] = &m->list[0];
+}
+
+static MS int32_t KeReleaseMutex(struct dispatcher_header *m, uint8_t wait)
+{
+    (void)wait;
+    return m->signal++;
+}
+
+static MS void KeInitializeSemaphore(struct dispatcher_header *s, int32_t count, int32_t limit)
+{
+    memset(s, 0, 32);
+    s->type = 5;
+    s->signal = count;
+    memcpy((uint8_t *)s + 24, &limit, 4);
+}
+
+static MS int32_t KeReleaseSemaphore(struct dispatcher_header *s, int32_t boost, int32_t adjust, uint8_t wait)
+{
+    (void)boost, (void)wait;
+    int32_t was = s->signal;
+    s->signal += adjust;
+    return was;
+}
+
+static bool take(struct dispatcher_header *h)
+{
+    if (h->signal <= 0)
+        return false;
+    if (h->type == 1 || h->type == 9) /* synchronization event, timer */
+        h->signal = 0;
+    else if (h->type == 2 || h->type == 5) /* mutex, semaphore */
+        h->signal--;
+    return true;
+}
+
+static MS NTSTATUS KeWaitForSingleObject(void *obj, int reason, int8_t mode, uint8_t alertable,
+                                         const int64_t *timeout)
+{
+    (void)reason, (void)mode, (void)alertable;
+    struct dispatcher_header *h = obj;
+    uint64_t start = hal_ticks_ms(), limit = ~0ull;
+    if (timeout)
+        limit = *timeout < 0 ? (uint64_t)(-*timeout) / 10000u : 0;
+    for (;;) {
+        if (take(h))
+            return STATUS_SUCCESS;
+        if (hal_ticks_ms() - start >= limit)
+            return STATUS_TIMEOUT;
+        if (timers_set && h->type >= 8 && h->type <= 9) { /* a timer: it fires while the driver waits */
+            ntk_service();
+            continue;
+        }
+        if (hal_ticks_ms() - start > 10000) { /* nothing else can set it while this thread waits */
+            klog("ntk: a driver waits for an object nobody signals; giving up");
+            return STATUS_TIMEOUT;
+        }
+        hal_sleep_ms(1);
+    }
+}
+
+static MS NTSTATUS KeWaitForMultipleObjects(uint32_t count, void **objs, int type, int reason, int8_t mode,
+                                            uint8_t alertable, const int64_t *timeout, void *blocks)
+{
+    (void)type, (void)blocks;
+    for (uint32_t i = 0; i < count; i++)
+        if (((struct dispatcher_header *)objs[i])->signal > 0)
+            return KeWaitForSingleObject(objs[i], reason, mode, alertable, timeout) == STATUS_SUCCESS
+                       ? (NTSTATUS)i
+                       : STATUS_TIMEOUT;
+    return count ? KeWaitForSingleObject(objs[0], reason, mode, alertable, timeout) : STATUS_SUCCESS;
+}
+
+static MS uint8_t KeAcquireSpinLockRaiseToDpc(uint64_t *lock)
+{
+    (void)lock;
+    return 0;
+}
+
+static MS void KeReleaseSpinLock(uint64_t *lock, uint8_t irql)
+{
+    (void)lock, (void)irql;
+}
+
+static MS void KeAcquireInStackQueuedSpinLock(uint64_t *lock, void *handle)
+{
+    (void)lock;
+    memset(handle, 0, 24);
+}
+
+static MS void KeReleaseInStackQueuedSpinLock(void *handle)
+{
+    (void)handle;
+}
+
+static MS uint8_t KeGetCurrentIrql(void)
+{
+    return 0;
+}
+
+static MS uint8_t KfRaiseIrql(uint8_t irql)
+{
+    (void)irql;
+    return 0;
+}
+
+static MS void *KeGetCurrentThread(void)
+{
+    return fake_thread;
+}
+
+static MS void *IoGetCurrentProcess(void)
+{
+    return fake_process;
+}
+
+static MS uint64_t PsGetCurrentProcessId(void)
+{
+    return caller_pid;
+}
+
+static MS uint64_t PsGetCurrentThreadId(void)
+{
+    return caller_tid;
+}
+
+static MS uint64_t PsGetProcessId(void *p)
+{
+    (void)p;
+    return caller_pid;
+}
+
+static MS int8_t ExGetPreviousMode(void)
+{
+    return 1; /* UserMode: the request came from a program */
+}
+
+static MS uint32_t KeQueryActiveProcessorCount(uint64_t *mask)
+{
+    int n = hal_cpu_count();
+    if (mask)
+        *mask = n >= 64 ? ~0ull : (1ull << n) - 1;
+    return (uint32_t)n;
+}
+
+static MS uint32_t KeQueryActiveProcessorCountEx(uint16_t group)
+{
+    return group == 0 || group == 0xffff ? (uint32_t)hal_cpu_count() : 0;
+}
+
+static MS uint64_t KeQueryActiveProcessors(void)
+{
+    uint64_t m;
+    KeQueryActiveProcessorCount(&m);
+    return m;
+}
+
+static MS uint32_t KeGetCurrentProcessorNumberEx(void *number)
+{
+    if (number)
+        memset(number, 0, 4);
+    return 0;
+}
+
+static MS uint64_t KeSetSystemAffinityThreadEx(uint64_t mask)
+{
+    (void)mask;
+    return 0;
+}
+
+static MS uint64_t KeIpiGenericCall(uint64_t(MS *fn)(uint64_t), uint64_t ctx)
+{
+    return fn(ctx); /* on this processor only */
+}
+
+static MS void KeBugCheckEx(uint32_t code, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    klog("ntk: a driver stopped the system: bug check %x (%llx, %llx, %llx, %llx)", code,
+         (unsigned long long)a, (unsigned long long)b, (unsigned long long)c, (unsigned long long)d);
+    panic("a Windows driver stopped the system (bug check 0x%x)", code);
+}
+
+static MS void KeBugCheck(uint32_t code)
+{
+    KeBugCheckEx(code, 0, 0, 0, 0);
+}
+
+static MS void ExRaiseStatus(NTSTATUS s)
+{
+    KeBugCheckEx(0x1e, (uint32_t)s, 0, 0, 0);
+}
+
+/* DPCs and timers: a DPC queued runs at once; timers fire from ntk_service() */
+struct kdpc {
+    uint8_t type, importance;
+    uint16_t number;
+    uint32_t pad;
+    void *list[2];
+    void(MS *routine)(struct kdpc *, void *, void *, void *);
+    void *context, *arg1, *arg2;
+};
+
+static MS void KeInitializeDpc(struct kdpc *d, void(MS *routine)(struct kdpc *, void *, void *, void *),
+                               void *ctx)
+{
+    memset(d, 0, sizeof(*d));
+    d->type = 0x13;
+    d->routine = routine;
+    d->context = ctx;
+}
+
+static MS uint8_t KeInsertQueueDpc(struct kdpc *d, void *a1, void *a2)
+{
+    d->routine(d, d->context, a1, a2);
+    return 1;
+}
+
+static MS void KeInitializeTimer(struct dispatcher_header *t)
+{
+    memset(t, 0, 64);
+    t->type = 8;
+}
+
+static MS void KeInitializeTimerEx(struct dispatcher_header *t, int type)
+{
+    KeInitializeTimer(t);
+    t->type = type ? 9 : 8;
+}
+
+/* timers set are kept here and fired by ntk_service(), which the kernel's waits call */
+#define MAX_TIMERS 64
+static struct ktimer_slot {
+    struct dispatcher_header *timer;
+    struct kdpc *dpc;
+    uint64_t due; /* hal_ticks_ms */
+    uint32_t period;
+} timers[MAX_TIMERS];
+
+static int timer_find(const struct dispatcher_header *t)
+{
+    for (int i = 0; i < MAX_TIMERS; i++)
+        if (timers[i].timer == t)
+            return i;
+    return -1;
+}
+
+static MS uint8_t KeCancelTimer(struct dispatcher_header *t)
+{
+    int i = timer_find(t);
+    if (i < 0)
+        return 0;
+    timers[i].timer = NULL;
+    timers_set--;
+    t->inserted = 0;
+    return 1;
+}
+
+static MS uint8_t KeSetTimerEx(struct dispatcher_header *t, int64_t due, int32_t period, struct kdpc *dpc)
+{
+    uint8_t was = KeCancelTimer(t);
+    uint64_t ms;
+    if (due < 0) {
+        ms = (uint64_t)(-due) / 10000u;
+    } else { /* absolute, in 100 ns since 1601 */
+        uint64_t now = (time_now_ms() + 11644473600000ull) * 10000ull;
+        ms = (uint64_t)due > now ? ((uint64_t)due - now) / 10000u : 0;
+    }
+    int i = timer_find(NULL);
+    if (i < 0) {
+        klog("ntk: more than %d driver timers", MAX_TIMERS);
+        return was;
+    }
+    timers[i] = (struct ktimer_slot){t, dpc, hal_ticks_ms() + ms, period > 0 ? (uint32_t)period : 0};
+    timers_set++;
+    t->signal = 0;
+    t->inserted = 1;
+    return was;
+}
+
+static MS uint8_t KeSetTimer(struct dispatcher_header *t, int64_t due, struct kdpc *dpc)
+{
+    return KeSetTimerEx(t, due, 0, dpc);
+}
+
+static MS uint8_t KeReadStateTimer(struct dispatcher_header *t)
+{
+    return t->signal > 0;
+}
+
+static int run_dpc(struct kdpc *d)
+{
+    d->routine(d, d->context, NULL, NULL);
+    return 0;
+}
+
+void ntk_service(void)
+{
+    static bool busy;
+    if (!timers_set || busy)
+        return;
+    busy = true;
+    uint64_t now = hal_ticks_ms();
+    for (int i = 0; i < MAX_TIMERS; i++) {
+        struct ktimer_slot *k = &timers[i];
+        if (!k->timer || now < k->due)
+            continue;
+        struct dispatcher_header *t = k->timer;
+        struct kdpc *dpc = k->dpc;
+        t->signal = 1;
+        if (k->period) {
+            k->due = now + k->period;
+        } else {
+            k->timer = NULL;
+            timers_set--;
+            t->inserted = 0;
+        }
+        if (dpc && dpc->routine)
+            DRIVER_CALL(run_dpc(dpc));
+    }
+    busy = false;
+}
+
+/* a driver going away takes its timers with it */
+static void timers_drop(const uint8_t *image, uint32_t size)
+{
+    for (int i = 0; i < MAX_TIMERS; i++) {
+        struct ktimer_slot *k = &timers[i];
+        uintptr_t r = k->dpc ? (uintptr_t)k->dpc->routine : 0;
+        if (k->timer && r >= (uintptr_t)image && r < (uintptr_t)image + size) {
+            k->timer = NULL;
+            timers_set--;
+        }
+    }
+}
+
+static MS NTSTATUS PsCreateSystemThread(void **h, uint32_t access, void *attr, void *process, void *cid,
+                                        void *fn, void *ctx)
+{
+    (void)h, (void)access, (void)attr, (void)process, (void)cid, (void)fn, (void)ctx;
+    klog("ntk: a driver wants a system thread of its own; not supported");
+    return STATUS_INSUFFICIENT_RESOURCES;
+}
+
+/* PCI configuration space (HAL) */
+static MS uint32_t HalGetBusDataByOffset(int type, uint32_t bus, uint32_t slot, void *buf, uint32_t offset,
+                                         uint32_t len)
+{
+    if (type != 4 || bus > 255) /* PCIConfiguration */
+        return 0;
+    struct pci_device d = {.bus = (uint8_t)bus, .dev = (uint8_t)(slot & 31), .fn = (uint8_t)(slot >> 5 & 7)};
+    if ((pci_read(&d, 0) & 0xffff) == 0xffff) {
+        if (len >= 2)
+            memset(buf, 0xff, 2);
+        return 2;
+    }
+    uint8_t *out = buf;
+    for (uint32_t i = 0; i < len && offset + i < 256; i++)
+        out[i] = (uint8_t)(pci_read(&d, (uint8_t)((offset + i) & ~3u)) >> ((offset + i) & 3) * 8);
+    return MIN(len, 256 - MIN(offset, 256u));
+}
+
+static MS uint32_t HalSetBusDataByOffset(int type, uint32_t bus, uint32_t slot, const void *buf,
+                                         uint32_t offset, uint32_t len)
+{
+    if (type != 4 || bus > 255)
+        return 0;
+    struct pci_device d = {.bus = (uint8_t)bus, .dev = (uint8_t)(slot & 31), .fn = (uint8_t)(slot >> 5 & 7)};
+    const uint8_t *in = buf;
+    for (uint32_t i = 0; i < len && offset + i < 256; i++) {
+        uint8_t at = (uint8_t)((offset + i) & ~3u), sh = (uint8_t)((offset + i) & 3) * 8;
+        uint32_t v = pci_read(&d, at);
+        pci_write(&d, at, (v & ~(0xffu << sh)) | (uint32_t)in[i] << sh);
+    }
+    return MIN(len, 256 - MIN(offset, 256u));
+}
+
+static MS uint32_t HalGetBusData(int type, uint32_t bus, uint32_t slot, void *buf, uint32_t len)
+{
+    return HalGetBusDataByOffset(type, bus, slot, buf, 0, len);
+}
+
+static MS uint8_t HalTranslateBusAddress(int type, uint32_t bus, uint64_t addr, uint32_t *space,
+                                         uint64_t *out)
+{
+    (void)type, (void)bus, (void)space;
+    *out = addr;
+    return 1;
+}
+
+static MS uint8_t READ_PORT_UCHAR(uintptr_t p)
+{
+    return inb((uint16_t)p);
+}
+
+static MS uint16_t READ_PORT_USHORT(uintptr_t p)
+{
+    return inw((uint16_t)p);
+}
+
+static MS uint32_t READ_PORT_ULONG(uintptr_t p)
+{
+    return inl((uint16_t)p);
+}
+
+static MS void WRITE_PORT_UCHAR(uintptr_t p, uint8_t v)
+{
+    outb((uint16_t)p, v);
+}
+
+static MS void WRITE_PORT_USHORT(uintptr_t p, uint16_t v)
+{
+    outw((uint16_t)p, v);
+}
+
+static MS void WRITE_PORT_ULONG(uintptr_t p, uint32_t v)
+{
+    outl((uint16_t)p, v);
+}
+
+/* objects and the I/O manager */
+static MS NTSTATUS ObReferenceObjectByHandle(void *h, uint32_t access, void *type, int8_t mode, void **obj,
+                                             void *info)
+{
+    (void)h, (void)access, (void)type, (void)mode, (void)info;
+    if (obj)
+        *obj = NULL;
+    return STATUS_INVALID_HANDLE;
+}
+
+static MS intptr_t ObfReferenceObject(void *o)
+{
+    (void)o;
+    return 1;
+}
+
+static MS NTSTATUS IoCreateDevice(struct drv_obj *drv, uint32_t ext_size, const struct ustr *name,
+                                  uint32_t type, uint32_t characteristics, uint8_t exclusive,
+                                  struct dev_obj **out)
+{
+    (void)exclusive;
+    char n[64] = "";
+    narrow(name, n, sizeof(n));
+    int slot = -1;
+    for (int i = 0; i < MAX_DEVICES; i++) {
+        if (n[0] && devices[i].obj && !str_casecmp(devices[i].name, n))
+            return STATUS_OBJECT_NAME_COLLISION;
+        if (!devices[i].obj && slot < 0)
+            slot = i;
+    }
+    struct dev_obj *d = kzalloc(sizeof(*d) + ((ext_size + 15) & ~15u));
+    if (slot < 0 || !d) {
+        kfree(d);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    d->type = 3;
+    d->size = (uint16_t)(sizeof(*d) + ext_size);
+    d->refs = 1;
+    d->driver = drv;
+    d->flags = 0x80; /* DO_DEVICE_INITIALIZING, which the driver clears */
+    d->characteristics = characteristics;
+    d->device_type = type;
+    d->stack_size = 1;
+    d->extension = ext_size ? (void *)(d + 1) : NULL;
+    d->next = drv->device;
+    drv->device = d;
+    str_copy(devices[slot].name, n, sizeof(devices[slot].name));
+    devices[slot].obj = d;
+    *out = d;
+    klog("ntk: device %s", n[0] ? n : "(unnamed)");
+    return STATUS_SUCCESS;
+}
+
+static MS void IoDeleteDevice(struct dev_obj *d)
+{
+    for (int i = 0; i < MAX_DEVICES; i++)
+        if (devices[i].obj == d)
+            devices[i].obj = NULL;
+    for (int i = 0; i < MAX_OPEN; i++)
+        if (opened[i].used && opened[i].dev == d)
+            opened[i].dev = NULL;
+    if (d->driver) {
+        struct dev_obj **p = &d->driver->device;
+        while (*p && *p != d)
+            p = &(*p)->next;
+        if (*p)
+            *p = d->next;
+    }
+    kfree(d);
+}
+
+static MS NTSTATUS IoCreateSymbolicLink(const struct ustr *link, const struct ustr *target)
+{
+    char l[96], t[64];
+    narrow(link, l, sizeof(l));
+    narrow(target, t, sizeof(t));
+    for (int i = 0; i < MAX_LINKS; i++)
+        if (!links[i].name[0]) {
+            str_copy(links[i].name, link_base(l), sizeof(links[i].name));
+            str_copy(links[i].target, t, sizeof(links[i].target));
+            klog("ntk: \\\\.\\%s -> %s", links[i].name, t);
+            return STATUS_SUCCESS;
+        }
+    return STATUS_INSUFFICIENT_RESOURCES;
+}
+
+static MS NTSTATUS IoDeleteSymbolicLink(const struct ustr *link)
+{
+    char l[96];
+    narrow(link, l, sizeof(l));
+    for (int i = 0; i < MAX_LINKS; i++)
+        if (links[i].name[0] && !str_casecmp(links[i].name, link_base(l))) {
+            links[i].name[0] = 0;
+            return STATUS_SUCCESS;
+        }
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+static MS void IofCompleteRequest(struct irp *irp, int8_t boost)
+{
+    (void)boost;
+    irp->pending_returned = 2; /* completed */
+}
+
+static MS uint8_t IoIs32bitProcess(struct irp *irp)
+{
+    (void)irp;
+    return caller_32;
+}
+
+static MS NTSTATUS IoGetDeviceObjectPointer(const struct ustr *name, uint32_t access, void **file, void **dev)
+{
+    (void)name, (void)access, (void)file, (void)dev;
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+static MS void *IoAllocateWorkItem(void *dev)
+{
+    (void)dev;
+    return NULL;
+}
+
+static MS uint32_t __C_specific_handler(void *record, void *frame, void *context, void *dispatch)
+{
+    (void)record, (void)frame, (void)context, (void)dispatch;
+    return 1; /* ExceptionContinueSearch */
+}
+
+static MS void chkstk(void)
+{
+}
+
+static MS void *MmGetSystemRoutineAddress(const struct ustr *name);
+
+/* variables drivers import: the import table entry is the variable's address */
+static uint32_t v_safe_boot, v_build = 0xf0004a65u /* 19045, free build */;
+static uint8_t v_kd_enabled, v_kd_not_present = 1, v_processors;
+static void *v_highest_user = (void *)0x7ffffffeffffull, *v_system_start = (void *)0xffff800000000000ull;
+static uint64_t v_probe = 0x7fffffff0000ull;
+static uint8_t v_object_type[0x100];
+static void *v_type_ptr = v_object_type;
+
+struct ntk_export {
+    const char *name;
+    void *fn;
+};
+
+#define E(n)                                                                                                 \
+    {                                                                                                        \
+        #n, (void *)n                                                                                        \
+    }
+#define A(n, f)                                                                                              \
+    {                                                                                                        \
+        n, (void *)f                                                                                         \
+    }
+static const struct ntk_export ntk_exports[] = {
+    E(DbgPrint),
+    E(DbgPrintEx),
+    E(vDbgPrintEx),
+    A("DbgPrompt", status_ok),
+    A("DbgBreakPoint", nothing),
+    A("KdRefreshDebuggerNotPresent", yes),
+    A("KdDisableDebugger", status_ok),
+    A("KdChangeOption", status_ok),
+    A("_vsnprintf", k_vsnprintf),
+    A("_snprintf", k_snprintf),
+    A("sprintf", k_sprintf),
+    A("_vsnwprintf", k_vsnwprintf),
+    A("_snwprintf", k_snwprintf),
+    A("swprintf", k_swprintf),
+    A("swprintf_s", k_swprintf_s),
+    A("_snwprintf_s", k_swprintf_s),
+    A("vsprintf_s", k_vsnprintf),
+    A("_vsnprintf_s", k_vsnprintf),
+    A("memcpy", k_memcpy),
+    A("memmove", k_memmove),
+    A("memset", k_memset),
+    A("memcmp", k_memcmp),
+    A("RtlCopyMemory", k_memmove),
+    A("RtlMoveMemory", k_memmove),
+    A("RtlCompareMemory", RtlCompareMemory),
+    A("strlen", k_strlen),
+    A("strcmp", k_strcmp),
+    A("strncmp", k_strncmp),
+    A("_stricmp", k_stricmp),
+    A("_strnicmp", k_strnicmp),
+    A("strcpy", k_strcpy),
+    A("strncpy", k_strncpy),
+    A("strchr", k_strchr),
+    A("strstr", k_strstr),
+    A("wcslen", k_wcslen),
+    A("wcsnlen", k_wcsnlen),
+    A("wcscmp", k_wcscmp),
+    A("wcsncmp", k_wcsncmp),
+    A("_wcsicmp", k_wcsicmp),
+    A("_wcsnicmp", k_wcsnicmp),
+    A("wcscpy", k_wcscpy),
+    A("wcscpy_s", k_wcscpy_s),
+    A("wcscat", k_wcscat),
+    A("wcschr", k_wcschr),
+    A("wcsrchr", k_wcsrchr),
+    A("wcsstr", k_wcsstr),
+    A("toupper", k_toupper),
+    A("tolower", k_tolower),
+    A("towupper", k_towupper),
+    A("towlower", k_towlower),
+    A("atol", k_atol),
+    A("atoi", k_atol),
+    E(RtlInitUnicodeString),
+    E(RtlInitUnicodeStringEx),
+    E(RtlInitAnsiString),
+    A("RtlInitString", RtlInitAnsiString),
+    E(RtlCopyUnicodeString),
+    E(RtlAppendUnicodeStringToString),
+    E(RtlAppendUnicodeToString),
+    E(RtlCompareUnicodeString),
+    E(RtlEqualUnicodeString),
+    E(RtlAnsiStringToUnicodeString),
+    E(RtlUnicodeStringToAnsiString),
+    E(RtlFreeUnicodeString),
+    E(RtlFreeAnsiString),
+    E(RtlIntegerToUnicodeString),
+    E(RtlUnicodeStringToInteger),
+    E(RtlGetVersion),
+    E(PsGetVersion),
+    E(RtlQueryRegistryValues),
+    A("RtlWriteRegistryValue", registry_none),
+    A("RtlCheckRegistryKey", registry_none),
+    A("ZwOpenKey", registry_none),
+    A("ZwCreateKey", registry_none),
+    A("ZwQueryValueKey", registry_none),
+    A("ZwSetValueKey", registry_none),
+    A("ZwDeleteValueKey", registry_none),
+    A("ZwEnumerateKey", registry_none),
+    A("ZwEnumerateValueKey", registry_none),
+    A("ZwOpenFile", registry_none),
+    A("ZwCreateFile", registry_none),
+    A("ZwClose", status_ok),
+    A("ZwFlushKey", status_ok),
+    A("IoOpenDeviceRegistryKey", registry_none),
+    E(ExAllocatePoolWithTag),
+    E(ExAllocatePool),
+    E(ExAllocatePoolWithQuotaTag),
+    E(ExAllocatePool2),
+    E(ExAllocatePool3),
+    E(ExFreePoolWithTag),
+    E(ExFreePool),
+    E(MmMapIoSpace),
+    E(MmMapIoSpaceEx),
+    A("MmUnmapIoSpace", nothing),
+    E(MmGetPhysicalAddress),
+    E(MmIsAddressValid),
+    E(MmAllocateContiguousMemory),
+    E(MmAllocateContiguousMemorySpecifyCache),
+    E(MmFreeContiguousMemory),
+    E(MmAllocateNonCachedMemory),
+    E(MmFreeNonCachedMemory),
+    E(IoAllocateMdl),
+    E(IoFreeMdl),
+    E(MmProbeAndLockPages),
+    A("MmUnlockPages", nothing),
+    E(MmBuildMdlForNonPagedPool),
+    E(MmMapLockedPagesSpecifyCache),
+    E(MmMapLockedPages),
+    A("MmUnmapLockedPages", nothing),
+    E(MmGetSystemRoutineAddress),
+    A("MmIsDriverVerifying", no),
+    A("ProbeForRead", nothing),
+    A("ProbeForWrite", nothing),
+    E(KeQueryPerformanceCounter),
+    E(KeQuerySystemTimePrecise),
+    A("KeQuerySystemTime", KeQuerySystemTimePrecise),
+    E(KeQueryInterruptTime),
+    E(KeQueryUnbiasedInterruptTime),
+    E(KeQueryTimeIncrement),
+    E(KeStallExecutionProcessor),
+    E(KeDelayExecutionThread),
+    E(KeInitializeEvent),
+    E(KeSetEvent),
+    E(KeResetEvent),
+    E(KeClearEvent),
+    E(KeReadStateEvent),
+    E(KeInitializeMutex),
+    E(KeReleaseMutex),
+    E(KeInitializeSemaphore),
+    E(KeReleaseSemaphore),
+    E(KeWaitForSingleObject),
+    E(KeWaitForMultipleObjects),
+    A("KeWaitForMutexObject", KeWaitForSingleObject),
+    E(KeAcquireSpinLockRaiseToDpc),
+    E(KeReleaseSpinLock),
+    A("KeAcquireSpinLockAtDpcLevel", nothing),
+    A("KeReleaseSpinLockFromDpcLevel", nothing),
+    A("KefAcquireSpinLockAtDpcLevel", nothing),
+    A("KefReleaseSpinLockFromDpcLevel", nothing),
+    E(KeAcquireInStackQueuedSpinLock),
+    E(KeReleaseInStackQueuedSpinLock),
+    A("KeAcquireInStackQueuedSpinLockAtDpcLevel", KeAcquireInStackQueuedSpinLock),
+    A("KeReleaseInStackQueuedSpinLockFromDpcLevel", KeReleaseInStackQueuedSpinLock),
+    A("KeInitializeSpinLock", nothing),
+    E(KeGetCurrentIrql),
+    E(KfRaiseIrql),
+    A("KeRaiseIrqlToDpcLevel", KfRaiseIrql),
+    A("KfLowerIrql", nothing),
+    A("KeLowerIrql", nothing),
+    A("ExAcquireFastMutex", nothing),
+    A("ExReleaseFastMutex", nothing),
+    A("ExAcquireFastMutexUnsafe", nothing),
+    A("ExReleaseFastMutexUnsafe", nothing),
+    A("ExInitializeResourceLite", status_ok),
+    A("ExDeleteResourceLite", status_ok),
+    A("ExAcquireResourceExclusiveLite", yes),
+    A("ExAcquireResourceSharedLite", yes),
+    A("ExReleaseResourceLite", nothing),
+    A("ExReleaseResourceForThreadLite", nothing),
+    A("KeEnterCriticalRegion", nothing),
+    A("KeLeaveCriticalRegion", nothing),
+    A("KeEnterGuardedRegion", nothing),
+    A("KeLeaveGuardedRegion", nothing),
+    A("ExAcquirePushLockExclusiveEx", nothing),
+    A("ExReleasePushLockExclusiveEx", nothing),
+    A("ExAcquirePushLockSharedEx", nothing),
+    A("ExReleasePushLockSharedEx", nothing),
+    E(KeGetCurrentThread),
+    A("PsGetCurrentThread", KeGetCurrentThread),
+    E(IoGetCurrentProcess),
+    A("PsGetCurrentProcess", IoGetCurrentProcess),
+    E(PsGetCurrentProcessId),
+    E(PsGetCurrentThreadId),
+    E(PsGetProcessId),
+    A("PsGetThreadId", PsGetCurrentThreadId),
+    A("PsIsSystemThread", no),
+    E(ExGetPreviousMode),
+    A("KeGetPreviousMode", ExGetPreviousMode),
+    E(KeQueryActiveProcessorCount),
+    E(KeQueryActiveProcessorCountEx),
+    E(KeQueryActiveProcessors),
+    A("KeQueryMaximumProcessorCount", KeQueryActiveProcessorCount),
+    A("KeQueryMaximumProcessorCountEx", KeQueryActiveProcessorCountEx),
+    E(KeGetCurrentProcessorNumberEx),
+    A("KeSetSystemAffinityThread", nothing),
+    E(KeSetSystemAffinityThreadEx),
+    A("KeRevertToUserAffinityThread", nothing),
+    A("KeRevertToUserAffinityThreadEx", nothing),
+    A("KeSetSystemGroupAffinityThread", nothing),
+    A("KeRevertToUserGroupAffinityThread", nothing),
+    E(KeIpiGenericCall),
+    E(KeBugCheckEx),
+    E(KeBugCheck),
+    E(ExRaiseStatus),
+    E(KeInitializeDpc),
+    E(KeInsertQueueDpc),
+    A("KeRemoveQueueDpc", no),
+    A("KeFlushQueuedDpcs", nothing),
+    E(KeInitializeTimer),
+    E(KeInitializeTimerEx),
+    E(KeSetTimer),
+    E(KeSetTimerEx),
+    E(KeCancelTimer),
+    E(KeReadStateTimer),
+    E(PsCreateSystemThread),
+    A("PsTerminateSystemThread", status_ok),
+    E(HalGetBusDataByOffset),
+    E(HalSetBusDataByOffset),
+    E(HalGetBusData),
+    E(HalTranslateBusAddress),
+    E(READ_PORT_UCHAR),
+    E(READ_PORT_USHORT),
+    E(READ_PORT_ULONG),
+    E(WRITE_PORT_UCHAR),
+    E(WRITE_PORT_USHORT),
+    E(WRITE_PORT_ULONG),
+    E(ObReferenceObjectByHandle),
+    E(ObfReferenceObject),
+    A("ObfDereferenceObject", ObfReferenceObject),
+    A("ObDereferenceObject", ObfReferenceObject),
+    A("ObDereferenceObjectDeferDelete", ObfReferenceObject),
+    E(IoCreateDevice),
+    E(IoDeleteDevice),
+    E(IoCreateSymbolicLink),
+    A("IoCreateUnprotectedSymbolicLink", IoCreateSymbolicLink),
+    E(IoDeleteSymbolicLink),
+    E(IofCompleteRequest),
+    A("IoCompleteRequest", IofCompleteRequest),
+    E(IoIs32bitProcess),
+    E(IoGetDeviceObjectPointer),
+    E(IoAllocateWorkItem),
+    A("IoFreeWorkItem", nothing),
+    A("IoRegisterShutdownNotification", status_ok),
+    A("IoUnregisterShutdownNotification", nothing),
+    A("IoWMIRegistrationControl", status_ok),
+    A("IoRegisterDriverReinitialization", nothing),
+    A("PsSetCreateProcessNotifyRoutine", status_ok),
+    A("PsSetCreateProcessNotifyRoutineEx", status_ok),
+    A("PsSetCreateThreadNotifyRoutine", status_ok),
+    A("PsSetLoadImageNotifyRoutine", status_ok),
+    A("PsRemoveCreateThreadNotifyRoutine", status_ok),
+    A("PsRemoveLoadImageNotifyRoutine", status_ok),
+    A("ObRegisterCallbacks", status_ok),
+    A("ObUnRegisterCallbacks", nothing),
+    A("CmRegisterCallback", status_ok),
+    A("CmRegisterCallbackEx", status_ok),
+    A("CmUnRegisterCallback", status_ok),
+    E(__C_specific_handler),
+    A("__chkstk", chkstk),
+    A("_chkstk", chkstk),
+    /* variables */
+    A("InitSafeBootMode", &v_safe_boot),
+    A("NtBuildNumber", &v_build),
+    A("KdDebuggerEnabled", &v_kd_enabled),
+    A("KdDebuggerNotPresent", &v_kd_not_present),
+    A("KeNumberProcessors", &v_processors),
+    A("MmHighestUserAddress", &v_highest_user),
+    A("MmSystemRangeStart", &v_system_start),
+    A("MmUserProbeAddress", &v_probe),
+    A("IoFileObjectType", &v_type_ptr),
+    A("PsProcessType", &v_type_ptr),
+    A("PsThreadType", &v_type_ptr),
+    A("ExEventObjectType", &v_type_ptr),
+    A("IoDeviceObjectType", &v_type_ptr),
+    A("IoDriverObjectType", &v_type_ptr),
+    A("SeExports", v_object_type),
+};
+
+static void *pe_export_unused __attribute__((used)) =
+    (void *)pe_export; /* the loader's export reader: unused here */
+
+static void *lookup(const char *name)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(ntk_exports); i++)
+        if (!strcmp(ntk_exports[i].name, name))
+            return ntk_exports[i].fn;
+    return NULL;
+}
+
+static MS void *MmGetSystemRoutineAddress(const struct ustr *name)
+{
+    char n[96];
+    narrow(name, n, sizeof(n));
+    return lookup(n);
+}
+
+/* an import with nothing behind it: logs its name, returns STATUS_NOT_IMPLEMENTED */
+static MS NTSTATUS missing(const char *name)
+{
+    klog("ntk: a driver called %s, which is not implemented", name);
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+static void *missing_stub(const char *name)
+{
+    size_t n = strlen(name);
+    uint8_t *s = kmalloc(32 + n + 1);
+    if (!s)
+        return NULL;
+    char *copy = (char *)s + 32;
+    memcpy(copy, name, n + 1);
+    uint64_t a = (uint64_t)(uintptr_t)copy, f = (uint64_t)(uintptr_t)missing;
+    s[0] = 0x48, s[1] = 0xb9; /* mov rcx, name */
+    memcpy(s + 2, &a, 8);
+    s[10] = 0x48, s[11] = 0xb8; /* mov rax, missing */
+    memcpy(s + 12, &f, 8);
+    s[20] = 0xff, s[21] = 0xe0; /* jmp rax */
+    return s;
+}
+
+/* ---- loading */
+
+static bool known_dll(const char *dll)
+{
+    return !str_casecmp(dll, "ntoskrnl.exe") || !str_casecmp(dll, "hal.dll") ||
+           !str_casecmp(dll, "ntdll.dll") || !str_ncasecmp(dll, "ext-ms-win-", 11) ||
+           !str_ncasecmp(dll, "api-ms-win-", 11);
+}
+
+int ntk_load(const char *service, const char *path)
+{
+    v_processors = (uint8_t)MIN(hal_cpu_count(), 255);
+    for (int i = 0; i < MAX_DRIVERS; i++)
+        if (drivers[i].used && !str_casecmp(drivers[i].name, service))
+            return STATUS_IMAGE_ALREADY_LOADED;
+    int slot = -1;
+    for (int i = 0; i < MAX_DRIVERS && slot < 0; i++)
+        if (!drivers[i].used)
+            slot = i;
+    if (slot < 0 || !world_init())
+        return STATUS_INSUFFICIENT_RESOURCES;
+    char *file = NULL;
+    size_t size = 0;
+    if (vfs_read_all(path, &file, &size) != 0) {
+        klog("ntk: %s: cannot read %s", service, path);
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    struct pe_info pe;
+    if (!parse_headers((const uint8_t *)file, size, &pe) || !pe.pe64) {
+        klog("ntk: %s: not a 64-bit driver", service);
+        kfree(file);
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+    uint8_t *img = kmalloc_pages(pe.image_size);
+    if (!img) {
+        kfree(file);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    memset(img, 0, pe.image_size);
+    memcpy(img, file, MIN(pe.headers_size, MIN((uint32_t)size, pe.image_size)));
+    for (uint16_t i = 0; i < pe.sections; i++) {
+        struct pe_section sec;
+        if (pe_section(&pe, size, size, i, &sec))
+            memcpy(img + sec.va, file + sec.ptr, sec.copy);
+    }
+    apply_relocations(&pe, img, (uint64_t)(uintptr_t)img - pe.image_base);
+    /* imports: from the NT kernel interface here, anything else refused */
+    struct pe_import imp = {0};
+    int r, missing_count = 0;
+    char foreign[64] = "";
+    while ((r = pe_import_next(&pe, img, pe.image_size, &imp)) > 0) {
+        bool ours = known_dll(imp.dll);
+        if (!ours && !foreign[0])
+            str_copy(foreign, imp.dll, sizeof(foreign));
+        const char *sym;
+        uint32_t ord;
+        for (uint32_t k = 0; (r = pe_thunk(img, pe.image_size, &imp, true, k, &sym, &ord)) > 0; k++) {
+            void *fn = sym && ours ? lookup(sym) : NULL;
+            if (!fn) {
+                char what[96];
+                ksnprintf(what, sizeof(what), "%s!%s", imp.dll, sym ? sym : "(ordinal)");
+                fn = missing_stub(what);
+                missing_count++;
+            }
+            pe_thunk_set(img, &imp, true, k, (uint64_t)(uintptr_t)fn);
+        }
+    }
+    kfree(file);
+    if (foreign[0]) {
+        bool kmdf = !str_casecmp(foreign, "WDFLDR.SYS");
+        bool display = !str_casecmp(foreign, "dxgkrnl.sys") || !str_casecmp(foreign, "VIDEOPRT.SYS");
+        klog("ntk: %s needs %s, %s", service, foreign,
+             kmdf      ? "the Kernel-Mode Driver Framework, which SynthOS does not have"
+             : display ? "the Windows display driver model; SynthOS drives graphics cards itself"
+                       : "a kernel module SynthOS does not have");
+        kfree_pages(img);
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (!pe.entry || pe.entry >= pe.image_size) {
+        kfree_pages(img);
+        return STATUS_DRIVER_ENTRYPOINT_NOT_FOUND;
+    }
+    struct drv_obj *obj = kzalloc(sizeof(*obj) + 64);
+    if (!obj) {
+        kfree_pages(img);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    obj->type = 4;
+    obj->size = sizeof(*obj);
+    obj->start = img;
+    obj->image_size = pe.image_size;
+    obj->extension = (uint8_t *)(obj + 1);
+    memcpy(obj->extension, &obj, 8);
+    obj->init = img + pe.entry;
+    for (int i = 0; i < IRP_MJ_COUNT; i++)
+        obj->major[i] = missing_stub("an IRP the driver does not handle");
+    char regpath[160];
+    ksnprintf(regpath, sizeof(regpath), "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\%s",
+              service);
+    struct ustr *drvname = widen(service), *reg = widen(regpath);
+    if (drvname)
+        obj->name = *drvname;
+    drivers[slot] = (struct driver){.image = img, .size = pe.image_size, .obj = obj, .used = true};
+    str_copy(drivers[slot].name, service, sizeof(drivers[slot].name));
+    klog("ntk: %s: %u KB at %p, %d imports not implemented; calling DriverEntry", service,
+         pe.image_size >> 10, (void *)img, missing_count);
+    typedef NTSTATUS(MS * entry_fn)(struct drv_obj *, struct ustr *);
+    NTSTATUS s = DRIVER_CALL(((entry_fn)obj->init)(obj, reg));
+    klog("ntk: %s: DriverEntry returned %x", service, (uint32_t)s);
+    if (s < 0) {
+        while (obj->device)
+            IoDeleteDevice(obj->device);
+        drivers[slot].used = false;
+        kfree(obj);
+        kfree_pages(img);
+    }
+    return s;
+}
+
+int ntk_unload(const char *service)
+{
+    for (int i = 0; i < MAX_DRIVERS; i++) {
+        struct driver *d = &drivers[i];
+        if (!d->used || str_casecmp(d->name, service))
+            continue;
+        if (!d->obj->unload)
+            return STATUS_INVALID_DEVICE_REQUEST; /* a driver with no unload routine stays */
+        world_init();
+        typedef void(MS * unload_fn)(struct drv_obj *);
+        DRIVER_CALL((((unload_fn)d->obj->unload)(d->obj), 0));
+        while (d->obj->device)
+            IoDeleteDevice(d->obj->device);
+        timers_drop(d->image, d->size);
+        kfree(d->obj);
+        kfree_pages(d->image);
+        d->used = false;
+        klog("ntk: %s unloaded", service);
+        return STATUS_SUCCESS;
+    }
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+bool ntk_loaded(const char *service)
+{
+    for (int i = 0; i < MAX_DRIVERS; i++)
+        if (drivers[i].used && !str_casecmp(drivers[i].name, service))
+            return true;
+    return false;
+}
+
+/* ---- requests */
+
+static struct dev_obj *device_named(const char *name)
+{
+    for (int i = 0; i < MAX_DEVICES; i++)
+        if (devices[i].obj && !str_casecmp(devices[i].name, name))
+            return devices[i].obj;
+    return NULL;
+}
+
+static struct dev_obj *device_for(const char *name)
+{
+    const char *base = link_base(name);
+    for (int i = 0; i < MAX_LINKS; i++)
+        if (links[i].name[0] && !str_casecmp(links[i].name, base))
+            return device_named(links[i].target);
+    return NULL;
+}
+
+bool ntk_device_exists(const char *name)
+{
+    return device_for(name) != NULL;
+}
+
+void ntk_caller(uint32_t pid, uint32_t tid, bool is32)
+{
+    caller_pid = pid, caller_tid = tid, caller_32 = is32;
+}
+
+/* builds an IRP with one stack location, sends it and waits for it to complete */
+static NTSTATUS send(struct dev_obj *dev, struct file_obj *file, uint8_t major, struct irp *irp,
+                     uint64_t *info)
+{
+    irp->type = 6;
+    irp->size = sizeof(struct irp);
+    irp->stack_count = 1;
+    irp->current_location = 1;
+    irp->requestor_mode = 1;
+    irp->status = STATUS_PENDING;
+    irp->thread = fake_thread;
+    irp->current_stack = &irp->stack[0];
+    irp->original_file = file;
+    irp->stack[0].major = major;
+    irp->stack[0].device = dev;
+    irp->stack[0].file = file;
+    typedef NTSTATUS(MS * dispatch_fn)(struct dev_obj *, struct irp *);
+    dispatch_fn fn = (dispatch_fn)dev->driver->major[major];
+    if (!world_init())
+        return STATUS_INSUFFICIENT_RESOURCES;
+    NTSTATUS s = DRIVER_CALL(fn(dev, irp));
+    if (s == STATUS_PENDING) {
+        for (int i = 0; i < 5000 && irp->pending_returned != 2; i++)
+            hal_sleep_ms(1);
+        s = irp->pending_returned == 2 ? irp->status : STATUS_TIMEOUT;
+    }
+    if (info)
+        *info = irp->information;
+    return s;
+}
+
+/* An open of \\.\name: IRP_MJ_CREATE; a handle (1..) or a negative NTSTATUS */
+int ntk_open(const char *name)
+{
+    struct dev_obj *dev = device_for(name);
+    if (!dev)
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    int slot = -1;
+    for (int i = 0; i < MAX_OPEN && slot < 0; i++)
+        if (!opened[i].used)
+            slot = i;
+    struct file_obj *f = kzalloc(sizeof(*f));
+    struct irp *irp = kzalloc(sizeof(struct irp));
+    void *security = kzalloc(64);
+    if (slot < 0 || !f || !irp || !security) {
+        kfree(f), kfree(irp), kfree(security);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    f->type = 5;
+    f->size = sizeof(*f);
+    f->device = dev;
+    irp->stack[0].params[0] = (uint64_t)(uintptr_t)security;
+    NTSTATUS s = send(dev, f, IRP_MJ_CREATE, irp, NULL);
+    kfree(irp);
+    kfree(security);
+    if (s < 0) {
+        kfree(f);
+        return s;
+    }
+    opened[slot] = (struct open_file){.dev = dev, .file = f, .used = true};
+    return slot + 1;
+}
+
+void ntk_close(int h)
+{
+    if (h < 1 || h > MAX_OPEN || !opened[h - 1].used)
+        return;
+    struct open_file *o = &opened[h - 1];
+    if (o->dev) {
+        struct irp *irp = kzalloc(sizeof(struct irp));
+        if (irp) {
+            send(o->dev, o->file, IRP_MJ_CLEANUP, irp, NULL);
+            memset(irp, 0, sizeof(*irp));
+            send(o->dev, o->file, IRP_MJ_CLOSE, irp, NULL);
+            kfree(irp);
+        }
+    }
+    kfree(o->file);
+    o->used = false;
+}
+
+/* DeviceIoControl: the buffers as the control code's method says */
+int ntk_ioctl(int h, uint32_t code, uint64_t in, uint32_t in_len, uint64_t out, uint32_t out_len,
+              uint32_t *done)
+{
+    *done = 0;
+    if (h < 1 || h > MAX_OPEN || !opened[h - 1].used || !opened[h - 1].dev)
+        return STATUS_INVALID_HANDLE;
+    struct open_file *o = &opened[h - 1];
+    struct irp *irp = kzalloc(sizeof(struct irp));
+    if (!irp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    unsigned method = code & 3;
+    void *sys = NULL;
+    struct mdl *m = NULL;
+    if (method == 0) { /* buffered: one system buffer for both ways */
+        sys = kzalloc(MAX(MAX(in_len, out_len), 1u));
+        if (!sys) {
+            kfree(irp);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        if (in && in_len)
+            memcpy(sys, (void *)(uintptr_t)in, in_len);
+        irp->system_buffer = sys;
+    } else if (method == 1 || method == 2) { /* direct: input buffered, output through an MDL */
+        if (in && in_len && (sys = kzalloc(in_len)))
+            memcpy(sys, (void *)(uintptr_t)in, in_len);
+        irp->system_buffer = sys;
+        if (out && out_len) {
+            m = IoAllocateMdl((void *)(uintptr_t)out, out_len, 0, 0, NULL);
+            if (m)
+                m->flags |= MDL_MAPPED_TO_SYSTEM_VA | MDL_PAGES_LOCKED;
+            irp->mdl = m;
+        }
+    } else { /* neither: the program's own addresses */
+        irp->user_buffer = (void *)(uintptr_t)out;
+        irp->stack[0].params[3] = in;
+    }
+    irp->stack[0].params[0] = out_len;
+    irp->stack[0].params[1] = in_len;
+    irp->stack[0].params[2] = code;
+    if (method != 3)
+        irp->user_buffer = (void *)(uintptr_t)out;
+    uint64_t info = 0;
+    NTSTATUS s = send(o->dev, o->file, IRP_MJ_DEVICE_CONTROL, irp, &info);
+    if (method == 0 && s >= 0 && out && out_len)
+        memcpy((void *)(uintptr_t)out, sys, MIN((uint32_t)info, out_len));
+    *done = (uint32_t)MIN(info, (uint64_t)(method == 0 ? out_len : 0xffffffffu));
+    kfree(sys);
+    kfree(m);
+    kfree(irp);
+    return s;
+}
+
+/* ReadFile / WriteFile on a device: the device's flags choose the buffers */
+int ntk_rw(int h, bool write, uint64_t buf, uint32_t len, uint32_t *done)
+{
+    *done = 0;
+    if (h < 1 || h > MAX_OPEN || !opened[h - 1].used || !opened[h - 1].dev)
+        return STATUS_INVALID_HANDLE;
+    struct open_file *o = &opened[h - 1];
+    struct irp *irp = kzalloc(sizeof(struct irp));
+    if (!irp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    void *sys = NULL;
+    struct mdl *m = NULL;
+    if (o->dev->flags & 4) { /* DO_BUFFERED_IO */
+        sys = kzalloc(MAX(len, 1u));
+        if (sys && write)
+            memcpy(sys, (void *)(uintptr_t)buf, len);
+        irp->system_buffer = sys;
+    } else if (o->dev->flags & 0x10) { /* DO_DIRECT_IO */
+        m = IoAllocateMdl((void *)(uintptr_t)buf, len, 0, 0, NULL);
+        if (m)
+            m->flags |= MDL_MAPPED_TO_SYSTEM_VA | MDL_PAGES_LOCKED;
+        irp->mdl = m;
+    }
+    irp->user_buffer = (void *)(uintptr_t)buf;
+    irp->stack[0].params[0] = len;
+    uint64_t info = 0;
+    NTSTATUS s = send(o->dev, o->file, write ? IRP_MJ_WRITE : IRP_MJ_READ, irp, &info);
+    if (sys && !write && s >= 0)
+        memcpy((void *)(uintptr_t)buf, sys, MIN((uint32_t)info, len));
+    *done = (uint32_t)MIN(info, (uint64_t)len);
+    kfree(sys);
+    kfree(m);
+    kfree(irp);
+    return s;
+}
+#endif

@@ -10,6 +10,7 @@
 #include <synth/input.h>
 #include <synth/log.h>
 #include <synth/net.h>
+#include <synth/ntk.h>
 #include <synth/shell.h>
 #include <synth/stream.h>
 #include <synth/string.h>
@@ -194,6 +195,10 @@ void w32_object_release(struct w32_object *o)
     o->path = NULL;
     if (o->type == WH_PIPE)
         w32_pipe_release(o);
+#ifdef __x86_64__
+    if (o->type == WH_KDEV)
+        ntk_close((int)o->value);
+#endif
     if (o->section)
         w32_section_release(o->section);
     o->section = NULL;

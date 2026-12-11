@@ -896,3 +896,20 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
 - [ ] Intel: полная смена режимов (DPLL, DDI, обучение DisplayPort) и мониторы, подключённые после загрузки.
 - [ ] AMD (DCN) и NVIDIA: свои драйверы вывода; сейчас — только GOP/VBE одним экраном (или копии от прошивки).
 - [ ] QXL: дополнительные устройства QXL (нужен протокол команд SPICE).
+
+## 52. Драйверы ядра Windows (.sys)
+
+- [x] Хост драйверов ядра в 64‑битном ядре (`kernel/ntk/ntk.c`): загрузчик PE x64 с релокациями, ~200 функций
+  ntoskrnl/hal (Rtl‑строки, пулы, MDL, события/мьютексы/спин‑блокировки, DPC, PCI и порты, Io‑устройства и
+  символические ссылки), KUSER_SHARED_DATA, свой KPCR в GS на время вызова драйвера. Неизвестный импорт →
+  заглушка с записью в журнал (STATUS_NOT_IMPLEMENTED).
+- [x] Драйвер запускается как служба типа SERVICE_KERNEL_DRIVER (CreateService/StartService, ImagePath вида
+  `\??\C:\…`, `\SystemRoot\…`, `System32\drivers\…`); ControlService STOP вызывает DriverUnload.
+- [x] Программы открывают `\\.\Имя` (CreateFile) и говорят с драйвером через DeviceIoControl (METHOD_BUFFERED,
+  IN/OUT_DIRECT с MDL, NEITHER), ReadFile/WriteFile; в Win64 — и NtDeviceIoControlFile. Тест: `kdrv64` +
+  `synthtst.sys`.
+- [ ] Не поддерживаются и отклоняются с понятным сообщением: драйверы WDF/KMDF (`WDFLDR.SYS`), видеодрайверы WDDM
+  (`dxgkrnl`, `VIDEOPRT`) — то есть официальные драйверы видеокарт NVIDIA/AMD/Intel работать не будут; им нужен
+  весь графический стек Windows.
+- [ ] PnP (AddDevice, IRP_MJ_PNP), прерывания (IoConnectInterrupt), DMA‑адаптеры, реестр для драйверов, таймеры
+  Ke (сейчас не срабатывают), 32‑битные драйверы.

@@ -12,6 +12,7 @@
 #include <synth/log.h>
 #include <synth/module.h>
 #include <synth/net.h>
+#include <synth/ntk.h>
 #include <synth/path.h>
 #include <synth/picture.h>
 #include <synth/power.h>
@@ -2570,6 +2571,9 @@ static void pump_turn(void *arg)
         net_at = now;
         net_poll();
     }
+#ifdef __x86_64__
+    ntk_service(); /* timers of Windows kernel drivers */
+#endif
     if (busy)
         last_input = now;
     else if (lock_minutes && now - last_input > (uint64_t)lock_minutes * 60000 && !gui_locked() &&

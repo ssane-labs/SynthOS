@@ -871,26 +871,6 @@ static BOOL WINAPI not_implemented3(uint32_t a, uint32_t b, uint32_t c)
     return not_implemented5(a, b, c, 0, 0);
 }
 
-static BOOL WINAPI false7(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f, uint32_t g)
-{
-    UNUSED(a);
-    UNUSED(b);
-    UNUSED(c);
-    UNUSED(d);
-    UNUSED(e);
-    UNUSED(f);
-    UNUSED(g);
-    w32_set_error(ERROR_CALL_NOT_IMPLEMENTED);
-    return FALSE;
-}
-
-static BOOL WINAPI false8(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f, uint32_t g, uint32_t h)
-{
-    UNUSED(h);
-    return false7(a, b, c, d, e, f, g);
-}
-
-
 static uint32_t WINAPI pss_failed4(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 {
     UNUSED(a);
@@ -1099,7 +1079,6 @@ static const struct w32_export vista_exports[] = {
     W32_FN(GetOverlappedResult),
     W32_FN(CancelIoEx),
     W32_FN(CancelIo),
-    W32_AS("DeviceIoControl", false8),
     W32_FN(InitializeProcThreadAttributeList),
     W32_FN(UpdateProcThreadAttribute),
     W32_AS("DeleteProcThreadAttributeList", w32_zero1),

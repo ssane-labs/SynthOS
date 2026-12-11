@@ -1608,6 +1608,27 @@ fi
 # AFD socket polling (tokio/mio programs) is in the 64-bit kernel's native calls only
 if [ "$KERNEL64" = 1 ]; then
     sed -i -e 's/^Paging  PAE$/Paging  4-level/' -e 's/ afd=AFD$/ afd=1/' "$work/cases"
+    # a Windows kernel driver (synthtst.sys) in the driver host, through the service manager and DeviceIoControl
+    [ "$NO_WIN32" != 1 ] && [ "$NO_WIN64" != 1 ] && cat >> "$work/cases" <<'EOF'
+kdrv64 > /tmp/kdrv.txt; grep "kdrv start" /tmp/kdrv.txt
+kdrv start 1 err 0
+grep "kdrv echo" /tmp/kdrv.txt
+kdrv echo 1 6 fedcba
+grep "kdrv sum" /tmp/kdrv.txt
+kdrv sum 1 4 256
+grep "kdrv info" /tmp/kdrv.txt
+kdrv info 1 16 pid 1 opens 1 pool 1 time 1
+grep "kdrv bad" /tmp/kdrv.txt
+kdrv bad 0 err 1
+grep "kdrv rw" /tmp/kdrv.txt
+kdrv rw 1 6 1 6 stored
+grep "kdrv timer" /tmp/kdrv.txt
+kdrv timer 1 ticks 1 wait 7
+grep "kdrv stop" /tmp/kdrv.txt; grep "kdrv gone" /tmp/kdrv.txt
+kdrv gone 1
+grep "kdrv missing" /tmp/kdrv.txt
+kdrv missing 0 err 2
+EOF
     cat >> "$work/cases" <<'EOF'
 ls /mnt/hdcp1; cat /mnt/hdcp1/README.txt
 hello from exfat
@@ -1973,12 +1994,12 @@ left-0-0
 EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
         "$work/cases" | sed -e 's|^1  /tmp/auto.txt$|  /tmp/auto.txt|' > "$work/cases.native" &&
         mv "$work/cases.native" "$work/cases"
 elif [ "$NO_WIN64" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
         "$work/cases" > "$work/cases.native" && mv "$work/cases.native" "$work/cases"
 fi
 
