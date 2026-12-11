@@ -1,6 +1,7 @@
 #include <synth/string.h>
 
 #include "win32.h"
+#include "win64.h"
 
 /* Thread pool I/O (CreateThreadpoolIo, BindIoCompletionCallback): every file or socket bound is associated
    with one completion port of the process, and one thread takes completions off it and calls each I/O's
@@ -36,11 +37,21 @@ static void finish(struct tp_io *io, uint32_t ov, uint32_t bytes)
 {
     uint32_t status = ov ? *(volatile uint32_t *)(uintptr_t)ov : 0; /* OVERLAPPED.Internal */
     __sync_fetch_and_add(&io->running, 1);
-    if (io->legacy)
-        W32_CALL(void(WINAPI *)(DWORD, DWORD, uint32_t), io->callback, dos_error(status), bytes, ov);
+    DWORD error = dos_error(status);
+    if (w32->win64) { /* the 64-bit callback straight (a 32-bit kernel has no gate for it) */
+        uint64_t a[6] = {error, bytes, w64_high_back(ov)};
+        if (!io->legacy) {
+            uint64_t full[6] = {
+                (uintptr_t)io, w64_high_back((uintptr_t)io->context), w64_high_back(ov), error, bytes,
+                (uintptr_t)io};
+            memcpy(a, full, sizeof(a));
+        }
+        w64_call((uintptr_t)io->callback, io->legacy ? 3 : 6, a);
+    } else if (io->legacy)
+        W32_CALL(void(WINAPI *)(DWORD, DWORD, uint32_t), io->callback, error, bytes, ov);
     else
         W32_CALL(void(WINAPI *)(void *, void *, uint32_t, ULONG, ULONG, void *), io->callback, (void *)io,
-                 io->context, ov, dos_error(status), bytes, (void *)io);
+                 io->context, ov, error, bytes, (void *)io);
     __sync_fetch_and_sub(&io->running, 1);
     if (io->pending > 0)
         __sync_fetch_and_sub(&io->pending, 1);
