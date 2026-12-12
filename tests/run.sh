@@ -1674,6 +1674,28 @@ grep "pnp interface" /tmp/pnp.txt
 pnp interface 1 edu 1 open 1 started 1
 grep "pnp stop" /tmp/pnp.txt
 pnp stop 1 state 1 removed 1 interface 0
+kmdf64 > /tmp/kmdf.txt; grep "kmdf install" /tmp/kmdf.txt
+kmdf install 1 copied 1 err 0
+grep "kmdf service" /tmp/kmdf.txt
+kmdf service 1 state 4 loaded 1 globals 1
+grep "kmdf interface" /tmp/kmdf.txt
+kmdf interface 1 edu 1 open 1
+grep "kmdf state" /tmp/kmdf.txt
+kmdf state 1 started 1 memory 1 irq 1 id 1 from 5 creates 1 context 1 stack 2 driver 1 param 1 target 1 interrupt 1
+grep "kmdf again" /tmp/kmdf.txt
+kmdf again 1 context 1
+grep "kmdf raise" /tmp/kmdf.txt
+kmdf raise 1 bytes 8 status 55 dpc 1
+grep "kmdf timer" /tmp/kmdf.txt
+kmdf timer 1 bytes 4 runs 1
+grep "kmdf work" /tmp/kmdf.txt
+kmdf work 1 bytes 8 value 77 passive 1
+grep "kmdf unknown" /tmp/kmdf.txt
+kmdf unknown 0 err 1
+grep "kmdf control" /tmp/kmdf.txt
+kmdf control 1 1 v115 1 v199 0 memory 1 magic 5eed
+grep "kmdf stop" /tmp/kmdf.txt
+kmdf stop 1 state 1 closed 1 d0exit 5 released 1 cleaned 1 unloaded 1 interface 0 control 0
 wincompat driver
 driver start=1/0 open=1 global=1 thread=1/1/3 work=1/37 stop=1/1 ntload=0/1/0
 EOF
@@ -2050,12 +2072,12 @@ left-0-0
 EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
         "$work/cases" | sed -e 's|^1  /tmp/auto.txt$|  /tmp/auto.txt|' > "$work/cases.native" &&
         mv "$work/cases.native" "$work/cases"
 elif [ "$NO_WIN64" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
         "$work/cases" > "$work/cases.native" && mv "$work/cases.native" "$work/cases"
 fi
 

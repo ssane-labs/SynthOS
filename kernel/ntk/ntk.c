@@ -4006,6 +4006,9 @@ static uint64_t v_probe = 0x7fffffff0000ull;
 static uint8_t v_object_type[0x100];
 static void *v_type_ptr = v_object_type;
 
+static void *missing_stub(const char *name);
+#include "wdf.inc"
+
 struct ntk_export {
     const char *name;
     void *fn;
@@ -4020,6 +4023,11 @@ struct ntk_export {
         n, (void *)f                                                                                         \
     }
 static const struct ntk_export ntk_exports[] = {
+    E(WdfVersionBind),
+    E(WdfVersionUnbind),
+    E(WdfVersionBindClass),
+    E(WdfVersionUnbindClass),
+    E(WdfLdrQueryInterface),
     E(DbgPrint),
     E(DbgPrintEx),
     E(vDbgPrintEx),
@@ -4392,7 +4400,7 @@ static bool known_dll(const char *dll)
 {
     return !str_casecmp(dll, "ntoskrnl.exe") || !str_casecmp(dll, "hal.dll") ||
            !str_casecmp(dll, "ntdll.dll") || !str_ncasecmp(dll, "ext-ms-win-", 11) ||
-           !str_ncasecmp(dll, "api-ms-win-", 11);
+           !str_ncasecmp(dll, "api-ms-win-", 11) || !str_casecmp(dll, "wdfldr.sys");
 }
 
 int ntk_load(const char *service, const char *path)
@@ -4455,11 +4463,9 @@ int ntk_load(const char *service, const char *path)
     }
     kfree(file);
     if (foreign[0]) {
-        bool kmdf = !str_casecmp(foreign, "WDFLDR.SYS");
         bool display = !str_casecmp(foreign, "dxgkrnl.sys") || !str_casecmp(foreign, "VIDEOPRT.SYS");
         klog("ntk: %s needs %s, %s", service, foreign,
-             kmdf      ? "the Kernel-Mode Driver Framework, which SynthOS does not have"
-             : display ? "the Windows display driver model; SynthOS drives graphics cards itself"
+             display ? "the Windows display driver model; SynthOS drives graphics cards itself"
                        : "a kernel module SynthOS does not have");
         kfree_pages(img);
         return STATUS_NOT_SUPPORTED;
