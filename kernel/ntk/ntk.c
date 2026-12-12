@@ -3984,6 +3984,7 @@ struct ntk_export {
 #include "ntmore.inc"
 #include "ntproc.inc"
 #include "ntseh.inc"
+#include "ntextra.inc"
 
 #define E(n)                                                                                                 \
     {                                                                                                        \
@@ -4203,8 +4204,6 @@ static const struct ntk_export ntk_exports[] = {
     E(PsCreateSystemThread),
     E(PsTerminateSystemThread),
     E(KeSetPriorityThread),
-    E(ZwWaitForSingleObject),
-    A("NtWaitForSingleObject", ZwWaitForSingleObject),
     E(ZwYieldExecution),
     A("KeSetBasePriorityThread", KeSetPriorityThread),
     E(PsIsSystemThread),
@@ -4306,7 +4305,7 @@ static const struct ntk_export ntk_exports[] = {
     A("IoDeviceObjectType", &v_type_ptr),
     A("IoDriverObjectType", &v_type_ptr),
     A("SeExports", &v_se_exports_ptr),
-    NTMORE_EXPORTS, NTPROC_EXPORTS, NTSEH_EXPORTS,
+    NTMORE_EXPORTS, NTPROC_EXPORTS, NTSEH_EXPORTS, NTEXTRA_EXPORTS,
 };
 
 static void *pe_export_unused __attribute__((used)) =
@@ -4367,6 +4366,7 @@ int ntk_load(const char *service, const char *path)
     more_init(ntk_exports, ARRAY_SIZE(ntk_exports));
     procs_init();
     seh_init();
+    extra_init();
     for (int i = 0; i < MAX_DRIVERS; i++)
         if (drivers[i].used && !str_casecmp(drivers[i].name, service))
             return STATUS_IMAGE_ALREADY_LOADED;

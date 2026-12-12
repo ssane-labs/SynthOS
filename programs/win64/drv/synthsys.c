@@ -3,7 +3,9 @@
    module list with ntoskrnl.exe's exports, \Device\PhysicalMemory mapped into the calling program, pages for an
    MDL shared with it, generic DPCs, ETW, and the time, GUID and SID helpers; and on request, files, another
    program's memory and memory in the calling program, and structured exceptions (__try / __except / __finally,
-   written out in assembly since this compiler has no __try). Each check is one value of an answer; ksys64.exe prints
+   written out in assembly since this compiler has no __try), and the helpers many vendor drivers import: bitmaps,
+   AVL and generic tables, string matching, rundown protection, events by handle, objects by name, symbolic links,
+   thread lookups, MmCopyMemory and APCs. Each check is one value of an answer; ksys64.exe prints
    them. */
 #include <ntifs.h>
 
@@ -18,6 +20,7 @@
 #define IOCTL_VM CTL_CODE(FILE_DEVICE_UNKNOWN, 0x857, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_VM_FREE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x858, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_SEH CTL_CODE(FILE_DEVICE_UNKNOWN, 0x859, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_EXTRA CTL_CODE(FILE_DEVICE_UNKNOWN, 0x85a, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 NTSYSAPI NTSTATUS NTAPI ZwQuerySystemInformation(ULONG cls, PVOID out, ULONG len, PULONG ret);
 NTKERNELAPI NTSTATUS NTAPI SeCaptureSecurityDescriptor(PSECURITY_DESCRIPTOR in, KPROCESSOR_MODE mode, POOL_TYPE pool,
@@ -636,6 +639,260 @@ static void check_seh(PULONG r)
     r[11] = unwind_me();
 }
 
+/* ---- kernel helpers vendor drivers import */
+
+#define EXTRA_COUNT 11
+static PDRIVER_OBJECT self_driver;
+
+typedef NTSTATUS(NTAPI *copy_fn)(PVOID to, ULONG64 from, SIZE_T n, ULONG flags, PSIZE_T done);
+NTKERNELAPI VOID NTAPI KeInitializeApc(PVOID apc, PKTHREAD thread, int env, PVOID kernel, PVOID rundown, PVOID normal,
+                                       KPROCESSOR_MODE mode, PVOID ctx);
+NTKERNELAPI BOOLEAN NTAPI KeInsertQueueApc(PVOID apc, PVOID arg1, PVOID arg2, KPRIORITY boost);
+
+static RTL_GENERIC_COMPARE_RESULTS NTAPI cmp_ulong(PRTL_AVL_TABLE t, PVOID a, PVOID b)
+{
+    UNREFERENCED_PARAMETER(t);
+    ULONG x = *(PULONG)a, y = *(PULONG)b;
+    return x < y ? GenericLessThan : x > y ? GenericGreaterThan : GenericEqual;
+}
+
+static PVOID NTAPI avl_alloc(PRTL_AVL_TABLE t, CLONG n)
+{
+    UNREFERENCED_PARAMETER(t);
+    return ExAllocatePoolWithTag(NonPagedPool, n, TAG);
+}
+
+static VOID NTAPI avl_free(PRTL_AVL_TABLE t, PVOID p)
+{
+    UNREFERENCED_PARAMETER(t);
+    ExFreePoolWithTag(p, TAG);
+}
+
+static RTL_GENERIC_COMPARE_RESULTS NTAPI gcmp_ulong(PRTL_GENERIC_TABLE t, PVOID a, PVOID b)
+{
+    return cmp_ulong((PRTL_AVL_TABLE)t, a, b);
+}
+
+static PVOID NTAPI g_alloc(PRTL_GENERIC_TABLE t, CLONG n)
+{
+    return avl_alloc((PRTL_AVL_TABLE)t, n);
+}
+
+static VOID NTAPI g_free(PRTL_GENERIC_TABLE t, PVOID p)
+{
+    avl_free((PRTL_AVL_TABLE)t, p);
+}
+
+static ULONG check_bitmap(void)
+{
+    static ULONG bits[2];
+    RTL_BITMAP b;
+    RtlInitializeBitMap(&b, bits, 64);
+    RtlClearAllBits(&b);
+    ULONG ok = RtlFindClearBitsAndSet(&b, 8, 0) == 0 && RtlFindClearBitsAndSet(&b, 8, 0) == 8 &&
+               RtlAreBitsSet(&b, 0, 16) && RtlNumberOfSetBits(&b) == 16 && bits[0] == 0xffff;
+    RtlClearBits(&b, 4, 2);
+    return ok && RtlFindClearBits(&b, 2, 0) == 4 && RtlAreBitsClear(&b, 16, 48) && !RtlTestBit(&b, 5) &&
+           RtlTestBit(&b, 6) && RtlFindClearBits(&b, 64, 0) == 0xffffffff;
+}
+
+static ULONG check_avl(void)
+{
+    RTL_AVL_TABLE t;
+    BOOLEAN fresh;
+    RtlInitializeGenericTableAvl(&t, cmp_ulong, avl_alloc, avl_free, NULL);
+    for (ULONG i = 0; i < 100; i++) {
+        ULONG k = (i * 37) % 101 + 1; /* 1..101 but for one, in a scrambled order */
+        if (!RtlInsertElementGenericTableAvl(&t, &k, sizeof(k), &fresh) || !fresh)
+            return 0;
+    }
+    ULONG dup = 38;
+    PULONG again = RtlInsertElementGenericTableAvl(&t, &dup, sizeof(dup), &fresh);
+    ULONG ok = again && *again == 38 && !fresh && RtlNumberGenericTableElementsAvl(&t) == 100;
+    ULONG key = 50;
+    ok = ok && RtlLookupElementGenericTableAvl(&t, &key) && RtlDeleteElementGenericTableAvl(&t, &key) &&
+         !RtlLookupElementGenericTableAvl(&t, &key) && !RtlDeleteElementGenericTableAvl(&t, &key);
+    ULONG last = 0, seen = 0;
+    for (PULONG p = RtlEnumerateGenericTableAvl(&t, TRUE); p; p = RtlEnumerateGenericTableAvl(&t, FALSE)) {
+        ok = ok && *p > last;
+        last = *p, seen++;
+    }
+    PVOID restart = NULL;
+    ULONG second = 0;
+    for (PULONG p = RtlEnumerateGenericTableWithoutSplayingAvl(&t, &restart); p;
+         p = RtlEnumerateGenericTableWithoutSplayingAvl(&t, &restart))
+        second++;
+    PULONG third = RtlGetElementGenericTableAvl(&t, 2);
+    ok = ok && seen == 99 && second == 99 && third && *third == 3;
+    while (!RtlIsGenericTableEmptyAvl(&t)) {
+        PULONG p = RtlGetElementGenericTableAvl(&t, 0);
+        ULONG k = *p;
+        RtlDeleteElementGenericTableAvl(&t, &k);
+    }
+    return ok && RtlNumberGenericTableElementsAvl(&t) == 0;
+}
+
+static ULONG check_generic(void)
+{
+    RTL_GENERIC_TABLE t;
+    BOOLEAN fresh;
+    RtlInitializeGenericTable(&t, gcmp_ulong, g_alloc, g_free, NULL);
+    for (ULONG k = 10; k > 0; k--)
+        RtlInsertElementGenericTable(&t, &k, sizeof(k), &fresh);
+    ULONG key = 7, sum = 0;
+    ULONG ok = RtlNumberGenericTableElements(&t) == 10 && RtlLookupElementGenericTable(&t, &key) &&
+               RtlDeleteElementGenericTable(&t, &key);
+    for (PULONG p = RtlEnumerateGenericTable(&t, TRUE); p; p = RtlEnumerateGenericTable(&t, FALSE))
+        sum += *p;
+    while (!RtlIsGenericTableEmpty(&t)) {
+        ULONG k = *(PULONG)RtlGetElementGenericTable(&t, 0);
+        RtlDeleteElementGenericTable(&t, &k);
+    }
+    return ok && sum == 55 - 7;
+}
+
+static ULONG check_strings(void)
+{
+    UNICODE_STRING abc = RTL_CONSTANT_STRING(L"abC"), up = {0}, dev = RTL_CONSTANT_STRING(L"\\Device"),
+                   path = RTL_CONSTANT_STRING(L"\\device\\x");
+    ULONG hash = 0, ok = NT_SUCCESS(RtlUpcaseUnicodeString(&up, &abc, TRUE)) && up.Length == 6 && up.Buffer[0] == 'A' &&
+                         up.Buffer[2] == 'C';
+    RtlFreeUnicodeString(&up);
+    ok = ok && RtlPrefixUnicodeString(&dev, &path, TRUE) && !RtlPrefixUnicodeString(&dev, &path, FALSE);
+    ok = ok && NT_SUCCESS(RtlHashUnicodeString(&abc, TRUE, HASH_STRING_ALGORITHM_X65599, &hash)) &&
+         hash == ('A' * 65599u + 'B') * 65599u + 'C';
+    UNICODE_STRING expr = RTL_CONSTANT_STRING(L"*.SYS"), name = RTL_CONSTANT_STRING(L"synthsys.sys"),
+                   one = RTL_CONSTANT_STRING(L"A?C"), txt = RTL_CONSTANT_STRING(L"*.TXT"),
+                   dos = RTL_CONSTANT_STRING(L"<.SYS");
+    return ok && FsRtlIsNameInExpression(&expr, &name, TRUE, NULL) && FsRtlIsNameInExpression(&one, &abc, TRUE, NULL) &&
+           !FsRtlIsNameInExpression(&one, &abc, FALSE, NULL) && !FsRtlIsNameInExpression(&txt, &name, TRUE, NULL) &&
+           FsRtlIsNameInExpression(&dos, &name, TRUE, NULL);
+}
+
+static ULONG check_rundown(void)
+{
+    EX_RUNDOWN_REF r;
+    ExInitializeRundownProtection(&r);
+    ULONG ok = ExAcquireRundownProtection(&r) && ExAcquireRundownProtection(&r);
+    ExReleaseRundownProtection(&r);
+    ExReleaseRundownProtection(&r);
+    ExWaitForRundownProtectionRelease(&r);
+    return ok && !ExAcquireRundownProtection(&r);
+}
+
+static ULONG check_event(void)
+{
+    HANDLE h;
+    LARGE_INTEGER now = {0};
+    if (!NT_SUCCESS(ZwCreateEvent(&h, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE)))
+        return 0;
+    ULONG ok = ZwWaitForSingleObject(h, FALSE, &now) == STATUS_TIMEOUT;
+    ok = ok && NT_SUCCESS(ZwSetEvent(h, NULL)) && ZwWaitForSingleObject(h, FALSE, &now) == STATUS_SUCCESS;
+    PKEVENT e;
+    ok = ok && NT_SUCCESS(ObReferenceObjectByHandle(h, 0, NULL, KernelMode, (PVOID *)&e, NULL)) &&
+         KeReadStateEvent(e) == 1;
+    if (ok)
+        ObDereferenceObject(e);
+    return ok && NT_SUCCESS(ZwClose(h));
+}
+
+static ULONG check_names(void)
+{
+    UNICODE_STRING n = RTL_CONSTANT_STRING(L"\\Driver\\SynthSys");
+    PVOID o = NULL;
+    ULONG ok = NT_SUCCESS(ObReferenceObjectByName(&n, OBJ_CASE_INSENSITIVE, NULL, 0, NULL, KernelMode, NULL, &o)) &&
+               o == self_driver;
+    if (o)
+        ObDereferenceObject(o);
+    UNICODE_STRING c = RTL_CONSTANT_STRING(L"\\??\\C:");
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &c, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    HANDLE h;
+    WCHAR buf[64];
+    UNICODE_STRING target = {0, sizeof(buf), buf};
+    UNICODE_STRING device = RTL_CONSTANT_STRING(L"\\Device\\");
+    ok = ok && NT_SUCCESS(ZwOpenSymbolicLinkObject(&h, GENERIC_READ, &oa)) &&
+         NT_SUCCESS(ZwQuerySymbolicLinkObject(h, &target, NULL)) && RtlPrefixUnicodeString(&device, &target, TRUE);
+    return ok && NT_SUCCESS(ZwClose(h));
+}
+
+static ULONG check_threads(void)
+{
+    KGUARDED_MUTEX m;
+    KeInitializeGuardedMutex(&m);
+    KeAcquireGuardedMutex(&m);
+    KeReleaseGuardedMutex(&m);
+    ULONG ok = KeTryToAcquireGuardedMutex(&m);
+    if (ok)
+        KeReleaseGuardedMutex(&m);
+    PETHREAD t = NULL;
+    ok = ok && PsGetThreadProcessId(PsGetCurrentThread()) == PsGetCurrentProcessId() &&
+         NT_SUCCESS(PsLookupThreadByThreadId(PsGetCurrentThreadId(), &t)) && t == PsGetCurrentThread();
+    if (t)
+        ObDereferenceObject(t);
+    return ok;
+}
+
+static ULONG check_copy(void)
+{
+    static ULONG magic = 0xc0de;
+    ULONG to = 0, phys = 0;
+    SIZE_T done = 0, pdone = 0;
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"MmCopyMemory"); /* Windows 8.1 and later: looked up, as drivers do */
+    copy_fn MmCopyMemory = (copy_fn)MmGetSystemRoutineAddress(&name);
+    ULONG ok = MmCopyMemory && NT_SUCCESS(MmCopyMemory(&to, (ULONG64)&magic, 4, 2, &done)) && done == 4 && to == magic;
+    ok = ok && NT_SUCCESS(MmCopyMemory(&phys, MmGetPhysicalAddress(&magic).QuadPart, 4, 1, &pdone)) && pdone == 4 &&
+         phys == magic;
+    return ok && !NT_SUCCESS(MmCopyMemory(&to, 0x7ff0deadb000ull, 4, 2, &done));
+}
+
+static ULONG check_cpus(void)
+{
+    ULONG len = 0;
+    return KeQueryLogicalProcessorRelationship(NULL, RelationProcessorCore, NULL, &len) ==
+               STATUS_INFO_LENGTH_MISMATCH &&
+           len >= 0x30;
+}
+
+static ULONG apc_runs;
+
+static VOID NTAPI apc_kernel(PVOID apc, PVOID *normal, PVOID *ctx, PVOID *a1, PVOID *a2)
+{
+    UNREFERENCED_PARAMETER(apc);
+    UNREFERENCED_PARAMETER(normal);
+    UNREFERENCED_PARAMETER(a2);
+    apc_runs += *(PULONG)*ctx == 7 && (ULONG_PTR)*a1 == 9;
+}
+
+static VOID NTAPI apc_normal(PVOID ctx, PVOID a1, PVOID a2)
+{
+    UNREFERENCED_PARAMETER(a2);
+    apc_runs += *(PULONG)ctx == 7 && (ULONG_PTR)a1 == 9;
+}
+
+static ULONG check_apc(void)
+{
+    static UCHAR apc[0x58];
+    static ULONG ctx = 7;
+    KeInitializeApc(apc, KeGetCurrentThread(), 0, apc_kernel, NULL, apc_normal, KernelMode, &ctx);
+    return KeInsertQueueApc(apc, (PVOID)9, NULL, 0) && apc_runs == 2;
+}
+
+static void check_extra(PULONG r)
+{
+    r[0] = check_bitmap();
+    r[1] = check_avl();
+    r[2] = check_generic();
+    r[3] = check_strings();
+    r[4] = check_rundown();
+    r[5] = check_event();
+    r[6] = check_names();
+    r[7] = check_threads();
+    r[8] = check_copy();
+    r[9] = check_cpus();
+    r[10] = check_apc();
+}
+
 static NTSTATUS dispatch(PDEVICE_OBJECT dev, PIRP irp)
 {
     UNREFERENCED_PARAMETER(dev);
@@ -713,6 +970,15 @@ static NTSTATUS dispatch(PDEVICE_OBJECT dev, PIRP irp)
             check_seh((PULONG)buf);
             info = 12 * sizeof(ULONG);
             break;
+        case IOCTL_EXTRA:
+            if (out < EXTRA_COUNT * sizeof(ULONG)) {
+                st = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            RtlZeroMemory(buf, EXTRA_COUNT * sizeof(ULONG));
+            check_extra((PULONG)buf);
+            info = EXTRA_COUNT * sizeof(ULONG);
+            break;
         case IOCTL_VM_FREE:
             if (out < 4) {
                 st = STATUS_BUFFER_TOO_SMALL;
@@ -747,6 +1013,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
     results[R_SECURE] = NT_SUCCESS(st);
     if (!NT_SUCCESS(st))
         return st;
+    self_driver = drv;
     check_sids();
     check_lists();
     check_modules();

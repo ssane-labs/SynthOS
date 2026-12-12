@@ -53,11 +53,12 @@ static void *object_of_handle(void *h)
 }
 
 static bool close_file_handle(void *h); /* in ntproc.inc */
+static bool close_link_handle(void *h); /* in ntextra.inc */
 
 static bool close_object_handle(void *h)
 {
     uintptr_t v = (uintptr_t)h;
-    if (close_file_handle(h))
+    if (close_file_handle(h) || close_link_handle(h))
         return true;
     if (h == SECTION_HANDLE)
         return true;
