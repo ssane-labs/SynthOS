@@ -2,7 +2,8 @@
    built and set the way wdmsec.lib's IoCreateDeviceSecure does it, lookaside lists and interlocked lists, the
    module list with ntoskrnl.exe's exports, \Device\PhysicalMemory mapped into the calling program, pages for an
    MDL shared with it, generic DPCs, ETW, and the time, GUID and SID helpers; and on request, files, another
-   program's memory and memory in the calling program. Each check is one value of an answer; ksys64.exe prints
+   program's memory and memory in the calling program, and structured exceptions (__try / __except / __finally,
+   written out in assembly since this compiler has no __try). Each check is one value of an answer; ksys64.exe prints
    them. */
 #include <ntifs.h>
 
@@ -16,6 +17,7 @@
 #define IOCTL_PROCESS CTL_CODE(FILE_DEVICE_UNKNOWN, 0x856, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_VM CTL_CODE(FILE_DEVICE_UNKNOWN, 0x857, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_VM_FREE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x858, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_SEH CTL_CODE(FILE_DEVICE_UNKNOWN, 0x859, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 NTSYSAPI NTSTATUS NTAPI ZwQuerySystemInformation(ULONG cls, PVOID out, ULONG len, PULONG ret);
 NTKERNELAPI NTSTATUS NTAPI SeCaptureSecurityDescriptor(PSECURITY_DESCRIPTOR in, KPROCESSOR_MODE mode, POOL_TYPE pool,
@@ -502,6 +504,138 @@ static ULONG vm_free(void)
     return gone;
 }
 
+
+/* Structured exceptions. gcc has no __try, so the functions that use it are written the way MSVC lays them out:
+   a scope table for __C_specific_handler in each function's unwind data, entries {begin, end, filter, target}.
+   A filter of 1 is EXCEPTION_EXECUTE_HANDLER; a target of 0 makes the entry a __finally. Each returns the value
+   read or, from its __except block, the exception code the unwind left in rax. */
+ULONG64 seh_read(const void *p);
+ULONG64 seh_filtered(const void *p);
+ULONG64 seh_continue(const void *p);
+ULONG64 seh_outer(const void *p);
+ULONG64 seh_middle(const void *p);
+ULONG64 seh_raise(NTSTATUS s);
+ULONG64 seh_probe(const void *p, SIZE_T n, ULONG align);
+ULONG64 seh_copy(void *d, const void *s);
+LONG filter_av(PEXCEPTION_POINTERS ep, ULONG64 frame);
+LONG filter_fix(PEXCEPTION_POINTERS ep, ULONG64 frame);
+void finally_block(UCHAR abnormal, ULONG64 frame);
+ULONG touch(const void *p);
+
+static ULONG seen_code, finally_runs, finally_abnormal;
+static ULONG64 seen_address, seen_frame;
+
+__attribute__((used)) LONG filter_av(PEXCEPTION_POINTERS ep, ULONG64 frame)
+{
+    seen_code = (ULONG)ep->ExceptionRecord->ExceptionCode;
+    seen_address = ep->ExceptionRecord->NumberParameters >= 2 ? ep->ExceptionRecord->ExceptionInformation[1] : 0;
+    seen_frame = frame;
+    return seen_code == (ULONG)STATUS_ACCESS_VIOLATION ? 1 : 0;
+}
+
+/* EXCEPTION_CONTINUE_EXECUTION: skip the faulting 2-byte load and give it a value */
+__attribute__((used)) LONG filter_fix(PEXCEPTION_POINTERS ep, ULONG64 frame)
+{
+    UNREFERENCED_PARAMETER(frame);
+    ep->ContextRecord->Rip += 2;
+    ep->ContextRecord->Rax = 0x77;
+    return -1;
+}
+
+__attribute__((used)) void finally_block(UCHAR abnormal, ULONG64 frame)
+{
+    UNREFERENCED_PARAMETER(frame);
+    finally_runs++;
+    finally_abnormal = abnormal;
+}
+
+/* a plain C frame between the fault and the __try, unwound with the compiler's own unwind data */
+__attribute__((used, noinline)) ULONG touch(const void *p)
+{
+    return *(volatile const ULONG *)p + 1;
+}
+
+#define SEH_FN(name, body, table)                                                                                   \
+    __asm__(".text\n.globl " #name "\n.def " #name "; .scl 2; .type 32; .endef\n.seh_proc " #name "\n" #name ":\n" \
+            "    subq $40, %rsp\n    .seh_stackalloc 40\n    .seh_endprologue\n" body                               \
+            "    .seh_handler __C_specific_handler, @except, @unwind\n    .seh_handlerdata\n" table                \
+            "    .text\n    .seh_endproc\n")
+
+SEH_FN(seh_read,
+       "1:  movl (%rcx), %eax\n    nop\n2:  addq $40, %rsp\n    ret\n3:  addq $40, %rsp\n    ret\n",
+       "    .long 1\n    .rva 1b, 2b\n    .long 1\n    .rva 3b\n");
+SEH_FN(seh_filtered,
+       "1:  movl (%rcx), %eax\n    nop\n2:  addq $40, %rsp\n    ret\n3:  addq $40, %rsp\n    ret\n",
+       "    .long 1\n    .rva 1b, 2b, filter_av, 3b\n");
+SEH_FN(seh_continue,
+       "    xorl %eax, %eax\n1:  movl (%rcx), %eax\n    nop\n2:  addq $40, %rsp\n    ret\n3:  movl $0xdead, %eax\n"
+       "    addq $40, %rsp\n    ret\n",
+       "    .long 1\n    .rva 1b, 2b, filter_fix, 3b\n");
+SEH_FN(seh_outer,
+       "1:  call seh_middle\n    nop\n2:  addq $40, %rsp\n    ret\n3:  addq $40, %rsp\n    ret\n",
+       "    .long 1\n    .rva 1b, 2b\n    .long 1\n    .rva 3b\n");
+SEH_FN(seh_middle,
+       "1:  call touch\n    nop\n2:  addq $40, %rsp\n    ret\n",
+       "    .long 1\n    .rva 1b, 2b, finally_block\n    .long 0\n");
+SEH_FN(seh_raise,
+       "1:  call ExRaiseStatus\n    nop\n2:  addq $40, %rsp\n    ret\n3:  addq $40, %rsp\n    ret\n",
+       "    .long 1\n    .rva 1b, 2b\n    .long 1\n    .rva 3b\n");
+SEH_FN(seh_probe,
+       "1:  call ProbeForRead\n    nop\n2:  xorl %eax, %eax\n    addq $40, %rsp\n    ret\n3:  addq $40, %rsp\n    ret\n",
+       "    .long 1\n    .rva 1b, 2b\n    .long 1\n    .rva 3b\n");
+
+/* memcpy faulting halfway: rsi and rdi, which the caller keeps, must come back as they were */
+__asm__(".text\n.globl seh_copy\n.def seh_copy; .scl 2; .type 32; .endef\n.seh_proc seh_copy\nseh_copy:\n"
+        "    pushq %rsi\n    .seh_pushreg %rsi\n    pushq %rdi\n    .seh_pushreg %rdi\n"
+        "    subq $40, %rsp\n    .seh_stackalloc 40\n    .seh_endprologue\n"
+        "    movabsq $0x5151515151515151, %rsi\n    movabsq $0xd1d1d1d1d1d1d1d1, %rdi\n    movl $16, %r8d\n"
+        "1:  call memcpy\n    nop\n2:  xorl %eax, %eax\n    jmp 4f\n"
+        "3:  movabsq $0x5151515151515151, %rcx\n    cmpq %rcx, %rsi\n    jne 5f\n"
+        "    movabsq $0xd1d1d1d1d1d1d1d1, %rcx\n    cmpq %rcx, %rdi\n    je 4f\n"
+        "5:  movl $0xbad, %eax\n"
+        "4:  addq $40, %rsp\n    popq %rdi\n    popq %rsi\n    ret\n"
+        "    .seh_handler __C_specific_handler, @except, @unwind\n    .seh_handlerdata\n"
+        "    .long 1\n    .rva 1b, 2b\n    .long 1\n    .rva 3b\n    .text\n    .seh_endproc\n");
+
+extern char __ImageBase[];
+NTSYSAPI PVOID NTAPI RtlLookupFunctionEntry(ULONG64 pc, PULONG64 base, PVOID history);
+NTSYSAPI PVOID NTAPI RtlVirtualUnwind(ULONG type, ULONG64 base, ULONG64 pc, PVOID entry, PCONTEXT ctx, PVOID *data,
+                                      PULONG64 frame, PVOID pointers);
+
+/* RtlCaptureContext, RtlLookupFunctionEntry and RtlVirtualUnwind find this function's caller */
+__attribute__((noinline)) static ULONG unwind_me(void)
+{
+    CONTEXT c;
+    RtlCaptureContext(&c);
+    ULONG64 base = 0, frame = 0;
+    PVOID data = NULL;
+    PVOID f = RtlLookupFunctionEntry(c.Rip, &base, NULL);
+    if (!f || base != (ULONG64)__ImageBase)
+        return 0;
+    RtlVirtualUnwind(0, base, c.Rip, f, &c, &data, &frame, NULL);
+    return c.Rip == (ULONG64)__builtin_return_address(0);
+}
+
+static void check_seh(PULONG r)
+{
+    static ULONG magic = 0x5e4;
+    const void *wild = (const void *)0x8000000000000000ull, *absent = (const void *)0x7ff0deadb000ull;
+    UCHAR local[16];
+    r[0] = seh_read(&magic) == 0x5e4;
+    r[1] = seh_read(wild) == (ULONG)STATUS_ACCESS_VIOLATION;
+    r[2] = seh_filtered(absent) == (ULONG)STATUS_ACCESS_VIOLATION && seen_code == (ULONG)STATUS_ACCESS_VIOLATION &&
+           seen_address == (ULONG64)absent && seen_frame;
+    r[3] = seh_continue(wild) == 0x77;
+    r[4] = seh_outer(wild) == (ULONG)STATUS_ACCESS_VIOLATION && finally_runs == 1 && finally_abnormal;
+    r[5] = seh_raise((NTSTATUS)0xc0000123) == 0xc0000123;
+    r[6] = seh_probe((const void *)0xc0001000ull, 4, 1) == (ULONG)STATUS_ACCESS_VIOLATION;
+    r[7] = seh_probe((const void *)0x10000000ull, 4, 4) == 0;
+    r[8] = seh_probe((const void *)0x10000001ull, 4, 4) == (ULONG)STATUS_DATATYPE_MISALIGNMENT;
+    r[9] = seh_copy(local, wild) == (ULONG)STATUS_ACCESS_VIOLATION;
+    r[10] = seh_copy(local, &magic) == 0 && local[0] == 0xe4;
+    r[11] = unwind_me();
+}
+
 static NTSTATUS dispatch(PDEVICE_OBJECT dev, PIRP irp)
 {
     UNREFERENCED_PARAMETER(dev);
@@ -569,6 +703,15 @@ static NTSTATUS dispatch(PDEVICE_OBJECT dev, PIRP irp)
             RtlZeroMemory(buf, 16);
             check_vm(buf);
             info = 16;
+            break;
+        case IOCTL_SEH:
+            if (out < 12 * sizeof(ULONG)) {
+                st = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            RtlZeroMemory(buf, 12 * sizeof(ULONG));
+            check_seh((PULONG)buf);
+            info = 12 * sizeof(ULONG);
             break;
         case IOCTL_VM_FREE:
             if (out < 4) {

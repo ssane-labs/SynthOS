@@ -1714,6 +1714,8 @@ grep "ksys process" /tmp/ksys.txt
 ksys process 1 spawned 1 found 1 id 1 name 1 copy 1 attach 1 write 1 partial 1 basic 1 path 1 self 1 system 1 child 0
 grep "ksys vm" /tmp/ksys.txt
 ksys vm 1 filled 1 query 1 program 1 free 1 gone 1
+grep "ksys seh" /tmp/ksys.txt
+ksys seh 1 read 1 fault 1 filter 1 continue 1 finally 1 raise 1 probe 1 1 1 copy 1 1 unwind 1
 grep "ksys stop" /tmp/ksys.txt
 ksys stop 1 state 1
 wincompat driver

@@ -94,6 +94,7 @@ void arch_load_teb_selector(void)
 static struct idt_entry idt[256] __attribute__((aligned(16)));
 static struct table_ptr idt_ptr;
 static arch_fault_fn fault_handler;
+static bool (*kernel_fault_hook)(uint64_t *regs, uint64_t cr2);
 static void (*tick_hook)(uint32_t eip);
 static bool sse;
 static struct cpu_info info;
@@ -362,6 +363,13 @@ void arch_fault_registers(uint32_t out[8])
     memcpy(out, v, sizeof(v));
 }
 
+/* The driver host's structured exception handling: a fault in kernel mode is offered to it before anything else
+   happens to it; true means it resumed the code elsewhere and the frame holds the registers to return with. */
+void arch_set_kernel_fault_hook(bool (*fn)(uint64_t *regs, uint64_t cr2))
+{
+    kernel_fault_hook = fn;
+}
+
 void arch_set_fault_handler(arch_fault_fn fn)
 {
     fault_handler = fn;
@@ -429,6 +437,8 @@ void x86_interrupt(struct regs *r)
         if (r->vector == 14 && (r->error & 3) == 3 && !(cr2 >> 32) && vmm_cow_fault((uintptr_t)cr2))
             return;
         if (r->vector == 8 && stack_fixup(r->rsp, cr2))
+            return;
+        if (kernel_fault_hook && r->cs == 0x30 && r->vector != 8 && r->vector != 18 && kernel_fault_hook((uint64_t *)r, cr2))
             return;
         if (fault_handler && r->vector != 8 && r->vector != 18) {
             fault_regs = r;

@@ -561,21 +561,6 @@ static MS int k_swprintf_s(uint16_t *out, size_t cap, const uint16_t *fmt, ...)
     return r;
 }
 
-static MS void *k_memcpy(void *d, const void *s, size_t n)
-{
-    return memcpy(d, s, n);
-}
-
-static MS void *k_memmove(void *d, const void *s, size_t n)
-{
-    return memmove(d, s, n);
-}
-
-static MS void *k_memset(void *d, int c, size_t n)
-{
-    return memset(d, c, n);
-}
-
 static MS int k_memcmp(const void *a, const void *b, size_t n)
 {
     return memcmp(a, b, n);
@@ -1934,11 +1919,6 @@ static MS void KeBugCheckEx(uint32_t code, uint64_t a, uint64_t b, uint64_t c, u
 static MS void KeBugCheck(uint32_t code)
 {
     KeBugCheckEx(code, 0, 0, 0, 0);
-}
-
-static MS void ExRaiseStatus(NTSTATUS s)
-{
-    KeBugCheckEx(0x1e, (uint32_t)s, 0, 0, 0);
 }
 
 /* DPCs and timers: a DPC queued runs at once; timers fire from ntk_service() */
@@ -3981,12 +3961,6 @@ static MS NTSTATUS IoGetDeviceObjectPointer(const struct ustr *name, uint32_t ac
     return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
-static MS uint32_t __C_specific_handler(void *record, void *frame, void *context, void *dispatch)
-{
-    (void)record, (void)frame, (void)context, (void)dispatch;
-    return 1; /* ExceptionContinueSearch */
-}
-
 static MS void chkstk(void)
 {
 }
@@ -4009,6 +3983,7 @@ struct ntk_export {
 };
 #include "ntmore.inc"
 #include "ntproc.inc"
+#include "ntseh.inc"
 
 #define E(n)                                                                                                 \
     {                                                                                                        \
@@ -4042,12 +4017,7 @@ static const struct ntk_export ntk_exports[] = {
     A("_snwprintf_s", k_swprintf_s),
     A("vsprintf_s", k_vsnprintf),
     A("_vsnprintf_s", k_vsnprintf),
-    A("memcpy", k_memcpy),
-    A("memmove", k_memmove),
-    A("memset", k_memset),
     A("memcmp", k_memcmp),
-    A("RtlCopyMemory", k_memmove),
-    A("RtlMoveMemory", k_memmove),
     A("RtlCompareMemory", RtlCompareMemory),
     A("strlen", k_strlen),
     A("strcmp", k_strcmp),
@@ -4132,8 +4102,6 @@ static const struct ntk_export ntk_exports[] = {
     E(MmBuildMdlForNonPagedPool),
     E(MmGetSystemRoutineAddress),
     A("MmIsDriverVerifying", no),
-    A("ProbeForRead", nothing),
-    A("ProbeForWrite", nothing),
     E(KeQueryPerformanceCounter),
     E(KeQuerySystemTimePrecise),
     A("KeQuerySystemTime", KeQuerySystemTimePrecise),
@@ -4212,7 +4180,6 @@ static const struct ntk_export ntk_exports[] = {
     E(KeIpiGenericCall),
     E(KeBugCheckEx),
     E(KeBugCheck),
-    E(ExRaiseStatus),
     E(KeInitializeDpc),
     E(KeInsertQueueDpc),
     E(KeRemoveQueueDpc),
@@ -4321,7 +4288,6 @@ static const struct ntk_export ntk_exports[] = {
     A("CmRegisterCallback", status_ok),
     A("CmRegisterCallbackEx", status_ok),
     A("CmUnRegisterCallback", status_ok),
-    E(__C_specific_handler),
     A("__chkstk", chkstk),
     A("_chkstk", chkstk),
     /* variables */
@@ -4340,7 +4306,7 @@ static const struct ntk_export ntk_exports[] = {
     A("IoDeviceObjectType", &v_type_ptr),
     A("IoDriverObjectType", &v_type_ptr),
     A("SeExports", &v_se_exports_ptr),
-    NTMORE_EXPORTS, NTPROC_EXPORTS,
+    NTMORE_EXPORTS, NTPROC_EXPORTS, NTSEH_EXPORTS,
 };
 
 static void *pe_export_unused __attribute__((used)) =
@@ -4400,6 +4366,7 @@ int ntk_load(const char *service, const char *path)
     v_processors = (uint8_t)MIN(hal_cpu_count(), 255);
     more_init(ntk_exports, ARRAY_SIZE(ntk_exports));
     procs_init();
+    seh_init();
     for (int i = 0; i < MAX_DRIVERS; i++)
         if (drivers[i].used && !str_casecmp(drivers[i].name, service))
             return STATUS_IMAGE_ALREADY_LOADED;
