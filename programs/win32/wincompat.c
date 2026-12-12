@@ -1,6 +1,6 @@
 /* wincompat: the system pieces older and packed Windows tools look for: a real export directory in the built-in DLLs,
    the process snapshot, timer queues, activation contexts, the connection tables, ODBC, the service manager,
-   multibyte string functions, GDI+, the device tree and driver packages. */
+   multibyte string functions, GDI+, the device tree, driver packages and kernel drivers. */
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
@@ -380,6 +380,57 @@ static void inf_install(void)
     DeleteFileA("C:\\Windows\\System32\\drivers\\synthtst.sys");
 }
 
+/* a 64-bit kernel driver (synthhw.sys) started and used by this 32-bit program, the way 32-bit hardware tools and
+   driver installers do on 64-bit Windows: through the service manager, DeviceIoControl and NtLoadDriver */
+#define HW_IOCTL(f) CTL_CODE(FILE_DEVICE_UNKNOWN, f, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+static void driver(void)
+{
+    SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+    SC_HANDLE svc = CreateServiceA(scm, "SynthHw", "Synth hardware test driver", SERVICE_ALL_ACCESS,
+                                   SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
+                                   "C:\\apps\\synthhw.sys", NULL, NULL, NULL, NULL, NULL);
+    if (!svc)
+        svc = OpenServiceA(scm, "SynthHw", SERVICE_ALL_ACCESS);
+    BOOL started = svc && StartServiceA(svc, 0, NULL);
+    DWORD start_err = started ? 0 : GetLastError();
+    HANDLE dev = CreateFileA("\\\\.\\SynthHw", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE global = CreateFileA("\\\\.\\Global\\SynthHw", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    Sleep(200);
+    DWORD r[4] = {0}, w[4] = {0}, got = 0;
+    BOOL t = DeviceIoControl(dev, HW_IOCTL(0x810), NULL, 0, r, sizeof(r), &got, NULL);
+    BOOL k = DeviceIoControl(dev, HW_IOCTL(0x812), NULL, 0, w, sizeof(w), &got, NULL);
+    if (global != INVALID_HANDLE_VALUE)
+        CloseHandle(global);
+    CloseHandle(dev);
+    SERVICE_STATUS st = {0};
+    BOOL stopped = svc && ControlService(svc, SERVICE_CONTROL_STOP, &st);
+    typedef struct {
+        USHORT length, max;
+        WCHAR *buffer;
+    } ustr;
+    typedef LONG(NTAPI * nt_driver)(ustr *);
+    nt_driver load = (nt_driver)(void *)proc("ntdll.dll", "NtLoadDriver");
+    nt_driver unload = (nt_driver)(void *)proc("ntdll.dll", "NtUnloadDriver");
+    WCHAR reg[] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\SynthHw";
+    ustr us = {(USHORT)(lstrlenW(reg) * 2), (USHORT)sizeof(reg), reg};
+    LONG ls = load ? load(&us) : -1;
+    HANDLE again = CreateFileA("\\\\.\\SynthHw", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    BOOL reopened = again != INVALID_HANDLE_VALUE;
+    if (reopened)
+        CloseHandle(again);
+    LONG us_ = unload ? unload(&us) : -1;
+    printf("driver start=%d/%lu open=%d global=%d thread=%d/%d/%lu work=%d/%lu stop=%d/%lu ntload=%lx/%d/%lx\n",
+           started, start_err, dev != INVALID_HANDLE_VALUE, global != INVALID_HANDLE_VALUE, t, r[0] >= 3, r[1], k,
+           w[2], stopped, st.dwCurrentState, (unsigned long)ls, reopened, (unsigned long)us_);
+    if (svc) {
+        DeleteService(svc);
+        CloseServiceHandle(svc);
+    }
+    if (scm)
+        CloseServiceHandle(scm);
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "all";
@@ -392,5 +443,7 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
         if (!strcmp(what, "all") || !strcmp(what, parts[i].name))
             parts[i].fn();
+    if (!strcmp(what, "driver")) /* only when named: it needs the 64-bit kernel */
+        driver();
     return 0;
 }

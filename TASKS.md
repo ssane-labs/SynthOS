@@ -933,8 +933,11 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
 - [x] `\\.\PhysicalDriveN` и `\\.\C:` для программ: чтение секторов, SetFilePointer, IOCTL геометрии, длины,
   номера устройства, STORAGE_QUERY_PROPERTY, экстентов тома, сведений о разделе. Запись на «сырой» диск
   запрещена (защита смонтированных файловых систем).
-- [ ] PnP (AddDevice, IRP_MJ_PNP), прерывания (IoConnectInterrupt), DMA‑адаптеры, системные потоки
-  (PsCreateSystemThread), 32‑битные драйверы.
+- [x] Системные потоки драйверов (PsCreateSystemThread/PsTerminateSystemThread, ожидание объекта потока,
+  ZwWaitForSingleObject) и рабочие элементы (IoAllocateWorkItem/IoQueueWorkItem(Ex), ExQueueWorkItem): у потока
+  свой стек, потоки идут по очереди, пока ждут или спят; очередь им дают ожидания ядра и ожидания самого драйвера.
+  Тест: `kdrvhw64` + `synthhw.sys`; тот же драйвер из 32‑битной программы — `wincompat driver`. `\\.\Global\Имя`.
+- [ ] PnP (AddDevice, IRP_MJ_PNP), прерывания (IoConnectInterrupt), DMA‑адаптеры, 32‑битные драйверы.
 
 ## 53. Совместимость программ Windows (продолжение)
 

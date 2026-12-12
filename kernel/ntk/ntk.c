@@ -7,11 +7,14 @@
    with the buffers of the request's method (buffered, direct with an MDL, or neither). Started from the
    service control manager (a service of type kernel driver) or NtLoadDriver; stopped by unloading it.
 
+   A driver's own system threads and work items take turns with each other on stacks of their own (below).
+
    What it is not: the Plug and Play manager, interrupts and DMA for hardware drivers, KMDF (WdfLdr) and the
    display driver model (dxgkrnl): a graphics card's driver from its maker's site needs all of these and the
    card itself; such a driver is refused with a message naming what it imports. Every import with no
    implementation here is bound to a stub that logs its name and returns STATUS_NOT_IMPLEMENTED. */
 #ifdef __x86_64__
+#include <synth/arch_win32.h>
 #include <synth/fmt.h>
 #include <synth/hal.h>
 #include <synth/heap.h>
@@ -302,10 +305,14 @@ static struct ustr *widen(const char *s)
 static const char *link_base(const char *name)
 {
     static const char *const prefixes[] = {
-        "\\DosDevices\\Global\\", "\\DosDevices\\", "\\??\\Global\\", "\\??\\", "\\GLOBAL??\\", "\\\\.\\"};
+        "\\DosDevices\\Global\\", "\\DosDevices\\", "\\??\\Global\\", "\\??\\", "\\GLOBAL??\\", "\\\\.\\", "\\\\?\\"};
     for (size_t i = 0; i < ARRAY_SIZE(prefixes); i++)
-        if (!str_ncasecmp(name, prefixes[i], strlen(prefixes[i])))
-            return name + strlen(prefixes[i]);
+        if (!str_ncasecmp(name, prefixes[i], strlen(prefixes[i]))) {
+            name += strlen(prefixes[i]);
+            if (!str_ncasecmp(name, "Global\\", 7)) /* \\.\Global\Name: hardware tools open their drivers so */
+                name += 7;
+            return name;
+        }
     return name;
 }
 
@@ -1577,6 +1584,67 @@ static MS void KeStallExecutionProcessor(uint32_t us)
         inb(0x80);
 }
 
+/* ---- system threads (PsCreateSystemThread) and work items. SynthOS runs a driver's code on the thread that
+   called it, so a driver's own threads take turns: each has its own stack, runs until it waits, sleeps or ends,
+   and the kernel's waits (ntk_service) and a driver's own waits outside its threads give them their turns. */
+
+#define MAX_THREADS 16
+#define THREAD_STACK (64 * 1024)
+#define THREAD_HANDLE_BASE 0x7d000000u
+#define THREAD_OBJECT 0x600 /* a KTHREAD's size; its dispatcher header is signalled when the thread ends */
+#define NO_WAKE (~0ull)
+
+enum { T_FREE, T_READY, T_WAITING, T_DONE };
+
+struct sys_thread {
+    int state;
+    uint8_t *stack;
+    uint32_t esp;
+    void(MS *fn)(void *);
+    void *ctx;
+    uint8_t *obj; /* the KTHREAD drivers wait for; kept until its driver goes */
+    struct dispatcher_header *wait_on;
+    uint64_t wake_at; /* hal_ticks_ms, or NO_WAKE */
+    NTSTATUS wait_result, exit_status;
+    uint32_t id;
+    uint8_t fpu_area[ARCH_FPU_AREA + 64];
+};
+
+static struct sys_thread threads[MAX_THREADS];
+static struct sys_thread *running; /* the driver thread on the processor now */
+static uint32_t sched_esp;         /* where a driver thread goes back to when it waits */
+static int threads_live;
+static uint8_t sched_fpu[ARCH_FPU_AREA + 64];
+
+static uint8_t *fpu_of(uint8_t *area)
+{
+    return (uint8_t *)(((uintptr_t)area + 63) & ~(uintptr_t)63);
+}
+
+/* gives the processor back to whoever ran the threads; the thread carries on from here when its turn comes */
+static void thread_yield(void)
+{
+    struct sys_thread *t = running;
+    arch_fpu_save(fpu_of(t->fpu_area));
+    arch_switch(&t->esp, sched_esp);
+    arch_fpu_restore(fpu_of(t->fpu_area));
+}
+
+/* a wait inside a driver thread: until h is signalled (h may be NULL) or ms pass (NO_WAKE: no end) */
+static NTSTATUS thread_wait(struct dispatcher_header *h, uint64_t ms)
+{
+    struct sys_thread *t = running;
+    t->wait_on = h;
+    t->wake_at = ms == NO_WAKE ? NO_WAKE : hal_ticks_ms() + ms;
+    t->wait_result = STATUS_SUCCESS;
+    t->state = T_WAITING;
+    thread_yield();
+    return t->wait_result;
+}
+
+static bool take(struct dispatcher_header *h);
+static void run_threads(void);
+
 static MS NTSTATUS KeDelayExecutionThread(int8_t mode, uint8_t alertable, const int64_t *interval)
 {
     (void)mode, (void)alertable;
@@ -1586,7 +1654,15 @@ static MS NTSTATUS KeDelayExecutionThread(int8_t mode, uint8_t alertable, const 
         uint64_t now = (time_now_ms() + 11644473600000ull) * 10000ull;
         ms = (uint64_t)t > now ? ((uint64_t)t - now) / 10000u : 0;
     }
-    hal_sleep_ms((uint32_t)MIN(ms, 60000u));
+    if (running) /* a driver thread lets the others run meanwhile */
+        return thread_wait(NULL, ms);
+    uint64_t end = hal_ticks_ms() + MIN(ms, 60000u);
+    while (threads_live && hal_ticks_ms() < end) { /* so do the driver's other calls, for its threads */
+        run_threads();
+        hal_sleep_ms(1);
+    }
+    if (hal_ticks_ms() < end)
+        hal_sleep_ms((uint32_t)(end - hal_ticks_ms()));
     return STATUS_SUCCESS;
 }
 
@@ -1675,14 +1751,28 @@ static MS NTSTATUS KeWaitForSingleObject(void *obj, int reason, int8_t mode, uin
     uint64_t start = hal_ticks_ms(), limit = ~0ull;
     if (timeout)
         limit = *timeout < 0 ? (uint64_t)(-*timeout) / 10000u : 0;
+    if (running) { /* a driver thread waits in turn with the others */
+        if (take(h))
+            return STATUS_SUCCESS;
+        if (!limit)
+            return STATUS_TIMEOUT;
+        return thread_wait(h, limit == ~0ull ? NO_WAKE : limit);
+    }
     for (;;) {
         if (take(h))
             return STATUS_SUCCESS;
         if (hal_ticks_ms() - start >= limit)
             return STATUS_TIMEOUT;
-        if (timers_set && h->type >= 8 && h->type <= 9) { /* a timer: it fires while the driver waits */
+        if ((timers_set && h->type >= 8 && h->type <= 9) || threads_live) { /* a timer or a driver thread */
             ntk_service();
-            continue;
+            if (take(h))
+                return STATUS_SUCCESS;
+            if (threads_live && hal_ticks_ms() - start <= 60000) {
+                hal_sleep_ms(1);
+                continue;
+            }
+            if (!threads_live)
+                continue;
         }
         if (hal_ticks_ms() - start > 10000) { /* nothing else can set it while this thread waits */
             klog("ntk: a driver waits for an object nobody signals; giving up");
@@ -1739,7 +1829,7 @@ static MS uint8_t KfRaiseIrql(uint8_t irql)
 
 static MS void *KeGetCurrentThread(void)
 {
-    return fake_thread;
+    return running ? running->obj : fake_thread;
 }
 
 static MS void *IoGetCurrentProcess(void)
@@ -1749,12 +1839,26 @@ static MS void *IoGetCurrentProcess(void)
 
 static MS uint64_t PsGetCurrentProcessId(void)
 {
-    return caller_pid;
+    return running ? 4 : caller_pid; /* driver threads belong to the System process */
 }
 
 static MS uint64_t PsGetCurrentThreadId(void)
 {
-    return caller_tid;
+    return running ? running->id : caller_tid;
+}
+
+static struct sys_thread *thread_of_object(const void *obj)
+{
+    for (int i = 0; i < MAX_THREADS; i++)
+        if (threads[i].obj && threads[i].obj == obj)
+            return &threads[i];
+    return NULL;
+}
+
+static MS uint64_t PsGetThreadId(void *thread)
+{
+    struct sys_thread *t = thread_of_object(thread);
+    return t ? t->id : caller_tid;
 }
 
 static MS uint64_t PsGetProcessId(void *p)
@@ -1929,7 +2033,7 @@ static int run_dpc(struct kdpc *d)
 void ntk_service(void)
 {
     static bool busy;
-    if (!timers_set || busy)
+    if ((!timers_set && !threads_live) || busy || running)
         return;
     busy = true;
     uint64_t now = hal_ticks_ms();
@@ -1950,6 +2054,7 @@ void ntk_service(void)
         if (dpc && dpc->routine)
             DRIVER_CALL(run_dpc(dpc));
     }
+    run_threads();
     busy = false;
 }
 
@@ -1966,12 +2071,301 @@ static void timers_drop(const uint8_t *image, uint32_t size)
     }
 }
 
-static MS NTSTATUS PsCreateSystemThread(void **h, uint32_t access, void *attr, void *process, void *cid,
-                                        void *fn, void *ctx)
+static void thread_entry(void)
 {
-    (void)h, (void)access, (void)attr, (void)process, (void)cid, (void)fn, (void)ctx;
-    klog("ntk: a driver wants a system thread of its own; not supported");
-    return STATUS_INSUFFICIENT_RESOURCES;
+    struct sys_thread *t = running;
+    arch_fpu_restore(fpu_of(t->fpu_area));
+    t->fn(t->ctx);
+    t->exit_status = STATUS_SUCCESS;
+    t->state = T_DONE;
+    uint32_t dead;
+    arch_switch(&dead, sched_esp);
+    for (;;)
+        ;
+}
+
+/* the stack arch_switch starts a thread from: the flags, six saved registers, then thread_entry */
+static uint32_t thread_frame(uint8_t *top)
+{
+    uint64_t *sp = (uint64_t *)(((uintptr_t)top - 64) & ~(uintptr_t)15);
+    *--sp = 0;
+    *--sp = (uint64_t)(uintptr_t)thread_entry;
+    for (int i = 0; i < 6; i++)
+        *--sp = 0;
+    *--sp = 0x202;
+    return (uint32_t)(uintptr_t)sp;
+}
+
+/* a thread is the driver's while its code is in the driver's image */
+static bool thread_in(const struct sys_thread *t, const uint8_t *image, uint32_t size)
+{
+    uintptr_t f = (uintptr_t)t->fn;
+    return f >= (uintptr_t)image && f < (uintptr_t)image + size;
+}
+
+static NTSTATUS thread_start(void(MS *fn)(void *), void *ctx, void **handle, void **object)
+{
+    struct sys_thread *t = NULL;
+    for (int i = 0; i < MAX_THREADS && !t; i++)
+        if (threads[i].state == T_FREE && !threads[i].obj)
+            t = &threads[i];
+    for (int i = 0; i < MAX_THREADS && !t; i++) /* the object of a thread that ended long ago */
+        if (threads[i].state == T_FREE && !threads[i].stack)
+            t = &threads[i];
+    if (!t) {
+        klog("ntk: more than %d driver threads", MAX_THREADS);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    uint8_t *obj = t->obj ? t->obj : kzalloc(THREAD_OBJECT);
+    uint8_t *stack = kmalloc_pages(THREAD_STACK);
+    if (!obj || !stack) {
+        if (!t->obj)
+            kfree(obj);
+        if (stack)
+            kfree_pages(stack);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    memset(obj, 0, THREAD_OBJECT);
+    struct dispatcher_header *h = (struct dispatcher_header *)obj;
+    h->type = 6; /* ThreadObject */
+    h->size = 0x40; /* in longwords, as far as a byte holds */
+    h->list[0] = h->list[1] = &h->list[0];
+    uint64_t process = (uint64_t)(uintptr_t)fake_process;
+    memcpy(obj + 0xb8, &process, 8);
+    memcpy(obj + 0x220, &process, 8);
+    int index = (int)(t - threads);
+    static uint32_t next_id = 0x1000;
+    *t = (struct sys_thread){.state = T_READY, .stack = stack, .fn = fn, .ctx = ctx, .obj = obj,
+                             .wake_at = NO_WAKE, .id = next_id};
+    next_id += 4;
+    arch_fpu_save(fpu_of(t->fpu_area));
+    t->esp = thread_frame(stack + THREAD_STACK);
+    threads_live++;
+    if (handle)
+        *handle = (void *)(uintptr_t)(THREAD_HANDLE_BASE + (uint32_t)index * 4);
+    if (object)
+        *object = obj;
+    return STATUS_SUCCESS;
+}
+
+static struct sys_thread *thread_of_handle(void *h)
+{
+    uintptr_t v = (uintptr_t)h;
+    if (v < THREAD_HANDLE_BASE || v >= THREAD_HANDLE_BASE + MAX_THREADS * 4 || (v & 3))
+        return NULL;
+    struct sys_thread *t = &threads[(v - THREAD_HANDLE_BASE) / 4];
+    return t->obj ? t : NULL;
+}
+
+/* gives each driver thread that can run its turn, until all of them wait or end */
+static void run_threads(void)
+{
+    static bool busy;
+    if (!threads_live || running || busy || hal_in_interrupt())
+        return;
+    busy = true;
+    world_init();
+    for (int pass = 0; pass < 4; pass++) {
+        bool ran = false;
+        for (int i = 0; i < MAX_THREADS; i++) {
+            struct sys_thread *t = &threads[i];
+            if (t->state == T_WAITING) {
+                if (t->wait_on && take(t->wait_on)) {
+                    t->wait_result = STATUS_SUCCESS;
+                    t->state = T_READY;
+                } else if (t->wake_at != NO_WAKE && hal_ticks_ms() >= t->wake_at) {
+                    t->wait_result = t->wait_on ? STATUS_TIMEOUT : STATUS_SUCCESS;
+                    t->state = T_READY;
+                }
+            }
+            if (t->state != T_READY)
+                continue;
+            ran = true;
+            t->wait_on = NULL;
+            arch_fpu_save(fpu_of(sched_fpu));
+            uint64_t gs = rdmsr_(0xc0000101u);
+            wrmsr_(0xc0000101u, (uint64_t)(uintptr_t)fake_pcr);
+            uint64_t me = (uint64_t)(uintptr_t)t->obj, base = (uint64_t)(uintptr_t)fake_thread;
+            memcpy(fake_pcr + 0x188, &me, 8); /* KPRCB.CurrentThread */
+            running = t;
+            arch_switch(&sched_esp, t->esp);
+            running = NULL;
+            memcpy(fake_pcr + 0x188, &base, 8);
+            wrmsr_(0xc0000101u, gs);
+            arch_fpu_restore(fpu_of(sched_fpu));
+            if (t->state == T_DONE) {
+                ((struct dispatcher_header *)t->obj)->signal = 1;
+                kfree_pages(t->stack);
+                t->stack = NULL;
+                t->state = T_FREE;
+                threads_live--;
+            }
+        }
+        if (!ran)
+            break;
+    }
+    busy = false;
+}
+
+static MS NTSTATUS PsCreateSystemThread(void **h, uint32_t access, void *attr, void *process, void *cid,
+                                        void(MS *fn)(void *), void *ctx)
+{
+    (void)access, (void)attr, (void)process;
+    if (!fn)
+        return STATUS_INVALID_PARAMETER;
+    NTSTATUS st = thread_start(fn, ctx, h, NULL);
+    if (st == STATUS_SUCCESS && cid) { /* CLIENT_ID: the System process and the thread's id */
+        struct sys_thread *t = thread_of_handle(*h);
+        uint64_t ids[2] = {4, t ? t->id : 0};
+        memcpy(cid, ids, sizeof(ids));
+    }
+    return st;
+}
+
+static MS NTSTATUS PsTerminateSystemThread(NTSTATUS status)
+{
+    if (!running)
+        return STATUS_INVALID_PARAMETER; /* only a driver's own thread can end itself */
+    running->exit_status = status;
+    running->state = T_DONE;
+    uint32_t dead;
+    arch_switch(&dead, sched_esp);
+    for (;;)
+        ;
+}
+
+static MS NTSTATUS KeWaitForSingleObject(void *obj, int reason, int8_t mode, uint8_t alertable,
+                                         const int64_t *timeout);
+
+/* ZwWaitForSingleObject on the handle PsCreateSystemThread gave: waits for the thread to end */
+static MS NTSTATUS ZwWaitForSingleObject(void *h, uint8_t alertable, const int64_t *timeout)
+{
+    struct sys_thread *t = thread_of_handle(h);
+    if (!t)
+        return STATUS_INVALID_HANDLE;
+    return KeWaitForSingleObject(t->obj, 0, 0, alertable, timeout);
+}
+
+static MS NTSTATUS ZwYieldExecution(void)
+{
+    if (running)
+        thread_wait(NULL, 0);
+    else
+        run_threads();
+    return STATUS_SUCCESS;
+}
+
+static MS int32_t KeSetPriorityThread(void *thread, int32_t priority)
+{
+    (void)thread, (void)priority;
+    return 8;
+}
+
+static MS uint8_t PsIsSystemThread(void *thread)
+{
+    return thread_of_object(thread) != NULL;
+}
+
+/* work items run on a thread of their own, the way a system worker thread runs them */
+struct work_call {
+    int kind; /* 0 IoQueueWorkItem, 1 IoQueueWorkItemEx, 2 ExQueueWorkItem */
+    void *routine, *dev, *ctx, *item;
+};
+
+static MS void work_thread(void *arg)
+{
+    struct work_call w = *(struct work_call *)arg;
+    kfree(arg);
+    if (w.kind == 0)
+        ((void(MS *)(void *, void *))w.routine)(w.dev, w.ctx);
+    else if (w.kind == 1)
+        ((void(MS *)(void *, void *, void *))w.routine)(w.dev, w.ctx, w.item);
+    else
+        ((void(MS *)(void *))w.routine)(w.ctx);
+}
+
+static void work_queue(int kind, void *routine, void *dev, void *ctx, void *item)
+{
+    struct work_call *w = kzalloc(sizeof(*w));
+    if (!w || !routine) {
+        kfree(w);
+        return;
+    }
+    *w = (struct work_call){kind, routine, dev, ctx, item};
+    if (thread_start(work_thread, w, NULL, NULL) != STATUS_SUCCESS)
+        kfree(w);
+}
+
+struct io_work { /* what IoAllocateWorkItem returns: opaque to the driver */
+    void *dev;
+};
+
+static MS void *IoAllocateWorkItem(void *dev)
+{
+    struct io_work *w = kzalloc(sizeof(*w));
+    if (w)
+        w->dev = dev;
+    return w;
+}
+
+static MS void IoFreeWorkItem(void *item)
+{
+    kfree(item);
+}
+
+static MS void IoQueueWorkItem(struct io_work *item, void *routine, int queue, void *ctx)
+{
+    (void)queue;
+    if (item)
+        work_queue(0, routine, item->dev, ctx, item);
+}
+
+static MS void IoQueueWorkItemEx(struct io_work *item, void *routine, int queue, void *ctx)
+{
+    (void)queue;
+    if (item)
+        work_queue(1, routine, item->dev, ctx, item);
+}
+
+static MS uint32_t IoSizeofWorkItem(void)
+{
+    return sizeof(struct io_work);
+}
+
+static MS void IoInitializeWorkItem(void *dev, struct io_work *item)
+{
+    if (item)
+        item->dev = dev;
+}
+
+struct work_queue_item { /* WORK_QUEUE_ITEM */
+    void *list[2];
+    void *routine;
+    void *parameter;
+};
+
+static MS void ExQueueWorkItem(struct work_queue_item *item, int queue)
+{
+    (void)queue;
+    if (item)
+        work_queue(2, item->routine, NULL, item->parameter, item);
+}
+
+/* a driver going away takes its threads with it; one still running at that point is stopped where it waits */
+static void threads_drop(const uint8_t *image, uint32_t size)
+{
+    for (int i = 0; i < MAX_THREADS; i++) {
+        struct sys_thread *t = &threads[i];
+        if (!t->obj || !thread_in(t, image, size))
+            continue;
+        if (t->state != T_FREE) {
+            klog("ntk: a driver thread was still running when its driver unloaded; stopped");
+            kfree_pages(t->stack);
+            threads_live--;
+        }
+        kfree(t->obj);
+        memset(t, 0, sizeof(*t));
+    }
 }
 
 /* PCI configuration space (HAL) */
@@ -2054,10 +2448,14 @@ static MS void WRITE_PORT_ULONG(uintptr_t p, uint32_t v)
 static MS NTSTATUS ObReferenceObjectByHandle(void *h, uint32_t access, void *type, int8_t mode, void **obj,
                                              void *info)
 {
-    (void)h, (void)access, (void)type, (void)mode, (void)info;
+    (void)access, (void)type, (void)mode, (void)info;
+    struct sys_thread *t = thread_of_handle(h);
+    void *o = t ? t->obj : NULL;
+    if ((intptr_t)h == -2) /* NtCurrentThread() */
+        o = KeGetCurrentThread();
     if (obj)
-        *obj = NULL;
-    return STATUS_INVALID_HANDLE;
+        *obj = o;
+    return o ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
 }
 
 static MS intptr_t ObfReferenceObject(void *o)
@@ -2164,12 +2562,6 @@ static MS NTSTATUS IoGetDeviceObjectPointer(const struct ustr *name, uint32_t ac
 {
     (void)name, (void)access, (void)file, (void)dev;
     return STATUS_OBJECT_NAME_NOT_FOUND;
-}
-
-static MS void *IoAllocateWorkItem(void *dev)
-{
-    (void)dev;
-    return NULL;
 }
 
 static MS uint32_t __C_specific_handler(void *record, void *frame, void *context, void *dispatch)
@@ -2382,8 +2774,7 @@ static const struct ntk_export ntk_exports[] = {
     E(PsGetCurrentProcessId),
     E(PsGetCurrentThreadId),
     E(PsGetProcessId),
-    A("PsGetThreadId", PsGetCurrentThreadId),
-    A("PsIsSystemThread", no),
+    E(PsGetThreadId),
     E(ExGetPreviousMode),
     A("KeGetPreviousMode", ExGetPreviousMode),
     E(KeQueryActiveProcessorCount),
@@ -2413,7 +2804,13 @@ static const struct ntk_export ntk_exports[] = {
     E(KeCancelTimer),
     E(KeReadStateTimer),
     E(PsCreateSystemThread),
-    A("PsTerminateSystemThread", status_ok),
+    E(PsTerminateSystemThread),
+    E(KeSetPriorityThread),
+    E(ZwWaitForSingleObject),
+    A("NtWaitForSingleObject", ZwWaitForSingleObject),
+    E(ZwYieldExecution),
+    A("KeSetBasePriorityThread", KeSetPriorityThread),
+    E(PsIsSystemThread),
     E(HalGetBusDataByOffset),
     E(HalSetBusDataByOffset),
     E(HalGetBusData),
@@ -2439,7 +2836,13 @@ static const struct ntk_export ntk_exports[] = {
     E(IoIs32bitProcess),
     E(IoGetDeviceObjectPointer),
     E(IoAllocateWorkItem),
-    A("IoFreeWorkItem", nothing),
+    E(IoFreeWorkItem),
+    E(IoQueueWorkItem),
+    E(IoQueueWorkItemEx),
+    E(IoSizeofWorkItem),
+    E(IoInitializeWorkItem),
+    A("IoUninitializeWorkItem", nothing),
+    E(ExQueueWorkItem),
     A("IoRegisterShutdownNotification", status_ok),
     A("IoUnregisterShutdownNotification", nothing),
     A("IoWMIRegistrationControl", status_ok),
@@ -2651,6 +3054,7 @@ int ntk_unload(const char *service)
         while (d->obj->device)
             IoDeleteDevice(d->obj->device);
         timers_drop(d->image, d->size);
+        threads_drop(d->image, d->size);
         kfree(d->obj);
         kfree_pages(d->image);
         d->used = false;

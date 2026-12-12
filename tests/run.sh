@@ -1646,6 +1646,20 @@ grep "kdrv missing" /tmp/kdrv.txt
 kdrv missing 0 err 2
 grep "kdrv ntload" /tmp/kdrv.txt
 kdrv ntload 0 open 1 unload 0
+kdrvhw64 > /tmp/hwdrv.txt; grep "hwdrv start" /tmp/hwdrv.txt
+hwdrv start 1 err 0
+grep "hwdrv thread" /tmp/hwdrv.txt
+hwdrv thread 1 ticks 1 system 3 stopped 0 object 1
+grep "hwdrv handshake" /tmp/hwdrv.txt
+hwdrv handshake 1 pong 0 ended 0 ids 1 create 0
+grep "hwdrv again" /tmp/hwdrv.txt
+hwdrv again 1 pong 0 ended 0
+grep "hwdrv work" /tmp/hwdrv.txt
+hwdrv work 1 io 0 ex 0 value 37 item 1
+grep "hwdrv stop" /tmp/hwdrv.txt
+hwdrv stop 1 state 1 thread end 0
+wincompat driver
+driver start=1/0 open=1 global=1 thread=1/1/3 work=1/37 stop=1/1 ntload=0/1/0
 EOF
     cat >> "$work/cases" <<'EOF'
 ls /mnt/hdcp1; cat /mnt/hdcp1/README.txt
@@ -2020,12 +2034,12 @@ left-0-0
 EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
         "$work/cases" | sed -e 's|^1  /tmp/auto.txt$|  /tmp/auto.txt|' > "$work/cases.native" &&
         mv "$work/cases.native" "$work/cases"
 elif [ "$NO_WIN64" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
         "$work/cases" > "$work/cases.native" && mv "$work/cases.native" "$work/cases"
 fi
 
