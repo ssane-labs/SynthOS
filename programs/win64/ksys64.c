@@ -139,10 +139,11 @@ static void other_tests(HANDLE h)
     printf("ksys seh %d read %lu fault %lu filter %lu continue %lu finally %lu raise %lu probe %lu %lu %lu copy %lu %lu"
            " unwind %lu\n", ok, e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8], e[9], e[10], e[11]);
 
-    ULONG x[11] = {0};
+    ULONG x[12] = {0};
     ok = DeviceIoControl(h, IOCTL_EXTRA, NULL, 0, x, sizeof(x), &n, NULL);
     printf("ksys extra %d bitmap %lu avl %lu generic %lu strings %lu rundown %lu event %lu names %lu threads %lu"
-           " copy %lu cpus %lu apc %lu\n", ok, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10]);
+           " copy %lu cpus %lu apc %lu csq %lu\n", ok, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10],
+           x[11]);
 }
 
 int main(int argc, char **argv)

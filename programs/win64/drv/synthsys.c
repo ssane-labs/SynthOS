@@ -5,7 +5,7 @@
    program's memory and memory in the calling program, and structured exceptions (__try / __except / __finally,
    written out in assembly since this compiler has no __try), and the helpers many vendor drivers import: bitmaps,
    AVL and generic tables, string matching, rundown protection, events by handle, objects by name, symbolic links,
-   thread lookups, MmCopyMemory and APCs. Each check is one value of an answer; ksys64.exe prints
+   thread lookups, MmCopyMemory, APCs and cancel-safe IRP queues. Each check is one value of an answer; ksys64.exe prints
    them. */
 #include <ntifs.h>
 
@@ -641,7 +641,7 @@ static void check_seh(PULONG r)
 
 /* ---- kernel helpers vendor drivers import */
 
-#define EXTRA_COUNT 11
+#define EXTRA_COUNT 12
 static PDRIVER_OBJECT self_driver;
 
 typedef NTSTATUS(NTAPI *copy_fn)(PVOID to, ULONG64 from, SIZE_T n, ULONG flags, PSIZE_T done);
@@ -878,6 +878,70 @@ static ULONG check_apc(void)
     return KeInsertQueueApc(apc, (PVOID)9, NULL, 0) && apc_runs == 2;
 }
 
+static LIST_ENTRY csq_list;
+static ULONG csq_cancelled;
+
+static VOID NTAPI q_insert(PIO_CSQ q, PIRP irp)
+{
+    UNREFERENCED_PARAMETER(q);
+    InsertTailList(&csq_list, &irp->Tail.Overlay.ListEntry);
+}
+
+static VOID NTAPI q_remove(PIO_CSQ q, PIRP irp)
+{
+    UNREFERENCED_PARAMETER(q);
+    RemoveEntryList(&irp->Tail.Overlay.ListEntry);
+}
+
+static PIRP NTAPI q_peek(PIO_CSQ q, PIRP irp, PVOID ctx)
+{
+    UNREFERENCED_PARAMETER(q);
+    UNREFERENCED_PARAMETER(ctx);
+    PLIST_ENTRY next = irp ? irp->Tail.Overlay.ListEntry.Flink : csq_list.Flink;
+    return next == &csq_list ? NULL : CONTAINING_RECORD(next, IRP, Tail.Overlay.ListEntry);
+}
+
+static VOID NTAPI q_acquire(PIO_CSQ q, PKIRQL irql)
+{
+    UNREFERENCED_PARAMETER(q);
+    *irql = 0;
+}
+
+static VOID NTAPI q_release(PIO_CSQ q, KIRQL irql)
+{
+    UNREFERENCED_PARAMETER(q);
+    UNREFERENCED_PARAMETER(irql);
+}
+
+static VOID NTAPI q_complete(PIO_CSQ q, PIRP irp)
+{
+    UNREFERENCED_PARAMETER(q);
+    UNREFERENCED_PARAMETER(irp);
+    csq_cancelled++;
+}
+
+static ULONG check_csq(void)
+{
+    IO_CSQ q;
+    IO_CSQ_IRP_CONTEXT ctx;
+    InitializeListHead(&csq_list);
+    PIRP a = IoAllocateIrp(1, FALSE), b = IoAllocateIrp(1, FALSE);
+    if (!a || !b)
+        return 0;
+    IoSetNextIrpStackLocation(a);
+    IoSetNextIrpStackLocation(b);
+    ULONG ok = NT_SUCCESS(IoCsqInitialize(&q, q_insert, q_remove, q_peek, q_acquire, q_release, q_complete));
+    IoCsqInsertIrp(&q, a, NULL);
+    IoCsqInsertIrp(&q, b, &ctx);
+    ok = ok && IoCsqRemoveNextIrp(&q, NULL) == a && a->CancelRoutine == NULL;
+    ok = ok && IoCsqRemoveIrp(&q, &ctx) == b && IoCsqRemoveIrp(&q, &ctx) == NULL && IsListEmpty(&csq_list);
+    IoCsqInsertIrp(&q, a, NULL);
+    ok = ok && IoCancelIrp(a) && csq_cancelled == 1 && IsListEmpty(&csq_list) && !IoCsqRemoveNextIrp(&q, NULL);
+    IoFreeIrp(a);
+    IoFreeIrp(b);
+    return ok;
+}
+
 static void check_extra(PULONG r)
 {
     r[0] = check_bitmap();
@@ -891,6 +955,7 @@ static void check_extra(PULONG r)
     r[8] = check_copy();
     r[9] = check_cpus();
     r[10] = check_apc();
+    r[11] = check_csq();
 }
 
 static NTSTATUS dispatch(PDEVICE_OBJECT dev, PIRP irp)

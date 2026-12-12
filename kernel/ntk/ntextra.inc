@@ -1,5 +1,5 @@
 /* More of what vendor drivers import from ntoskrnl: bitmaps, generic and AVL tables, string helpers and
-   wildcard matching, rundown protection and guarded mutexes, events by handle, object lookup by name, thread
+   wildcard matching, rundown protection and guarded mutexes, cancel-safe IRP queues, events by handle, object lookup by name, thread
    queries, symbolic links, physical memory copies, and the data exports a few drivers read. Before this, each of
    these resolved to a stub that only logged its name and returned STATUS_NOT_IMPLEMENTED, which for a call
    returning nothing left the driver using a structure nobody had set up. */
@@ -1238,6 +1238,152 @@ static MS uint16_t RtlCaptureStackBackTrace(uint32_t skip, uint32_t count, void 
     return 1;
 }
 
+/* ---- cancel-safe IRP queues (IoCsq*): the driver keeps the queue and its lock; these calls set and clear the
+   cancel routine around it, the way Windows's csq.c does. IO_CSQ: Type, then the six routines. */
+
+#define IO_TYPE_CSQ_IRP_CONTEXT 1
+#define IO_TYPE_CSQ 2
+#define IO_TYPE_CSQ_EX 3
+
+struct io_csq {
+    uint32_t type, pad;
+    void *insert, *remove, *peek, *acquire, *release, *complete, *reserve;
+};
+
+struct csq_ctx { /* IO_CSQ_IRP_CONTEXT */
+    uint32_t type, pad;
+    struct irp *irp;
+    struct io_csq *csq;
+};
+
+typedef void(MS *csq_insert_fn)(struct io_csq *, struct irp *);
+typedef NTSTATUS(MS *csq_insert_ex_fn)(struct io_csq *, struct irp *, void *);
+typedef void(MS *csq_irp_fn)(struct io_csq *, struct irp *);
+typedef struct irp *(MS *csq_peek_fn)(struct io_csq *, struct irp *, void *);
+typedef void(MS *csq_acquire_fn)(struct io_csq *, uint8_t *);
+typedef void(MS *csq_release_fn)(struct io_csq *, uint8_t);
+
+static struct io_csq *csq_of(struct irp *irp, struct csq_ctx **ctx)
+{
+    void *p = irp->driver_context[3];
+    *ctx = NULL;
+    if (p && *(uint32_t *)p == IO_TYPE_CSQ_IRP_CONTEXT) {
+        *ctx = p;
+        return (*ctx)->csq;
+    }
+    return p;
+}
+
+static void csq_unlink(struct irp *irp, struct csq_ctx *ctx)
+{
+    if (ctx)
+        ctx->irp = NULL;
+    irp->driver_context[3] = NULL;
+}
+
+static MS void csq_cancel(struct dev_obj *dev, struct irp *irp)
+{
+    (void)dev;
+    struct csq_ctx *ctx;
+    struct io_csq *csq = csq_of(irp, &ctx);
+    if (!csq)
+        return;
+    uint8_t irql = 0;
+    ((csq_acquire_fn)csq->acquire)(csq, &irql);
+    ((csq_irp_fn)csq->remove)(csq, irp);
+    csq_unlink(irp, ctx);
+    ((csq_release_fn)csq->release)(csq, irql);
+    ((csq_irp_fn)csq->complete)(csq, irp);
+}
+
+static MS NTSTATUS IoCsqInitialize(struct io_csq *csq, void *insert, void *remove, void *peek, void *acquire,
+                                   void *release, void *complete)
+{
+    *csq = (struct io_csq){IO_TYPE_CSQ, 0, insert, remove, peek, acquire, release, complete, NULL};
+    return STATUS_SUCCESS;
+}
+
+static MS NTSTATUS IoCsqInitializeEx(struct io_csq *csq, void *insert, void *remove, void *peek, void *acquire,
+                                     void *release, void *complete)
+{
+    IoCsqInitialize(csq, insert, remove, peek, acquire, release, complete);
+    csq->type = IO_TYPE_CSQ_EX;
+    return STATUS_SUCCESS;
+}
+
+static MS NTSTATUS IoCsqInsertIrpEx(struct io_csq *csq, struct irp *irp, struct csq_ctx *ctx, void *insert_ctx)
+{
+    uint8_t irql = 0;
+    if (ctx)
+        *ctx = (struct csq_ctx){IO_TYPE_CSQ_IRP_CONTEXT, 0, irp, csq};
+    irp->driver_context[3] = ctx ? (void *)ctx : (void *)csq;
+    ((csq_acquire_fn)csq->acquire)(csq, &irql);
+    if (csq->type == IO_TYPE_CSQ_EX) {
+        NTSTATUS s = ((csq_insert_ex_fn)csq->insert)(csq, irp, insert_ctx);
+        if (s) {
+            csq_unlink(irp, ctx);
+            ((csq_release_fn)csq->release)(csq, irql);
+            return s;
+        }
+    } else {
+        ((csq_insert_fn)csq->insert)(csq, irp);
+    }
+    irp->cancel_routine = (void *)csq_cancel;
+    if (irp->current_location <= irp->stack_count)
+        irp->current_stack->control |= SL_PENDING_RETURNED; /* IoMarkIrpPending */
+    if (irp->cancel) { /* cancelled before the routine was set: it is not called, so take it back now */
+        irp->cancel_routine = NULL;
+        ((csq_irp_fn)csq->remove)(csq, irp);
+        csq_unlink(irp, ctx);
+        ((csq_release_fn)csq->release)(csq, irql);
+        ((csq_irp_fn)csq->complete)(csq, irp);
+        return STATUS_PENDING;
+    }
+    ((csq_release_fn)csq->release)(csq, irql);
+    return STATUS_PENDING;
+}
+
+static MS void IoCsqInsertIrp(struct io_csq *csq, struct irp *irp, struct csq_ctx *ctx)
+{
+    IoCsqInsertIrpEx(csq, irp, ctx, NULL);
+}
+
+/* takes the IRP off the queue unless its cancel routine has already been taken, which means it is being
+   cancelled and the cancel routine finishes it */
+static bool csq_claim(struct io_csq *csq, struct irp *irp)
+{
+    if (!irp->cancel_routine)
+        return false;
+    irp->cancel_routine = NULL;
+    ((csq_irp_fn)csq->remove)(csq, irp);
+    struct csq_ctx *ctx;
+    csq_of(irp, &ctx);
+    csq_unlink(irp, ctx);
+    return true;
+}
+
+static MS struct irp *IoCsqRemoveNextIrp(struct io_csq *csq, void *peek_ctx)
+{
+    uint8_t irql = 0;
+    ((csq_acquire_fn)csq->acquire)(csq, &irql);
+    struct irp *irp = ((csq_peek_fn)csq->peek)(csq, NULL, peek_ctx);
+    while (irp && !csq_claim(csq, irp))
+        irp = ((csq_peek_fn)csq->peek)(csq, irp, peek_ctx);
+    ((csq_release_fn)csq->release)(csq, irql);
+    return irp;
+}
+
+static MS struct irp *IoCsqRemoveIrp(struct io_csq *csq, struct csq_ctx *ctx)
+{
+    uint8_t irql = 0;
+    ((csq_acquire_fn)csq->acquire)(csq, &irql);
+    struct irp *irp = ctx->irp;
+    if (irp && !csq_claim(csq, irp))
+        irp = NULL;
+    ((csq_release_fn)csq->release)(csq, irql);
+    return irp;
+}
+
 /* ---- data exports */
 
 static void *v_bad_pointer = (void *)0xfffffffffffffff0ull;
@@ -1299,4 +1445,5 @@ static void extra_init(void)
     E(MmCopyMemory), E(MmProtectMdlSystemAddress), E(RtlCaptureStackBackTrace),                                    \
     A("RtlWalkFrameChain", status_ok), A("MmBadPointer", &v_bad_pointer),                                         \
     A("NlsMbCodePageTag", &v_nls_mb_code_page_tag), A("CmKeyObjectType", &v_key_type_ptr),                        \
-    A("SeTokenObjectType", &v_token_type_ptr), A("HalDispatchTable", v_hal_dispatch)
+    A("SeTokenObjectType", &v_token_type_ptr), A("HalDispatchTable", v_hal_dispatch), E(IoCsqInitialize),              \
+    E(IoCsqInitializeEx), E(IoCsqInsertIrp), E(IoCsqInsertIrpEx), E(IoCsqRemoveNextIrp), E(IoCsqRemoveIrp)
