@@ -24,6 +24,8 @@
 #include <synth/time.h>
 #include <synth/vfs.h>
 #include <synth/vmm.h>
+#include <synth/winpath.h>
+#include <synth/error.h>
 
 #include "../../arch/x86/io.h"
 #include "../win32/pe_parse.h"
@@ -1879,12 +1881,6 @@ static MS uint64_t PsGetThreadId(void *thread)
     return t ? t->id : caller_tid;
 }
 
-static MS uint64_t PsGetProcessId(void *p)
-{
-    (void)p;
-    return caller_pid;
-}
-
 static MS int8_t ExGetPreviousMode(void)
 {
     return 1; /* UserMode: the request came from a program */
@@ -2777,6 +2773,8 @@ static MS NTSTATUS ObReferenceObjectByHandle(void *h, uint32_t access, void *typ
     void *o = t ? t->obj : NULL;
     if ((intptr_t)h == -2) /* NtCurrentThread() */
         o = KeGetCurrentThread();
+    if ((intptr_t)h == -1) /* NtCurrentProcess() */
+        o = IoGetCurrentProcess();
     if (!o)
         o = object_of_handle(h);
     if (obj)
@@ -4010,6 +4008,7 @@ struct ntk_export {
     void *fn;
 };
 #include "ntmore.inc"
+#include "ntproc.inc"
 
 #define E(n)                                                                                                 \
     {                                                                                                        \
@@ -4106,8 +4105,6 @@ static const struct ntk_export ntk_exports[] = {
     E(ZwDeleteValueKey),
     E(ZwEnumerateKey),
     E(ZwEnumerateValueKey),
-    A("ZwOpenFile", registry_none),
-    A("ZwCreateFile", registry_none),
     E(ZwClose),
     A("ZwFlushKey", status_ok),
     A("IoOpenDeviceRegistryKey", registry_none),
@@ -4197,7 +4194,6 @@ static const struct ntk_export ntk_exports[] = {
     A("PsGetCurrentProcess", IoGetCurrentProcess),
     E(PsGetCurrentProcessId),
     E(PsGetCurrentThreadId),
-    E(PsGetProcessId),
     E(PsGetThreadId),
     E(ExGetPreviousMode),
     A("KeGetPreviousMode", ExGetPreviousMode),
@@ -4344,7 +4340,7 @@ static const struct ntk_export ntk_exports[] = {
     A("IoDeviceObjectType", &v_type_ptr),
     A("IoDriverObjectType", &v_type_ptr),
     A("SeExports", &v_se_exports_ptr),
-    NTMORE_EXPORTS,
+    NTMORE_EXPORTS, NTPROC_EXPORTS,
 };
 
 static void *pe_export_unused __attribute__((used)) =
@@ -4403,6 +4399,7 @@ int ntk_load(const char *service, const char *path)
 {
     v_processors = (uint8_t)MIN(hal_cpu_count(), 255);
     more_init(ntk_exports, ARRAY_SIZE(ntk_exports));
+    procs_init();
     for (int i = 0; i < MAX_DRIVERS; i++)
         if (drivers[i].used && !str_casecmp(drivers[i].name, service))
             return STATUS_IMAGE_ALREADY_LOADED;

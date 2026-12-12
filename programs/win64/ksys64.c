@@ -1,5 +1,6 @@
 /* Loads synthsys.sys, prints what its DriverEntry found, then reads physical memory and pages the driver mapped into
-   this program, and lists the loaded drivers with NtQuerySystemInformation as tools like Process Explorer do. */
+   this program, lists the loaded drivers with NtQuerySystemInformation as tools like Process Explorer do, and has
+   the driver work with files, with a second copy of this program ("ksys64 child") and with memory here. */
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
@@ -10,6 +11,10 @@
 #define IOCTL_UNMAP CTL_CODE(FILE_DEVICE_UNKNOWN, 0x852, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_SHARE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x853, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_SHARED CTL_CODE(FILE_DEVICE_UNKNOWN, 0x854, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_FILES CTL_CODE(FILE_DEVICE_UNKNOWN, 0x855, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_PROCESS CTL_CODE(FILE_DEVICE_UNKNOWN, 0x856, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_VM CTL_CODE(FILE_DEVICE_UNKNOWN, 0x857, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_VM_FREE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x858, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 typedef LONG(NTAPI *query_fn)(ULONG, PVOID, ULONG, PULONG);
 
@@ -47,8 +52,91 @@ static void list_modules(void)
     free(buf);
 }
 
-int main(void)
+/* the program the driver looks into: known bytes at a known address, and it waits for the driver's mark */
+static int child(void)
 {
+    unsigned char *m = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    FILE *fp = fopen("C:\\Temp\\ksyschild.txt", "w");
+    if (!m || !fp)
+        return 2;
+    memcpy(m, "child memory 1234", 17);
+    fprintf(fp, "%p\n", (void *)m);
+    fclose(fp);
+    for (int i = 0; i < 400 && m[100] != 0x5a; i++)
+        Sleep(10);
+    return m[100] == 0x5a ? 0 : 1;
+}
+
+static void other_tests(HANDLE h)
+{
+    static const char *const file_names[] = {"create", "append", "size",   "read",   "eof",  "rename",  "attrs",
+                                             "delete", "gone",   "inside", "rmdir", "rmgone", "own", "keep"};
+    ULONG f[14] = {0};
+    DWORD n = 0;
+    BOOL ok = DeviceIoControl(h, IOCTL_FILES, NULL, 0, f, sizeof(f), &n, NULL);
+    printf("ksys files %d", ok);
+    for (int i = 0; i < 14; i++)
+        printf(" %s %lu", file_names[i], f[i]);
+    char kept[32] = {0};
+    FILE *fp = fopen("C:\\Temp\\ksyskeep.txt", "rb");
+    if (fp) {
+        fread(kept, 1, sizeof(kept) - 1, fp);
+        fclose(fp);
+        DeleteFileA("C:\\Temp\\ksyskeep.txt");
+    }
+    printf(" program %d\n", !strcmp(kept, "from the driver"));
+
+    char cmd[MAX_PATH + 16];
+    GetModuleFileNameA(NULL, cmd, MAX_PATH);
+    strcat(cmd, " child");
+    STARTUPINFOA si = {sizeof(si)};
+    PROCESS_INFORMATION pi;
+    BOOL spawned = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    void *at = NULL;
+    for (int i = 0; i < 100 && !at; i++) {
+        Sleep(20);
+        FILE *fp = fopen("C:\\Temp\\ksyschild.txt", "r");
+        if (fp) {
+            if (fscanf(fp, "%p", &at) != 1)
+                at = NULL;
+            fclose(fp);
+        }
+    }
+    DeleteFileA("C:\\Temp\\ksyschild.txt");
+    static const char *const proc_names[] = {"found", "id", "name", "copy", "attach", "write", "partial",
+                                             "basic", "path", "self", "system"};
+    ULONG64 in[2] = {spawned ? pi.dwProcessId : 0, (ULONG64)(ULONG_PTR)at};
+    ULONG r[11] = {0};
+    ok = DeviceIoControl(h, IOCTL_PROCESS, in, sizeof(in), r, sizeof(r), &n, NULL);
+    printf("ksys process %d spawned %d", ok, spawned);
+    for (int i = 0; i < 11; i++)
+        printf(" %s %lu", proc_names[i], r[i]);
+    DWORD code = 99;
+    if (spawned) {
+        WaitForSingleObject(pi.hProcess, 5000);
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+    printf(" child %lu\n", code);
+
+    ULONG64 v[2] = {0};
+    ok = DeviceIoControl(h, IOCTL_VM, NULL, 0, v, sizeof(v), &n, NULL);
+    const ULONG *mem = (const ULONG *)(ULONG_PTR)v[0];
+    int filled = mem != NULL;
+    for (int i = 0; filled && i < 16; i++)
+        filled = mem[i * 1024] == 0xab000000u + (ULONG)i * 4096u;
+    MEMORY_BASIC_INFORMATION mbi;
+    int mine = mem && VirtualQuery(mem, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT && mbi.RegionSize >= 65536;
+    ULONG gone = 0;
+    BOOL freed = DeviceIoControl(h, IOCTL_VM_FREE, NULL, 0, &gone, sizeof(gone), &n, NULL);
+    printf("ksys vm %d filled %d query %llu program %d free %d gone %lu\n", ok, filled, v[1], mine, freed, gone);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !strcmp(argv[1], "child"))
+        return child();
     setvbuf(stdout, NULL, _IONBF, 0);
     char path[MAX_PATH];
     GetModuleFileNameA(NULL, path, sizeof(path));
@@ -94,6 +182,7 @@ int main(void)
     printf("ksys share %d pattern %d back %d seen %lx\n", ok, pattern, back, seen);
 
     list_modules();
+    other_tests(h);
     CloseHandle(h);
     SERVICE_STATUS st;
     ok = ControlService(svc, SERVICE_CONTROL_STOP, &st);

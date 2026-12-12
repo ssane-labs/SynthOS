@@ -1708,6 +1708,12 @@ grep "ksys share" /tmp/ksys.txt
 ksys share 1 pattern 1 back 1 seen 5eed1234
 grep "ksys user" /tmp/ksys.txt
 ksys user modules c0000004 short 1 count 1 ntoskrnl 1 synthsys 1
+grep "ksys files" /tmp/ksys.txt
+ksys files 1 create 1 append 1 size 17 read 1 eof 1 rename 1 attrs 17 delete 1 gone 1 inside 1 rmdir 1 rmgone 1 own 1 keep 1 program 1
+grep "ksys process" /tmp/ksys.txt
+ksys process 1 spawned 1 found 1 id 1 name 1 copy 1 attach 1 write 1 partial 1 basic 1 path 1 self 1 system 1 child 0
+grep "ksys vm" /tmp/ksys.txt
+ksys vm 1 filled 1 query 1 program 1 free 1 gone 1
 grep "ksys stop" /tmp/ksys.txt
 ksys stop 1 state 1
 wincompat driver

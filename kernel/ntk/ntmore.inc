@@ -52,9 +52,13 @@ static void *object_of_handle(void *h)
     return obj_handles[(v - OBJ_HANDLE_BASE) / 4];
 }
 
+static bool close_file_handle(void *h); /* in ntproc.inc */
+
 static bool close_object_handle(void *h)
 {
     uintptr_t v = (uintptr_t)h;
+    if (close_file_handle(h))
+        return true;
     if (h == SECTION_HANDLE)
         return true;
     if (!object_of_handle(h))

@@ -684,3 +684,76 @@ static const struct w32_export virtual_exports[] = {
 };
 
 W32_EXPORTS(virtual_module, "kernel32.dll", virtual_exports);
+
+#ifdef __x86_64__
+/* For the NT driver host (kernel/ntk, 64-bit code), which reaches programs only through these: every value is a
+   32-bit number, process pointers included (the kernel heap is below 4 GiB). */
+
+/* a program by its process id: 1 with its main image's name and whether it is a 64-bit program */
+uint32_t w32_ntk_process(uint32_t pid, char *name, uint32_t cap, uint32_t *wide)
+{
+    struct w32_process *p = w32_process_by_pid(pid);
+    if (!p || p->dead || p->exiting)
+        return 0;
+    if (name && cap)
+        str_copy(name, p->main ? p->main->name : p->tag, cap);
+    if (wide)
+        *wide = p->win64;
+    return 1;
+}
+
+/* its PEB, the 64-bit one for a 64-bit program */
+uint32_t w32_ntk_peb(uint32_t pid)
+{
+    struct w32_process *p = w32_process_by_pid(pid);
+    return p ? (uint32_t)(uintptr_t)(p->win64 && p->peb64 ? p->peb64 : p->peb) : 0;
+}
+
+/* KeStackAttachProcess: run in the program's address space; what to hand back to w32_ntk_leave, 0 if none */
+uint32_t w32_ntk_enter(uint32_t pid)
+{
+    struct w32_process *p = w32_process_by_pid(pid), *old = w32;
+    if (!p || p->dead)
+        return 0;
+    w32_process_enter(p);
+    return (uint32_t)(uintptr_t)old;
+}
+
+void w32_ntk_leave(uint32_t prev)
+{
+    if (prev)
+        w32_process_enter((struct w32_process *)(uintptr_t)prev);
+}
+
+/* MmCopyVirtualMemory's half in another program: n bytes between its address remote and kernel memory local */
+uint32_t w32_ntk_copy(uint32_t pid, uint32_t remote, uint32_t local, uint32_t n, uint32_t write)
+{
+    struct w32_process *p = w32_process_by_pid(pid);
+    if (!p || p->dead)
+        return 0;
+    void *k = (void *)(uintptr_t)local, *u = (void *)(uintptr_t)remote;
+    return w32_cross_copy(p, write ? u : k, write ? k : u, n, write) ? n : 0;
+}
+
+/* ZwAllocateVirtualMemory, ZwFreeVirtualMemory and ZwQueryVirtualMemory in the current program */
+uint32_t w32_ntk_alloc(uint32_t base, uint32_t size, uint32_t type, uint32_t protect)
+{
+    return (uint32_t)(uintptr_t)VirtualAlloc((void *)(uintptr_t)base, size, type, protect);
+}
+
+uint32_t w32_ntk_free(uint32_t base, uint32_t size, uint32_t type)
+{
+    return VirtualFree((void *)(uintptr_t)base, size, type);
+}
+
+/* base, allocation base, allocation protection, size, state, protection, type */
+uint32_t w32_ntk_query(uint32_t addr, uint32_t *out)
+{
+    struct mbi m;
+    if (!VirtualQuery((const void *)(uintptr_t)addr, &m, sizeof(m)))
+        return 0;
+    out[0] = m.base, out[1] = m.allocation_base, out[2] = m.allocation_protect, out[3] = m.size;
+    out[4] = m.state, out[5] = m.protect, out[6] = m.type;
+    return 1;
+}
+#endif

@@ -1,8 +1,9 @@
 /* A test driver for the kernel calls vendor drivers make besides requests: a device whose security descriptor is
    built and set the way wdmsec.lib's IoCreateDeviceSecure does it, lookaside lists and interlocked lists, the
    module list with ntoskrnl.exe's exports, \Device\PhysicalMemory mapped into the calling program, pages for an
-   MDL shared with it, generic DPCs, ETW, and the time, GUID and SID helpers. Each check is one value of
-   IOCTL_STATE's answer; ksys64.exe prints them. */
+   MDL shared with it, generic DPCs, ETW, and the time, GUID and SID helpers; and on request, files, another
+   program's memory and memory in the calling program. Each check is one value of an answer; ksys64.exe prints
+   them. */
 #include <ntifs.h>
 
 #define TAG 0x53737973u /* "syS" */
@@ -11,6 +12,10 @@
 #define IOCTL_UNMAP CTL_CODE(FILE_DEVICE_UNKNOWN, 0x852, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_SHARE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x853, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_SHARED CTL_CODE(FILE_DEVICE_UNKNOWN, 0x854, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_FILES CTL_CODE(FILE_DEVICE_UNKNOWN, 0x855, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_PROCESS CTL_CODE(FILE_DEVICE_UNKNOWN, 0x856, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_VM CTL_CODE(FILE_DEVICE_UNKNOWN, 0x857, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_VM_FREE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x858, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 NTSYSAPI NTSTATUS NTAPI ZwQuerySystemInformation(ULONG cls, PVOID out, ULONG len, PULONG ret);
 NTKERNELAPI NTSTATUS NTAPI SeCaptureSecurityDescriptor(PSECURITY_DESCRIPTOR in, KPROCESSOR_MODE mode, POOL_TYPE pool,
@@ -19,6 +24,22 @@ NTKERNELAPI VOID NTAPI SeReleaseSecurityDescriptor(PSECURITY_DESCRIPTOR sd, KPRO
 NTKERNELAPI VOID NTAPI KeGenericCallDpc(PKDEFERRED_ROUTINE fn, PVOID ctx);
 NTKERNELAPI VOID NTAPI KeSignalCallDpcDone(PVOID arg1);
 NTKERNELAPI LOGICAL NTAPI KeSignalCallDpcSynchronize(PVOID arg2);
+
+NTKERNELAPI PCHAR NTAPI PsGetProcessImageFileName(PEPROCESS p);
+NTKERNELAPI NTSTATUS NTAPI MmCopyVirtualMemory(PEPROCESS from_proc, PVOID from, PEPROCESS to_proc, PVOID to,
+                                               SIZE_T n, KPROCESSOR_MODE mode, PSIZE_T done);
+NTSYSAPI NTSTATUS NTAPI ZwQueryVirtualMemory(HANDLE h, PVOID addr, ULONG cls, PVOID out, SIZE_T len, PSIZE_T ret);
+
+#ifndef PROCESS_QUERY_INFORMATION
+#define PROCESS_QUERY_INFORMATION 0x0400
+#endif
+
+typedef struct {
+    PVOID BaseAddress, AllocationBase;
+    ULONG AllocationProtect;
+    SIZE_T RegionSize;
+    ULONG State, Protect, Type;
+} MEMORY_BASIC_INFORMATION;
 
 typedef struct {
     HANDLE Section;
@@ -311,6 +332,176 @@ static ULONG shared_seen(void)
     return v;
 }
 
+
+static void init_attrs(OBJECT_ATTRIBUTES *oa, PUNICODE_STRING name, HANDLE root)
+{
+    InitializeObjectAttributes(oa, name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, root, NULL);
+}
+
+/* files from a driver: one written, read back and renamed, a directory with a file opened under its handle,
+   a file deleted, and a file left for the program to read. Each answer is one value. */
+static void check_files(PULONG r)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\??\\C:\\Temp\\ksysdrv.txt");
+    UNICODE_STRING renamed = RTL_CONSTANT_STRING(L"\\??\\C:\\Temp\\ksysdrv2.txt");
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK io;
+    HANDLE h;
+    init_attrs(&oa, &name, NULL);
+    NTSTATUS st = ZwCreateFile(&h, GENERIC_READ | GENERIC_WRITE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL, 0,
+                               FILE_OVERWRITE_IF, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    r[0] = NT_SUCCESS(st) && io.Information == FILE_CREATED;
+    if (!NT_SUCCESS(st))
+        return;
+    LARGE_INTEGER at = {.QuadPart = 0};
+    static const char text[] = "hello driver";
+    st = ZwWriteFile(h, NULL, NULL, NULL, &io, (PVOID)text, 12, &at, NULL);
+    at.HighPart = -1, at.LowPart = FILE_WRITE_TO_END_OF_FILE;
+    if (NT_SUCCESS(st))
+        st = ZwWriteFile(h, NULL, NULL, NULL, &io, (PVOID)" more", 5, &at, NULL);
+    r[1] = NT_SUCCESS(st) && io.Information == 5;
+    FILE_STANDARD_INFORMATION std;
+    r[2] = NT_SUCCESS(ZwQueryInformationFile(h, &io, &std, sizeof(std), FileStandardInformation))
+               ? (ULONG)std.EndOfFile.QuadPart
+               : 0;
+    FILE_POSITION_INFORMATION pos = {.CurrentByteOffset.QuadPart = 6};
+    char buf[32] = {0};
+    if (NT_SUCCESS(ZwSetInformationFile(h, &io, &pos, sizeof(pos), FilePositionInformation)))
+        st = ZwReadFile(h, NULL, NULL, NULL, &io, buf, sizeof(buf), NULL, NULL);
+    r[3] = NT_SUCCESS(st) && io.Information == 11 && !memcmp(buf, "driver more", 11);
+    at.QuadPart = 100;
+    r[4] = ZwReadFile(h, NULL, NULL, NULL, &io, buf, sizeof(buf), &at, NULL) == STATUS_END_OF_FILE;
+    UCHAR ren[sizeof(FILE_RENAME_INFORMATION) + 64] = {0};
+    PFILE_RENAME_INFORMATION ri = (PFILE_RENAME_INFORMATION)ren;
+    ri->ReplaceIfExists = TRUE;
+    ri->FileNameLength = renamed.Length;
+    RtlCopyMemory(ri->FileName, renamed.Buffer, renamed.Length);
+    r[5] = NT_SUCCESS(ZwSetInformationFile(h, &io, ri, sizeof(ren), FileRenameInformation));
+    ZwClose(h);
+    FILE_NETWORK_OPEN_INFORMATION net;
+    init_attrs(&oa, &renamed, NULL);
+    r[6] = NT_SUCCESS(ZwQueryFullAttributesFile(&oa, &net)) ? (ULONG)net.EndOfFile.QuadPart : 0;
+    r[7] = NT_SUCCESS(ZwDeleteFile(&oa));
+    r[8] = ZwOpenFile(&h, GENERIC_READ, &oa, &io, FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT) ==
+           STATUS_OBJECT_NAME_NOT_FOUND;
+
+    /* a directory, and a file made under its handle */
+    UNICODE_STRING dir_name = RTL_CONSTANT_STRING(L"\\??\\C:\\Temp\\ksysdir"), leaf = RTL_CONSTANT_STRING(L"a.txt");
+    HANDLE dir, f;
+    init_attrs(&oa, &dir_name, NULL);
+    st = ZwCreateFile(&dir, FILE_LIST_DIRECTORY | DELETE, &oa, &io, NULL, 0, FILE_SHARE_READ, FILE_OPEN_IF,
+                      FILE_DIRECTORY_FILE, NULL, 0);
+    if (NT_SUCCESS(st)) {
+        init_attrs(&oa, &leaf, dir);
+        if (NT_SUCCESS(ZwCreateFile(&f, GENERIC_WRITE, &oa, &io, NULL, 0, 0, FILE_CREATE, FILE_NON_DIRECTORY_FILE,
+                                    NULL, 0))) {
+            r[9] = io.Information == FILE_CREATED;
+            ZwClose(f);
+        }
+        FILE_DISPOSITION_INFORMATION del = {TRUE};
+        r[10] = NT_SUCCESS(ZwSetInformationFile(dir, &io, &del, sizeof(del), FileDispositionInformation));
+        ZwClose(dir);
+    }
+    init_attrs(&oa, &dir_name, NULL);
+    r[11] = ZwQueryFullAttributesFile(&oa, &net) == STATUS_OBJECT_NAME_NOT_FOUND;
+
+    /* this driver's own file, through \SystemRoot's sibling path, and one left for the program */
+    UNICODE_STRING self = RTL_CONSTANT_STRING(L"\\??\\c:\\APPS\\SynthSys.sys"),
+                   keep = RTL_CONSTANT_STRING(L"\\DosDevices\\C:\\Temp\\ksyskeep.txt");
+    init_attrs(&oa, &self, NULL);
+    if (NT_SUCCESS(ZwOpenFile(&h, GENERIC_READ, &oa, &io, FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT))) {
+        at.QuadPart = 0;
+        r[12] = NT_SUCCESS(ZwReadFile(h, NULL, NULL, NULL, &io, buf, 2, &at, NULL)) && buf[0] == 'M' && buf[1] == 'Z';
+        ZwClose(h);
+    }
+    init_attrs(&oa, &keep, NULL);
+    if (NT_SUCCESS(ZwCreateFile(&h, GENERIC_WRITE, &oa, &io, NULL, 0, 0, FILE_SUPERSEDE, FILE_NON_DIRECTORY_FILE,
+                                NULL, 0))) {
+        r[13] = NT_SUCCESS(ZwWriteFile(h, NULL, NULL, NULL, &io, "from the driver", 15, NULL, NULL));
+        ZwClose(h);
+    }
+}
+
+/* another program by its id: its name, its memory read by copying and by attaching, and a byte written into it */
+static void check_process(const ULONG64 *in, PULONG r)
+{
+    PEPROCESS p;
+    if (!NT_SUCCESS(PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)in[0], &p)))
+        return;
+    r[0] = 1;
+    r[1] = (ULONG64)(ULONG_PTR)PsGetProcessId(p) == in[0];
+    r[2] = !strcmp(PsGetProcessImageFileName(p), "ksys64.exe");
+    char got[16] = {0};
+    SIZE_T done = 0;
+    PVOID remote = (PVOID)(ULONG_PTR)in[1];
+    r[3] = NT_SUCCESS(MmCopyVirtualMemory(p, remote, PsGetCurrentProcess(), got, 16, KernelMode, &done)) &&
+           done == 16 && !memcmp(got, "child memory 123", 16);
+    KAPC_STATE apc;
+    KeStackAttachProcess((PKPROCESS)p, &apc);
+    r[4] = !memcmp(remote, "child memory 123", 16);
+    KeUnstackDetachProcess(&apc);
+    static const UCHAR mark = 0x5a;
+    r[5] = NT_SUCCESS(MmCopyVirtualMemory(PsGetCurrentProcess(), (PVOID)&mark, p, (PUCHAR)remote + 100, 1,
+                                          KernelMode, &done));
+    r[6] = MmCopyVirtualMemory(p, (PVOID)0x1000, PsGetCurrentProcess(), got, 4, KernelMode, &done) ==
+           STATUS_PARTIAL_COPY;
+    HANDLE h;
+    OBJECT_ATTRIBUTES oa;
+    CLIENT_ID cid = {(HANDLE)(ULONG_PTR)in[0], NULL};
+    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(ZwOpenProcess(&h, PROCESS_QUERY_INFORMATION, &oa, &cid))) {
+        PROCESS_BASIC_INFORMATION pbi;
+        ULONG len = 0;
+        r[7] = NT_SUCCESS(ZwQueryInformationProcess(h, ProcessBasicInformation, &pbi, sizeof(pbi), &len)) &&
+               (ULONG64)pbi.UniqueProcessId == in[0] && pbi.PebBaseAddress != NULL;
+        UCHAR name[300];
+        if (NT_SUCCESS(ZwQueryInformationProcess(h, ProcessImageFileName, name, sizeof(name), &len))) {
+            PUNICODE_STRING u = (PUNICODE_STRING)name;
+            r[8] = u->Length > 20 && u->Buffer[u->Length / 2 - 1] == L'e';
+        }
+        ZwClose(h);
+    }
+    r[9] = !strcmp(PsGetProcessImageFileName(PsGetCurrentProcess()), "ksys64.exe") &&
+           PsGetProcessId(PsGetCurrentProcess()) == PsGetCurrentProcessId();
+    r[10] = PsInitialSystemProcess && PsGetProcessId(PsInitialSystemProcess) == (HANDLE)4;
+    ObDereferenceObject(p);
+}
+
+/* 64 KiB in the calling program, filled here; freed by IOCTL_VM_FREE */
+static PVOID vm_base;
+
+static void check_vm(PULONG64 out)
+{
+    SIZE_T size = 65536;
+    PVOID base = NULL;
+    NTSTATUS st = ZwAllocateVirtualMemory(NtCurrentProcess(), &base, 0, &size, MEM_COMMIT | MEM_RESERVE,
+                                          PAGE_READWRITE);
+    out[0] = NT_SUCCESS(st) && size == 65536 ? (ULONG64)(ULONG_PTR)base : 0;
+    if (!out[0])
+        return;
+    vm_base = base;
+    for (int i = 0; i < 65536; i += 4096)
+        ((PULONG)base)[i / 4] = 0xab000000u + i;
+    MEMORY_BASIC_INFORMATION m;
+    SIZE_T len = 0;
+    out[1] = NT_SUCCESS(ZwQueryVirtualMemory(NtCurrentProcess(), (PUCHAR)base + 5000, 0, &m, sizeof(m), &len)) &&
+             m.BaseAddress == (PUCHAR)base + 4096 && m.AllocationBase == base && m.State == MEM_COMMIT &&
+             m.Protect == PAGE_READWRITE && len == sizeof(m);
+}
+
+static ULONG vm_free(void)
+{
+    SIZE_T size = 0;
+    PVOID base = vm_base;
+    NTSTATUS st = base ? ZwFreeVirtualMemory(NtCurrentProcess(), &base, &size, MEM_RELEASE) : STATUS_INVALID_PARAMETER;
+    MEMORY_BASIC_INFORMATION m;
+    SIZE_T len;
+    ULONG gone = NT_SUCCESS(st) && NT_SUCCESS(ZwQueryVirtualMemory(NtCurrentProcess(), vm_base, 0, &m, sizeof(m), &len)) &&
+                 m.State == MEM_FREE;
+    vm_base = NULL;
+    return gone;
+}
+
 static NTSTATUS dispatch(PDEVICE_OBJECT dev, PIRP irp)
 {
     UNREFERENCED_PARAMETER(dev);
@@ -347,6 +538,44 @@ static NTSTATUS dispatch(PDEVICE_OBJECT dev, PIRP irp)
                 break;
             }
             *(PULONG)buf = shared_seen();
+            info = 4;
+            break;
+        case IOCTL_FILES:
+            if (out < 14 * sizeof(ULONG)) {
+                st = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            RtlZeroMemory(buf, 14 * sizeof(ULONG));
+            check_files((PULONG)buf);
+            info = 14 * sizeof(ULONG);
+            break;
+        case IOCTL_PROCESS: {
+            ULONG64 in[2];
+            if (s->Parameters.DeviceIoControl.InputBufferLength < sizeof(in) || out < 11 * sizeof(ULONG)) {
+                st = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            RtlCopyMemory(in, buf, sizeof(in));
+            RtlZeroMemory(buf, 11 * sizeof(ULONG));
+            check_process(in, (PULONG)buf);
+            info = 11 * sizeof(ULONG);
+            break;
+        }
+        case IOCTL_VM:
+            if (out < 16) {
+                st = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            RtlZeroMemory(buf, 16);
+            check_vm(buf);
+            info = 16;
+            break;
+        case IOCTL_VM_FREE:
+            if (out < 4) {
+                st = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+            *(PULONG)buf = vm_free();
             info = 4;
             break;
         default:
