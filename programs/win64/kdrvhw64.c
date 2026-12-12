@@ -7,6 +7,7 @@
 #define IOCTL_THREAD CTL_CODE(FILE_DEVICE_UNKNOWN, 0x810, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_HANDSHAKE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x811, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_WORK CTL_CODE(FILE_DEVICE_UNKNOWN, 0x812, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_IRQ CTL_CODE(FILE_DEVICE_UNKNOWN, 0x813, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 int main(void)
 {
@@ -35,6 +36,11 @@ int main(void)
     memset(r, 0xff, sizeof(r));
     ok = DeviceIoControl(h, IOCTL_WORK, NULL, 0, r, sizeof(r), &n, NULL);
     printf("hwdrv work %d io %lx ex %lx value %lu item %lu\n", ok, r[0], r[1], r[2], r[3]);
+    DWORD q[8];
+    memset(q, 0xff, sizeof(q));
+    ok = DeviceIoControl(h, IOCTL_IRQ, NULL, 0, q, sizeof(q), &n, NULL);
+    printf("hwdrv irq %d found %lu line %lu connect %lx isr %lu status %lu dpc %lu wait %lx sync %lu\n", ok, q[0],
+           q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
     CloseHandle(h);
     SERVICE_STATUS st;
     ok = ControlService(svc, SERVICE_CONTROL_STOP, &st);

@@ -1656,6 +1656,8 @@ grep "hwdrv again" /tmp/hwdrv.txt
 hwdrv again 1 pong 0 ended 0
 grep "hwdrv work" /tmp/hwdrv.txt
 hwdrv work 1 io 0 ex 0 value 37 item 1
+grep "hwdrv irq" /tmp/hwdrv.txt
+hwdrv irq 1 found 3 line 1 connect 0 isr 1 status 5 dpc 5 wait 0 sync 101
 grep "hwdrv stop" /tmp/hwdrv.txt
 hwdrv stop 1 state 1 thread end 0
 wincompat driver
@@ -2061,7 +2063,7 @@ v6peer="$v6peer $!"
 timeout 300 "$qemu" -drive format=raw,file="$work/disk.img" -drive format=raw,file="$work/fat.img" $foreign -m 64 \
     -device qemu-xhci,id=usb -device usb-kbd,bus=usb.0 -nic user,model=e1000 -display none -serial stdio \
     -netdev socket,id=v6,udp=127.0.0.1:$v6port,localaddr=127.0.0.1:$((v6port + 1)) \
-    -device e1000,netdev=v6,mac=52:54:00:12:34:57 < "$work/input" > "$work/output" 2>&1
+    -device e1000,netdev=v6,mac=52:54:00:12:34:57 -device edu < "$work/input" > "$work/output" 2>&1
 kill $v6peer 2>/dev/null
 
 [ -n "$server" ] && kill $server 2>/dev/null

@@ -937,7 +937,8 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
   ZwWaitForSingleObject) и рабочие элементы (IoAllocateWorkItem/IoQueueWorkItem(Ex), ExQueueWorkItem): у потока
   свой стек, потоки идут по очереди, пока ждут или спят; очередь им дают ожидания ядра и ожидания самого драйвера.
   Тест: `kdrvhw64` + `synthhw.sys`; тот же драйвер из 32‑битной программы — `wincompat driver`. `\\.\Global\Имя`.
-- [ ] PnP (AddDevice, IRP_MJ_PNP), прерывания (IoConnectInterrupt), DMA‑адаптеры, 32‑битные драйверы.
+- [x] Прерывания для драйверов: `IoConnectInterrupt(Ex)`, `HalGetInterruptVector`, `KeSynchronizeExecution`, спин‑блокировки прерывания; ISR делит линию PIC с прежним обработчиком, DPC из ISR выполняются в `ntk_service()`. Тест: `kdrvhw64` + `synthhw.sys` на устройстве QEMU `edu`.
+- [ ] PnP (AddDevice, IRP_MJ_PNP), DMA‑адаптеры, 32‑битные драйверы.
 
 ## 53. Совместимость программ Windows (продолжение)
 

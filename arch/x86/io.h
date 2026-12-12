@@ -277,6 +277,8 @@ void realtek_init(void);
 bool e1000_supports(uint16_t device);
 bool realtek_supports(uint16_t vendor, uint16_t device);
 void irq_install(int irq, irq_handler handler);
+irq_handler irq_current(int irq);
+void irq_remove(int irq);
 void pit_init(uint32_t hz);
 void keyboard_init(void);
 int keyboard_read(void);

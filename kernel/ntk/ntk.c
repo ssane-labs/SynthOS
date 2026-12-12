@@ -1743,6 +1743,9 @@ static bool take(struct dispatcher_header *h)
     return true;
 }
 
+static volatile int dpcs_queued; /* DPCs that interrupts queued (below) */
+static int interrupts_live;       /* ISRs connected (below): a DPC of theirs can set what a driver waits for */
+
 static MS NTSTATUS KeWaitForSingleObject(void *obj, int reason, int8_t mode, uint8_t alertable,
                                          const int64_t *timeout)
 {
@@ -1763,15 +1766,16 @@ static MS NTSTATUS KeWaitForSingleObject(void *obj, int reason, int8_t mode, uin
             return STATUS_SUCCESS;
         if (hal_ticks_ms() - start >= limit)
             return STATUS_TIMEOUT;
-        if ((timers_set && h->type >= 8 && h->type <= 9) || threads_live) { /* a timer or a driver thread */
+        /* a timer, a driver thread or an interrupt's DPC */
+        if ((timers_set && h->type >= 8 && h->type <= 9) || threads_live || interrupts_live || dpcs_queued) {
             ntk_service();
             if (take(h))
                 return STATUS_SUCCESS;
-            if (threads_live && hal_ticks_ms() - start <= 60000) {
+            if ((threads_live || interrupts_live) && hal_ticks_ms() - start <= 60000) {
                 hal_sleep_ms(1);
                 continue;
             }
-            if (!threads_live)
+            if (!threads_live && !interrupts_live)
                 continue;
         }
         if (hal_ticks_ms() - start > 10000) { /* nothing else can set it while this thread waits */
@@ -1946,10 +1950,75 @@ static MS void KeInitializeDpc(struct kdpc *d, void(MS *routine)(struct kdpc *, 
     d->context = ctx;
 }
 
+/* A DPC queued at an interrupt (an ISR's IoRequestDpc) waits here for ntk_service(); one queued anywhere else runs
+   at once, as the processor would get to it before the caller goes on. */
+#define MAX_DPCS 32
+static struct queued_dpc {
+    struct kdpc *dpc;
+    void *a1, *a2;
+} dpc_queue[MAX_DPCS];
+
 static MS uint8_t KeInsertQueueDpc(struct kdpc *d, void *a1, void *a2)
 {
-    d->routine(d, d->context, a1, a2);
-    return 1;
+    if (!hal_in_interrupt()) {
+        d->routine(d, d->context, a1, a2);
+        return 1;
+    }
+    for (int i = 0; i < MAX_DPCS; i++)
+        if (dpc_queue[i].dpc == d)
+            return 0; /* already queued */
+    for (int i = 0; i < MAX_DPCS; i++)
+        if (!dpc_queue[i].dpc) {
+            dpc_queue[i] = (struct queued_dpc){d, a1, a2};
+            dpcs_queued++;
+            return 1;
+        }
+    return 0;
+}
+
+static MS uint8_t KeRemoveQueueDpc(struct kdpc *d)
+{
+    uint32_t flags = hal_irq_save();
+    uint8_t found = 0;
+    for (int i = 0; i < MAX_DPCS; i++)
+        if (dpc_queue[i].dpc == d) {
+            dpc_queue[i].dpc = NULL;
+            dpcs_queued--;
+            found = 1;
+        }
+    hal_irq_restore(flags);
+    return found;
+}
+
+static int run_queued_dpc(struct queued_dpc q)
+{
+    q.dpc->routine(q.dpc, q.dpc->context, q.a1, q.a2);
+    return 0;
+}
+
+/* runs the DPCs that interrupts queued, each with interrupts on */
+static void run_dpcs(void)
+{
+    while (dpcs_queued > 0) {
+        struct queued_dpc q = {0};
+        uint32_t flags = hal_irq_save();
+        for (int i = 0; i < MAX_DPCS && !q.dpc; i++)
+            if (dpc_queue[i].dpc) {
+                q = dpc_queue[i];
+                dpc_queue[i].dpc = NULL;
+                dpcs_queued--;
+            }
+        hal_irq_restore(flags);
+        if (!q.dpc)
+            break;
+        DRIVER_CALL(run_queued_dpc(q));
+    }
+}
+
+static MS void KeFlushQueuedDpcs(void)
+{
+    if (!hal_in_interrupt())
+        run_dpcs();
 }
 
 static MS void KeInitializeTimer(struct dispatcher_header *t)
@@ -2033,9 +2102,10 @@ static int run_dpc(struct kdpc *d)
 void ntk_service(void)
 {
     static bool busy;
-    if ((!timers_set && !threads_live) || busy || running)
+    if ((!timers_set && !threads_live && !dpcs_queued) || busy || running || hal_in_interrupt())
         return;
     busy = true;
+    run_dpcs();
     uint64_t now = hal_ticks_ms();
     for (int i = 0; i < MAX_TIMERS; i++) {
         struct ktimer_slot *k = &timers[i];
@@ -2056,6 +2126,252 @@ void ntk_service(void)
     }
     run_threads();
     busy = false;
+}
+
+/* ---- interrupts
+
+   A driver's ISR is put on a PIC line next to whatever answered the line before (a line can be shared, as PCI
+   lines are): the line's old handler runs first, then each ISR connected to it, with the driver's GS and with the
+   floating-point registers kept for the code the interrupt stopped. A line's vector, as HalGetInterruptVector and
+   a device's resources give it, is VECTOR_BASE + the line. */
+#define MAX_INTERRUPTS 8
+#define VECTOR_BASE 0x30u
+#define DEVICE_IRQL 12
+#define KINTERRUPT_SIZE 0x100
+static struct kint {
+    uint8_t *obj; /* the KINTERRUPT the driver holds */
+    uint8_t(MS *isr)(void *, void *);
+    void *ctx;
+    int line;
+    uint32_t lock_flags;
+    uint32_t count;
+} kints[MAX_INTERRUPTS];
+static irq_handler line_before[16];
+static bool line_ours[16];
+static uint8_t irq_fpu[ARCH_FPU_AREA] __attribute__((aligned(64)));
+
+static int call_isr(struct kint *k)
+{
+    return k->isr(k->obj, k->ctx);
+}
+
+static void ntk_irq(struct regs *r)
+{
+    int line = (int)r->vector - 32;
+    if (line < 0 || line >= 16)
+        return;
+    if (line_before[line])
+        line_before[line](r);
+    bool saved = false;
+    for (int i = 0; i < MAX_INTERRUPTS; i++) {
+        struct kint *k = &kints[i];
+        if (!k->obj || k->line != line)
+            continue;
+        if (!saved)
+            arch_fpu_save(irq_fpu), saved = true;
+        if (DRIVER_CALL(call_isr(k)))
+            k->count++;
+    }
+    if (saved)
+        arch_fpu_restore(irq_fpu);
+}
+
+static int line_of_vector(uint32_t vector)
+{
+    if (vector >= VECTOR_BASE && vector < VECTOR_BASE + 16)
+        return (int)(vector - VECTOR_BASE);
+    return vector < 16 ? (int)vector : -1;
+}
+
+static MS uint32_t HalGetInterruptVector(int type, uint32_t bus, uint32_t level, uint32_t vector, uint8_t *irql,
+                                         uint64_t *affinity)
+{
+    (void)type, (void)bus, (void)vector;
+    if (level >= 16)
+        return 0;
+    if (irql)
+        *irql = DEVICE_IRQL;
+    if (affinity)
+        *affinity = 1;
+    return VECTOR_BASE + level;
+}
+
+static NTSTATUS connect_line(void **out, void *isr, void *ctx, int line)
+{
+    if (!out || !isr || line < 1 || line >= 16 || line == 2)
+        return STATUS_INVALID_PARAMETER;
+    uint8_t *obj = kzalloc(KINTERRUPT_SIZE);
+    if (!obj)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    *(uint16_t *)obj = 0x16; /* InterruptObject */
+    *(uint16_t *)(obj + 2) = KINTERRUPT_SIZE;
+    uint32_t flags = hal_irq_save();
+    struct kint *k = NULL;
+    for (int i = 0; i < MAX_INTERRUPTS && !k; i++)
+        if (!kints[i].obj)
+            k = &kints[i];
+    if (!k) {
+        hal_irq_restore(flags);
+        kfree(obj);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    *k = (struct kint){.obj = obj, .isr = (uint8_t(MS *)(void *, void *))isr, .ctx = ctx, .line = line};
+    interrupts_live++;
+    if (!line_ours[line]) {
+        line_before[line] = irq_current(line);
+        line_ours[line] = true;
+        irq_install(line, ntk_irq);
+    }
+    hal_irq_restore(flags);
+    *out = obj;
+    klog("ntk: interrupt connected on line %d", line);
+    return STATUS_SUCCESS;
+}
+
+static struct kint *kint_of(const void *obj)
+{
+    for (int i = 0; obj && i < MAX_INTERRUPTS; i++)
+        if (kints[i].obj == obj)
+            return &kints[i];
+    return NULL;
+}
+
+static void disconnect(struct kint *k)
+{
+    uint32_t flags = hal_irq_save();
+    int line = k->line;
+    uint8_t *obj = k->obj;
+    k->obj = NULL;
+    interrupts_live--;
+    bool left = false;
+    for (int i = 0; i < MAX_INTERRUPTS; i++)
+        left |= kints[i].obj && kints[i].line == line;
+    if (!left && line_ours[line]) {
+        line_ours[line] = false;
+        if (line_before[line])
+            irq_install(line, line_before[line]);
+        else
+            irq_remove(line);
+        line_before[line] = NULL;
+    }
+    hal_irq_restore(flags);
+    kfree(obj);
+}
+
+static MS NTSTATUS IoConnectInterrupt(void **out, void *isr, void *ctx, void *lock, uint32_t vector, uint8_t irql,
+                                      uint8_t sync_irql, int mode, uint8_t share, uint64_t mask, uint8_t floating)
+{
+    (void)lock, (void)irql, (void)sync_irql, (void)mode, (void)share, (void)mask, (void)floating;
+    return connect_line(out, isr, ctx, line_of_vector(vector));
+}
+
+static MS void IoDisconnectInterrupt(void *obj)
+{
+    struct kint *k = kint_of(obj);
+    if (k)
+        disconnect(k);
+}
+
+static int pdo_line(const void *pdo);
+
+/* IO_CONNECT_INTERRUPT_PARAMETERS: fully specified (1), line based (2), or message based (3), which falls back to
+   the device's line, as on a machine without MSI, and says so in Version */
+static MS NTSTATUS IoConnectInterruptEx(uint8_t *p)
+{
+    uint32_t *version = (uint32_t *)p;
+    void *pdo = *(void **)(p + 8);
+    void **out = *(void ***)(p + 16);
+    void *routine = *(void **)(p + 24), *ctx = *(void **)(p + 32);
+    switch (*version) {
+    case 1:
+        return connect_line(out, routine, ctx, line_of_vector(*(uint32_t *)(p + 52)));
+    case 2:
+        return connect_line(out, routine, ctx, pdo_line(pdo));
+    case 3: {
+        void *fallback = *(void **)(p + 56);
+        if (!fallback)
+            return STATUS_NOT_SUPPORTED;
+        NTSTATUS s = connect_line(out, fallback, ctx, pdo_line(pdo));
+        if (s >= 0)
+            *version = 2;
+        return s;
+    }
+    }
+    return STATUS_INVALID_PARAMETER;
+}
+
+static MS void IoDisconnectInterruptEx(uint8_t *p)
+{
+    struct kint *k = kint_of(*(void **)(p + 8));
+    if (k)
+        disconnect(k);
+}
+
+static MS uint8_t KeSynchronizeExecution(void *obj, uint8_t(MS *routine)(void *), void *ctx)
+{
+    (void)obj;
+    uint32_t flags = hal_irq_save();
+    uint8_t r = routine(ctx);
+    hal_irq_restore(flags);
+    return r;
+}
+
+static MS uint8_t KeAcquireInterruptSpinLock(void *obj)
+{
+    uint32_t flags = hal_irq_save();
+    struct kint *k = kint_of(obj);
+    if (k)
+        k->lock_flags = flags;
+    return 0;
+}
+
+static MS void KeReleaseInterruptSpinLock(void *obj, uint8_t irql)
+{
+    (void)irql;
+    struct kint *k = kint_of(obj);
+    hal_irq_restore(k ? k->lock_flags : 0x200);
+}
+
+static MS NTSTATUS IoReportResourceForDetection(void *drv, void *drv_list, uint32_t drv_size, void *dev,
+                                                void *dev_list, uint32_t dev_size, uint8_t *conflict)
+{
+    (void)drv, (void)drv_list, (void)drv_size, (void)dev, (void)dev_list, (void)dev_size;
+    if (conflict)
+        *conflict = 0;
+    return STATUS_SUCCESS;
+}
+
+static MS NTSTATUS IoReportResourceUsage(void *cls, void *drv, void *drv_list, uint32_t drv_size, void *dev,
+                                         void *dev_list, uint32_t dev_size, uint8_t override, uint8_t *conflict)
+{
+    (void)cls, (void)override;
+    return IoReportResourceForDetection(drv, drv_list, drv_size, dev, dev_list, dev_size, conflict);
+}
+
+/* a driver going away takes its interrupts and queued DPCs with it */
+static void interrupts_drop(const uint8_t *image, uint32_t size)
+{
+    for (int i = 0; i < MAX_INTERRUPTS; i++)
+        if (kints[i].obj && (const uint8_t *)(uintptr_t)kints[i].isr >= image &&
+            (const uint8_t *)(uintptr_t)kints[i].isr < image + size) {
+            klog("ntk: driver left an interrupt connected on line %d", kints[i].line);
+            disconnect(&kints[i]);
+        }
+    uint32_t flags = hal_irq_save();
+    for (int i = 0; i < MAX_DPCS; i++)
+        if (dpc_queue[i].dpc && (const uint8_t *)(uintptr_t)dpc_queue[i].dpc->routine >= image &&
+            (const uint8_t *)(uintptr_t)dpc_queue[i].dpc->routine < image + size) {
+            dpc_queue[i].dpc = NULL;
+            dpcs_queued--;
+        }
+    hal_irq_restore(flags);
+}
+
+/* no Plug and Play devices yet: a line-based connection needs one */
+static int pdo_line(const void *pdo)
+{
+    (void)pdo;
+    return -1;
 }
 
 /* a driver going away takes its timers with it */
@@ -2795,8 +3111,18 @@ static const struct ntk_export ntk_exports[] = {
     E(ExRaiseStatus),
     E(KeInitializeDpc),
     E(KeInsertQueueDpc),
-    A("KeRemoveQueueDpc", no),
-    A("KeFlushQueuedDpcs", nothing),
+    E(KeRemoveQueueDpc),
+    E(HalGetInterruptVector),
+    E(IoConnectInterrupt),
+    E(IoConnectInterruptEx),
+    E(IoDisconnectInterrupt),
+    E(IoDisconnectInterruptEx),
+    E(KeSynchronizeExecution),
+    E(KeAcquireInterruptSpinLock),
+    E(KeReleaseInterruptSpinLock),
+    E(IoReportResourceForDetection),
+    E(IoReportResourceUsage),
+    E(KeFlushQueuedDpcs),
     E(KeInitializeTimer),
     E(KeInitializeTimerEx),
     E(KeSetTimer),
@@ -3055,6 +3381,7 @@ int ntk_unload(const char *service)
             IoDeleteDevice(d->obj->device);
         timers_drop(d->image, d->size);
         threads_drop(d->image, d->size);
+        interrupts_drop(d->image, d->size);
         kfree(d->obj);
         kfree_pages(d->image);
         d->used = false;
@@ -3124,8 +3451,11 @@ static NTSTATUS send(struct dev_obj *dev, struct file_obj *file, uint8_t major, 
         return STATUS_INSUFFICIENT_RESOURCES;
     NTSTATUS s = DRIVER_CALL(fn(dev, irp));
     if (s == STATUS_PENDING) {
-        for (int i = 0; i < 5000 && irp->pending_returned != 2; i++)
-            hal_sleep_ms(1);
+        for (int i = 0; i < 5000 && irp->pending_returned != 2; i++) {
+            ntk_service();
+            if (irp->pending_returned != 2)
+                hal_sleep_ms(1);
+        }
         s = irp->pending_returned == 2 ? irp->status : STATUS_TIMEOUT;
     }
     if (info)

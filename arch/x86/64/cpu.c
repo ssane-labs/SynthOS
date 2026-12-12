@@ -145,6 +145,22 @@ void irq_install(int irq, irq_handler handler)
     irq_unmask(irq);
 }
 
+/* the handler a line has now, so that another can share the line by calling it first */
+irq_handler irq_current(int irq)
+{
+    return irq >= 0 && irq < 16 ? irq_handlers[irq] : NULL;
+}
+
+/* takes a line's handler away and masks the line, which nothing then answers */
+void irq_remove(int irq)
+{
+    if (irq < 0 || irq >= 16)
+        return;
+    irq_handlers[irq] = NULL;
+    uint16_t port = irq < 8 ? 0x21 : 0xa1;
+    outb(port, (uint8_t)(inb(port) | 1u << (irq & 7)));
+}
+
 static void cpuid_sub(uint32_t leaf, uint32_t sub, uint32_t r[4])
 {
     __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(sub));
