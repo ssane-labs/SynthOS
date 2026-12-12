@@ -1455,8 +1455,7 @@ static MS void *MmMapIoSpaceEx(uint64_t phys, size_t size, uint32_t protect)
 
 static MS uint64_t MmGetPhysicalAddress(void *va)
 {
-    uintptr_t v = (uintptr_t)va;
-    return v < 0x100000000ull ? (uint64_t)vmm_phys(va) | (v & 0xfff) : 0;
+    return vmm_phys_any((uintptr_t)va);
 }
 
 static MS uint8_t MmIsAddressValid(void *va)
@@ -1519,14 +1518,34 @@ static MS void IoFreeMdl(struct mdl *m)
     kfree(m);
 }
 
+/* the MDL's page list (MmGetMdlPfnArray), which DMA drivers read: present pages, written once first when the
+   device will write them, so a copy-on-write page is the process's own before its frame is handed out */
+static void mdl_pages(struct mdl *m, bool touch, bool write)
+{
+    uint8_t *va = (uint8_t *)m->start;
+    uint32_t n = (uint32_t)((m->offset + m->count + 0xfffu) >> 12);
+    uint64_t *pfn = (uint64_t *)(m + 1);
+    for (uint32_t i = 0; i < n; i++, va += 0x1000) {
+        volatile uint8_t *b = va + (i ? 0 : m->offset);
+        if (touch) {
+            uint8_t v = *b;
+            if (write)
+                *b = v;
+        }
+        pfn[i] = vmm_phys_any((uintptr_t)va) >> 12;
+    }
+}
+
 static MS void MmProbeAndLockPages(struct mdl *m, int mode, int op)
 {
-    (void)mode, (void)op;
+    (void)mode;
+    mdl_pages(m, true, op != 0);
     m->flags |= MDL_PAGES_LOCKED;
 }
 
 static MS void MmBuildMdlForNonPagedPool(struct mdl *m)
 {
+    mdl_pages(m, false, false);
     m->flags |= MDL_SOURCE_IS_NONPAGED_POOL;
     m->mapped = (uint8_t *)m->start + m->offset;
 }
@@ -3249,6 +3268,309 @@ static int pdo_line(const void *pdo)
     return p && p->line ? p->line : -1;
 }
 
+/* ---- DMA: an adapter per device, with the version 2 operations. There is no IOMMU and the heap is physically
+   contiguous, so a logical address is the physical one and map registers need no bounce buffers; memory sits
+   below 4 GiB, so 32-bit devices are fine too. */
+
+struct sg_elem { /* SCATTER_GATHER_ELEMENT */
+    uint64_t address;
+    uint32_t length, pad;
+    uint64_t reserved;
+};
+struct sg_list { /* SCATTER_GATHER_LIST */
+    uint32_t count, pad;
+    uint64_t reserved;
+    struct sg_elem e[];
+};
+struct dma_adapter { /* DMA_ADAPTER, then ours */
+    uint16_t version, size;
+    uint32_t pad;
+    const void *ops;
+    struct dev_obj *pdo;
+    uint32_t max_length;
+};
+typedef MS int (*dma_exec)(struct dev_obj *, void *, void *, void *); /* returns IO_ALLOCATION_ACTION */
+typedef MS void (*sg_exec)(struct dev_obj *, void *, struct sg_list *, void *);
+
+static uint32_t span_pages(const void *va, uint32_t len)
+{
+    return len ? (uint32_t)((((uintptr_t)va & 0xfff) + len + 0xfff) >> 12) : 0;
+}
+
+/* the physical address of va inside an MDL, from its page list when it has one */
+static uint64_t mdl_phys(const struct mdl *m, const uint8_t *va)
+{
+    const uint8_t *start = m->start;
+    if (m->flags & (MDL_PAGES_LOCKED | MDL_SOURCE_IS_NONPAGED_POOL) && va >= start) {
+        const uint64_t *pfn = (const uint64_t *)(m + 1);
+        size_t page = (size_t)(va - start) >> 12;
+        if (page < span_pages((uint8_t *)m->start + m->offset, m->count) && pfn[page])
+            return pfn[page] << 12 | ((uintptr_t)va & 0xfff);
+    }
+    return vmm_phys_any((uintptr_t)va);
+}
+
+/* the next physically contiguous run of an MDL chain: from va, at most len bytes */
+static uint32_t dma_run(const struct mdl *m, const uint8_t *va, uint32_t len, uint64_t *phys)
+{
+    *phys = mdl_phys(m, va);
+    uint32_t n = MIN(len, 0x1000u - (uint32_t)((uintptr_t)va & 0xfff));
+    while (n < len && mdl_phys(m, va + n) == *phys + n)
+        n += MIN(len - n, 0x1000u);
+    return n;
+}
+
+/* fills an S/G list for len bytes from va through the MDL chain; returns its element count */
+static uint32_t sg_fill(const struct mdl *m, const uint8_t *va, uint32_t len, struct sg_list *out, uint32_t cap)
+{
+    uint32_t count = 0;
+    while (m && len) {
+        const uint8_t *end = (const uint8_t *)m->start + m->offset + m->count;
+        if (va < (const uint8_t *)m->start + m->offset || va >= end) {
+            m = m->next;
+            if (m)
+                va = (const uint8_t *)m->start + m->offset;
+            continue;
+        }
+        uint32_t here = (uint32_t)MIN((size_t)len, (size_t)(end - va));
+        while (here) {
+            uint64_t phys;
+            uint32_t n = dma_run(m, va, here, &phys);
+            if (out && count < cap) {
+                out->e[count].address = phys;
+                out->e[count].length = n;
+                out->e[count].reserved = 0;
+            }
+            count++;
+            va += n, here -= n, len -= n;
+        }
+    }
+    if (out)
+        out->count = MIN(count, cap);
+    return count;
+}
+
+static uint32_t sg_pages(const struct mdl *m, const void *va, uint32_t len)
+{
+    (void)m;
+    return span_pages(va, len) + 1;
+}
+
+static MS void PutDmaAdapter(struct dma_adapter *a)
+{
+    kfree(a);
+}
+
+static MS void *AllocateCommonBuffer(struct dma_adapter *a, uint32_t len, uint64_t *logical, uint8_t cached)
+{
+    (void)a, (void)cached;
+    void *p = kmalloc_pages((len + 0xfffu) & ~0xfffu);
+    if (!p)
+        return NULL;
+    memset(p, 0, len);
+    if (logical)
+        *logical = vmm_phys(p);
+    return p;
+}
+
+static MS void FreeCommonBuffer(struct dma_adapter *a, uint32_t len, uint64_t logical, void *va, uint8_t cached)
+{
+    (void)a, (void)len, (void)logical, (void)cached;
+    kfree_pages(va);
+}
+
+/* the channel is free at once: the routine runs now, with the device's current request */
+static MS NTSTATUS AllocateAdapterChannel(struct dma_adapter *a, struct dev_obj *dev, uint32_t regs, dma_exec fn,
+                                          void *ctx)
+{
+    (void)a, (void)regs;
+    if (!fn)
+        return STATUS_INVALID_PARAMETER;
+    fn(dev, dev ? dev->current_irp : NULL, (void *)1, ctx);
+    return STATUS_SUCCESS;
+}
+
+static MS uint8_t FlushAdapterBuffers(struct dma_adapter *a, struct mdl *m, void *regs, void *va, uint32_t len,
+                                      uint8_t write)
+{
+    (void)a, (void)m, (void)regs, (void)va, (void)len, (void)write;
+    __asm__ volatile("mfence" ::: "memory");
+    return 1;
+}
+
+static MS void FreeAdapterChannel(struct dma_adapter *a)
+{
+    (void)a;
+}
+
+static MS void FreeMapRegisters(struct dma_adapter *a, void *regs, uint32_t n)
+{
+    (void)a, (void)regs, (void)n;
+}
+
+static MS uint64_t MapTransfer(struct dma_adapter *a, struct mdl *m, void *regs, void *va, uint32_t *len,
+                               uint8_t write)
+{
+    (void)a, (void)regs, (void)write;
+    uint64_t phys = 0;
+    if (m && len)
+        *len = dma_run(m, va, *len, &phys);
+    return phys;
+}
+
+static MS uint32_t GetDmaAlignment(struct dma_adapter *a)
+{
+    (void)a;
+    return 1;
+}
+
+static MS uint32_t ReadDmaCounter(struct dma_adapter *a)
+{
+    (void)a;
+    return 0;
+}
+
+static MS NTSTATUS GetScatterGatherList(struct dma_adapter *a, struct dev_obj *dev, struct mdl *m, void *va,
+                                        uint32_t len, sg_exec fn, void *ctx, uint8_t write)
+{
+    (void)a, (void)write;
+    uint32_t cap = sg_pages(m, va, len);
+    struct sg_list *sg = kzalloc(sizeof(*sg) + cap * sizeof(sg->e[0]));
+    if (!sg)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    sg_fill(m, va, len, sg, cap);
+    fn(dev, dev ? dev->current_irp : NULL, sg, ctx);
+    return STATUS_SUCCESS;
+}
+
+static MS void PutScatterGatherList(struct dma_adapter *a, struct sg_list *sg, uint8_t write)
+{
+    (void)a, (void)write;
+    kfree(sg);
+}
+
+static MS NTSTATUS CalculateScatterGatherList(struct dma_adapter *a, struct mdl *m, void *va, uint32_t len,
+                                              uint32_t *size, uint32_t *regs)
+{
+    (void)a;
+    uint32_t n = sg_pages(m, va, len);
+    if (size)
+        *size = (uint32_t)(sizeof(struct sg_list) + n * sizeof(struct sg_elem));
+    if (regs)
+        *regs = n;
+    return STATUS_SUCCESS;
+}
+
+static MS NTSTATUS BuildScatterGatherList(struct dma_adapter *a, struct dev_obj *dev, struct mdl *m, void *va,
+                                          uint32_t len, sg_exec fn, void *ctx, uint8_t write, void *buf,
+                                          uint32_t buf_len)
+{
+    (void)a, (void)write;
+    uint32_t need = sg_fill(m, va, len, NULL, 0);
+    if (!buf || buf_len < sizeof(struct sg_list) + need * sizeof(struct sg_elem))
+        return (NTSTATUS)0xc0000023u; /* STATUS_BUFFER_TOO_SMALL */
+    sg_fill(m, va, len, buf, need);
+    fn(dev, dev ? dev->current_irp : NULL, buf, ctx);
+    return STATUS_SUCCESS;
+}
+
+static MS NTSTATUS BuildMdlFromScatterGatherList(struct dma_adapter *a, struct sg_list *sg, struct mdl *orig,
+                                                 struct mdl **out)
+{
+    (void)a, (void)sg, (void)orig, (void)out;
+    return (NTSTATUS)0xc0000002u; /* STATUS_NOT_IMPLEMENTED */
+}
+
+static const struct {
+    uint32_t size, pad;
+    const void *fn[15];
+} dma_ops = {sizeof(dma_ops),
+             0,
+             {PutDmaAdapter, AllocateCommonBuffer, FreeCommonBuffer, AllocateAdapterChannel, FlushAdapterBuffers,
+              FreeAdapterChannel, FreeMapRegisters, MapTransfer, GetDmaAlignment, ReadDmaCounter,
+              GetScatterGatherList, PutScatterGatherList, CalculateScatterGatherList, BuildScatterGatherList,
+              BuildMdlFromScatterGatherList}};
+
+/* DEVICE_DESCRIPTION: Version, Master, ScatterGather, ..., MaximumLength at 32 */
+static MS struct dma_adapter *IoGetDmaAdapter(struct dev_obj *pdo, const uint8_t *desc, uint32_t *regs)
+{
+    if (!desc)
+        return NULL;
+    struct dma_adapter *a = kzalloc(sizeof(*a));
+    if (!a)
+        return NULL;
+    a->version = 1;
+    a->size = 16;
+    a->ops = &dma_ops;
+    a->pdo = pdo;
+    memcpy(&a->max_length, desc + 32, 4);
+    if (regs)
+        *regs = MIN(a->max_length / 0x1000u + 1, 256u);
+    return a;
+}
+
+static MS struct dma_adapter *HalGetAdapter(const uint8_t *desc, uint32_t *regs)
+{
+    return IoGetDmaAdapter(NULL, desc, regs);
+}
+
+/* BUS_INTERFACE_STANDARD from the PCI bus driver: config space and the DMA adapter of one device */
+static MS void bus_ref(void *ctx)
+{
+    (void)ctx;
+}
+
+static MS uint8_t bus_translate(void *ctx, uint64_t addr, uint32_t len, uint32_t *space, uint64_t *out)
+{
+    (void)ctx, (void)len;
+    if (space)
+        *space = *space; /* memory stays memory, ports stay ports */
+    if (out)
+        *out = addr;
+    return 1;
+}
+
+static MS struct dma_adapter *bus_dma(void *ctx, const uint8_t *desc, uint32_t *regs)
+{
+    return IoGetDmaAdapter(ctx, desc, regs);
+}
+
+static MS uint32_t bus_get(void *ctx, uint32_t type, void *buf, uint32_t offset, uint32_t len)
+{
+    struct pnp_dev *p = pnp_of(ctx);
+    (void)type;
+    return p ? HalGetBusDataByOffset(4, p->pci.bus, (uint32_t)p->pci.fn << 5 | p->pci.dev, buf, offset, len) : 0;
+}
+
+static MS uint32_t bus_set(void *ctx, uint32_t type, const void *buf, uint32_t offset, uint32_t len)
+{
+    struct pnp_dev *p = pnp_of(ctx);
+    (void)type;
+    return p ? HalSetBusDataByOffset(4, p->pci.bus, (uint32_t)p->pci.fn << 5 | p->pci.dev, buf, offset, len) : 0;
+}
+
+/* GUID_BUS_INTERFACE_STANDARD {496b8280-6f25-11d0-beaf-08002be2092f} */
+static const uint8_t guid_bus_standard[16] = {0x80, 0x82, 0x6b, 0x49, 0x25, 0x6f, 0xd0, 0x11,
+                                              0xbe, 0xaf, 0x08, 0x00, 0x2b, 0xe2, 0x09, 0x2f};
+
+/* IRP_MN_QUERY_INTERFACE on a PCI device: Parameters are InterfaceType, Size, Version, Interface */
+static NTSTATUS bus_interface(struct dev_obj *pdo, const struct stack_loc *s)
+{
+    const uint8_t *guid = (const uint8_t *)(uintptr_t)s->params[0];
+    uint16_t size = (uint16_t)s->params[1];
+    uint8_t *out = (uint8_t *)(uintptr_t)s->params[2];
+    if (!guid || !out || memcmp(guid, guid_bus_standard, 16))
+        return STATUS_NOT_SUPPORTED;
+    if (size < 64)
+        return STATUS_INVALID_PARAMETER;
+    const void *fns[6] = {bus_ref, bus_ref, bus_translate, bus_dma, bus_set, bus_get};
+    *(uint16_t *)out = 64;
+    *(uint16_t *)(out + 2) = 1;
+    memcpy(out + 8, &pdo, 8);
+    memcpy(out + 16, fns, sizeof(fns));
+    return STATUS_SUCCESS;
+}
+
 /* the bus driver's answers: start, stop and remove succeed, capabilities and the target relation are given, the
    rest keep the status the request came with */
 static MS NTSTATUS pdo_pnp(struct dev_obj *d, struct irp *irp)
@@ -3257,7 +3579,14 @@ static MS NTSTATUS pdo_pnp(struct dev_obj *d, struct irp *irp)
     struct pnp_dev *p = pnp_of(d);
     NTSTATUS st = irp->status;
     switch (s->minor) {
-    case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x17:
+    case IRP_MN_START_DEVICE: /* as Windows' PCI driver does: decoding and bus mastering on, so DMA reaches memory */
+        if (p) {
+            uint32_t cmd = pci_read(&p->pci, 4);
+            pci_write(&p->pci, 4, (cmd & 0xffff) | 0x7);
+        }
+        st = STATUS_SUCCESS;
+        break;
+    case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x17:
         st = STATUS_SUCCESS;
         break;
     case IRP_MN_QUERY_CAPABILITIES: { /* DEVICE_CAPABILITIES */
@@ -3272,6 +3601,10 @@ static MS NTSTATUS pdo_pnp(struct dev_obj *d, struct irp *irp)
         st = STATUS_SUCCESS;
         break;
     }
+    case 0x08: /* IRP_MN_QUERY_INTERFACE */
+        if (bus_interface(d, s) == STATUS_SUCCESS)
+            st = STATUS_SUCCESS;
+        break;
     case IRP_MN_QUERY_DEVICE_RELATIONS:
         if ((uint32_t)s->params[0] == 4) { /* TargetDeviceRelation: this device */
             void **rel = kzalloc(16);
@@ -3958,6 +4291,8 @@ static const struct ntk_export ntk_exports[] = {
     E(PoStartNextPowerIrp),
     E(PoSetPowerState),
     E(IoGetDeviceProperty),
+    E(IoGetDmaAdapter),
+    E(HalGetAdapter),
     E(IoRegisterDeviceInterface),
     E(IoSetDeviceInterfaceState),
     A("IoInvalidateDeviceRelations", nothing),
@@ -4372,8 +4707,10 @@ int ntk_ioctl(int h, uint32_t code, uint64_t in, uint32_t in_len, uint64_t out, 
         irp->system_buffer = sys;
         if (out && out_len) {
             m = IoAllocateMdl((void *)(uintptr_t)out, out_len, 0, 0, NULL);
-            if (m)
+            if (m) { /* locked as the I/O manager does: present, with its page list for DMA */
+                mdl_pages(m, true, method == 2);
                 m->flags |= MDL_MAPPED_TO_SYSTEM_VA | MDL_PAGES_LOCKED;
+            }
             irp->mdl = m;
         }
     } else { /* neither: the program's own addresses */
@@ -4420,8 +4757,10 @@ int ntk_rw(int h, bool write, uint64_t buf, uint32_t len, uint32_t *done)
         irp->system_buffer = sys;
     } else if (o->dev->flags & 0x10) { /* DO_DIRECT_IO */
         m = IoAllocateMdl((void *)(uintptr_t)buf, len, 0, 0, NULL);
-        if (m)
+        if (m) { /* a read fills the program's pages, a write only reads them */
+            mdl_pages(m, true, !write);
             m->flags |= MDL_MAPPED_TO_SYSTEM_VA | MDL_PAGES_LOCKED;
+        }
         irp->mdl = m;
     }
     irp->user_buffer = (void *)(uintptr_t)buf;

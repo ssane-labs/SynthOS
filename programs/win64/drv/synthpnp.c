@@ -3,11 +3,20 @@
    the device's memory and interrupt, and IRP_MN_REMOVE_DEVICE takes it all down again. */
 #include <ntddk.h>
 #include <initguid.h>
+#include <wdmguid.h>
 
 DEFINE_GUID(GUID_SYNTHPNP, 0x5b2a7e10, 0x4c1d, 0x4f6e, 0x9a, 0x2b, 0x31, 0x7c, 0x55, 0x0e, 0x8d, 0x42);
 
 #define IOCTL_STATE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x820, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_RAISE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x821, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_DMA CTL_CODE(FILE_DEVICE_UNKNOWN, 0x822, METHOD_OUT_DIRECT, FILE_ANY_ACCESS)
+#define IOCTL_DMA_RESULT CTL_CODE(FILE_DEVICE_UNKNOWN, 0x823, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define EDU_DMA_SRC 0x80
+#define EDU_DMA_DST 0x88
+#define EDU_DMA_COUNT 0x90
+#define EDU_DMA_CMD 0x98
+#define EDU_DMA_BUF 0x40000
+#define EDU_DMA_IRQ 0x100
 #define EDU_ID 0x00
 #define EDU_STATUS 0x24
 #define EDU_RAISE 0x60
@@ -25,6 +34,8 @@ typedef struct {
     NTSTATUS iface_status, connect_status;
     ULONG memory, interrupts, started, hwid;
     IO_REMOVE_LOCK lock;
+    ULONG dma[8]; /* the last DMA test's results */
+    PSCATTER_GATHER_LIST sg;
 } EXT;
 
 static UNICODE_STRING dev_name = RTL_CONSTANT_STRING(L"\\Device\\SynthPnp0");
@@ -215,18 +226,136 @@ static NTSTATUS on_create_close(PDEVICE_OBJECT dev, PIRP irp)
     return finish(irp, STATUS_SUCCESS, 0);
 }
 
+/* one transfer by the card's DMA engine, waited for through its interrupt; the card reaches only 28 bits */
+static NTSTATUS edu_dma(EXT *x, ULONGLONG src, ULONGLONG dst, ULONG count, BOOLEAN to_ram)
+{
+    LARGE_INTEGER second = {.QuadPart = -1000 * 10000LL};
+    KeClearEvent(&x->irq_done);
+    WRITE_REGISTER_ULONG((PULONG)(x->regs + EDU_DMA_SRC), (ULONG)src);
+    WRITE_REGISTER_ULONG((PULONG)(x->regs + EDU_DMA_SRC + 4), (ULONG)(src >> 32));
+    WRITE_REGISTER_ULONG((PULONG)(x->regs + EDU_DMA_DST), (ULONG)dst);
+    WRITE_REGISTER_ULONG((PULONG)(x->regs + EDU_DMA_DST + 4), (ULONG)(dst >> 32));
+    WRITE_REGISTER_ULONG((PULONG)(x->regs + EDU_DMA_COUNT), count);
+    WRITE_REGISTER_ULONG((PULONG)(x->regs + EDU_DMA_CMD), 1 | (to_ram ? 2 : 0) | 4);
+    return KeWaitForSingleObject(&x->irq_done, Executive, KernelMode, FALSE, &second);
+}
+
+static VOID got_sg(PDEVICE_OBJECT dev, PIRP irp, PSCATTER_GATHER_LIST sg, PVOID ctx)
+{
+    UNREFERENCED_PARAMETER(dev);
+    UNREFERENCED_PARAMETER(irp);
+    ((EXT *)ctx)->sg = sg;
+}
+
+/* the bus driver's BUS_INTERFACE_STANDARD, asked for down the stack as KMDF does */
+static NTSTATUS bus_interface(EXT *x, BUS_INTERFACE_STANDARD *bus)
+{
+    KEVENT done;
+    IO_STATUS_BLOCK io;
+    KeInitializeEvent(&done, NotificationEvent, FALSE);
+    PIRP irp = IoBuildSynchronousFsdRequest(IRP_MJ_PNP, x->lower, NULL, 0, NULL, &done, &io);
+    if (!irp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+    PIO_STACK_LOCATION st = IoGetNextIrpStackLocation(irp);
+    st->MinorFunction = IRP_MN_QUERY_INTERFACE;
+    st->Parameters.QueryInterface.InterfaceType = &GUID_BUS_INTERFACE_STANDARD;
+    st->Parameters.QueryInterface.Size = sizeof(*bus);
+    st->Parameters.QueryInterface.Version = 1;
+    st->Parameters.QueryInterface.Interface = (PINTERFACE)bus;
+    NTSTATUS s = IoCallDriver(x->lower, irp);
+    if (s == STATUS_PENDING) {
+        KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, NULL);
+        s = io.Status;
+    }
+    return s;
+}
+
+/* a pattern into the card from a common buffer, then back from the card into the caller's buffer through a
+   scatter/gather list of its pages */
+static VOID dma_test(EXT *x, PIRP irp, ULONG len)
+{
+    ULONG *r = x->dma;
+    RtlZeroMemory(r, sizeof(x->dma));
+    BUS_INTERFACE_STANDARD bus;
+    RtlZeroMemory(&bus, sizeof(bus));
+    NTSTATUS s = bus_interface(x, &bus);
+    r[0] = (ULONG)s;
+    if (!NT_SUCCESS(s) || !bus.GetDmaAdapter || !x->regs || !x->interrupt || !irp->MdlAddress)
+        return;
+    USHORT vendor = 0;
+    r[1] = bus.GetBusData(bus.Context, PCI_WHICHSPACE_CONFIG, &vendor, 0, 2) == 2 && vendor == 0x1234;
+    DEVICE_DESCRIPTION d;
+    RtlZeroMemory(&d, sizeof(d));
+    d.Version = DEVICE_DESCRIPTION_VERSION2;
+    d.Master = TRUE;
+    d.ScatterGather = TRUE;
+    d.Dma32BitAddresses = TRUE;
+    d.InterfaceType = PCIBus;
+    d.MaximumLength = 0x1000;
+    ULONG regs = 0;
+    PDMA_ADAPTER a = bus.GetDmaAdapter(bus.Context, &d, &regs);
+    bus.InterfaceDereference(bus.Context);
+    if (!a)
+        return;
+    r[2] = regs;
+    PHYSICAL_ADDRESS logical;
+    PUCHAR common = a->DmaOperations->AllocateCommonBuffer(a, 0x1000, &logical, FALSE);
+    if (common && (ULONGLONG)logical.QuadPart < 0x10000000ull) {
+        for (ULONG i = 0; i < 0x1000; i++)
+            common[i] = (UCHAR)(i * 7 + 3);
+        r[3] = edu_dma(x, (ULONGLONG)logical.QuadPart, EDU_DMA_BUF, 0x1000, FALSE) == STATUS_SUCCESS;
+    }
+    len = min(len, 0x1000u);
+    x->sg = NULL;
+    s = a->DmaOperations->GetScatterGatherList(a, x->self, irp->MdlAddress, MmGetMdlVirtualAddress(irp->MdlAddress),
+                                               len, got_sg, x, FALSE);
+    if (NT_SUCCESS(s) && x->sg) {
+        ULONG offset = 0;
+        r[4] = x->sg->NumberOfElements;
+        for (ULONG i = 0; i < x->sg->NumberOfElements; i++) {
+            PSCATTER_GATHER_ELEMENT e = &x->sg->Elements[i];
+            if ((ULONGLONG)e->Address.QuadPart + e->Length > 0x10000000ull) {
+                r[6]++; /* beyond what the card reaches */
+            } else if (edu_dma(x, EDU_DMA_BUF + offset, (ULONGLONG)e->Address.QuadPart, e->Length, TRUE) ==
+                       STATUS_SUCCESS) {
+                r[5] += e->Length;
+            }
+            offset += e->Length;
+        }
+        a->DmaOperations->FlushAdapterBuffers(a, irp->MdlAddress, NULL, MmGetMdlVirtualAddress(irp->MdlAddress), len,
+                                              FALSE);
+        a->DmaOperations->PutScatterGatherList(a, x->sg, FALSE);
+    }
+    if (common)
+        a->DmaOperations->FreeCommonBuffer(a, 0x1000, logical, common, FALSE);
+    r[7] = a->DmaOperations->GetDmaAlignment(a);
+    a->DmaOperations->PutDmaAdapter(a);
+}
+
 static NTSTATUS on_ioctl(PDEVICE_OBJECT dev, PIRP irp)
 {
     EXT *x = dev->DeviceExtension;
     PIO_STACK_LOCATION st = IoGetCurrentIrpStackLocation(irp);
     ULONG *r = irp->AssociatedIrp.SystemBuffer;
-    if (st->Parameters.DeviceIoControl.OutputBufferLength < 8 * sizeof(ULONG))
+    ULONG code = st->Parameters.DeviceIoControl.IoControlCode;
+    ULONG out_len = st->Parameters.DeviceIoControl.OutputBufferLength;
+    if (out_len < 8 * sizeof(ULONG))
         return finish(irp, STATUS_BUFFER_TOO_SMALL, 0);
     NTSTATUS s = IoAcquireRemoveLock(&x->lock, irp);
     if (!NT_SUCCESS(s))
         return finish(irp, s, 0);
+    if (code == IOCTL_DMA) {
+        dma_test(x, irp, out_len);
+        IoReleaseRemoveLock(&x->lock, irp);
+        return finish(irp, STATUS_SUCCESS, min(out_len, 0x1000u));
+    }
     RtlZeroMemory(r, 8 * sizeof(ULONG));
-    switch (st->Parameters.DeviceIoControl.IoControlCode) {
+    switch (code) {
+    case IOCTL_DMA_RESULT: /* bus interface, config read, map registers, to the card, elements, bytes back, out of
+                              reach, alignment */
+        RtlCopyMemory(r, x->dma, sizeof(x->dma));
+        break;
     case IOCTL_STATE: /* started, resources, the device answering, interrupt, interface, stack, hardware id */
         r[0] = x->started;
         r[1] = x->memory;

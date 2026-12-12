@@ -537,6 +537,19 @@ static uint64_t *high_pte(uint64_t va, bool create)
     return &t[(va >> 12) & 511];
 }
 
+/* the physical address behind any address of the current space, a program's above 4 GiB included; 0 where no
+   page is present */
+uint64_t vmm_phys_any(uint64_t v)
+{
+    if (enabled && v >> 32 && !(v >> 47)) {
+        uint64_t *e = high_pte(v, false);
+        return e && (*e & P_PRESENT) ? (*e & P_ADDR) | (v & 4095) : 0;
+    }
+    if (enabled && user_low(v) && !(pte_value(v & ~4095ull) & P_PRESENT))
+        return 0;
+    return vmm_phys((const void *)(uintptr_t)v);
+}
+
 static bool (*high_hook)(uint64_t address);
 
 void vmm_set_high_hook(bool (*fn)(uint64_t address))

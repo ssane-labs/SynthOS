@@ -45,6 +45,11 @@ static uint32_t phys_of(const void *ptr)
     return v;
 }
 
+uint64_t vmm_phys_any(uint64_t v)
+{
+    return vmm_phys((const void *)(uintptr_t)v);
+}
+
 uint32_t vmm_phys(const void *ptr)
 {
     return phys_of(ptr);

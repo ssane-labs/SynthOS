@@ -1668,6 +1668,8 @@ grep "pnp state" /tmp/pnp.txt
 pnp state 1 started 1 memory 1 irq 1 id 1 connect 0 iface 0 stack 2 hwid 1
 grep "pnp raise" /tmp/pnp.txt
 pnp raise 1 wait 0 isr 1 dpc 9
+grep "pnp dma" /tmp/pnp.txt
+pnp dma 1 1 bus 0 config 1 regs 2 to card 1 elements 1 back 4096 high 0 align 1 same 4096
 grep "pnp interface" /tmp/pnp.txt
 pnp interface 1 edu 1 open 1 started 1
 grep "pnp stop" /tmp/pnp.txt

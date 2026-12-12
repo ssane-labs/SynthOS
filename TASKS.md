@@ -943,7 +943,11 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
   линии прерывания после установки INF, IRP_MN_REMOVE_DEVICE при остановке, IoConnectInterruptEx (line‑based),
   интерфейсы устройств (IoRegisterDeviceInterface → SetupDi/CM_Get_Device_Interface_List, открытие по \\?\‑пути).
   Тест: kpnp64 + synthpnp.sys на QEMU edu.
-- [ ] DMA‑адаптеры (IoGetDmaAdapter), 32‑битные драйверы, KMDF (Wdf01000.sys).
+- [x] DMA: IoGetDmaAdapter/HalGetAdapter с операциями версии 2 (общие буферы, MapTransfer, scatter/gather),
+  BUS_INTERFACE_STANDARD у PCI‑PDO (IRP_MN_QUERY_INTERFACE: GetDmaAdapter, Get/SetBusData), списки страниц MDL
+  (MmGetMdlPfnArray) для direct I/O, физические адреса страниц программы выше 4 ГиБ (`vmm_phys_any`), Bus Master
+  при запуске устройства. Тест: `kpnp64` — edu копирует данные по DMA в буфер программы.
+- [ ] 32‑битные драйверы, KMDF (Wdf01000.sys).
 
 ## 53. Совместимость программ Windows (продолжение)
 

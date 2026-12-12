@@ -9,6 +9,8 @@
 
 #define IOCTL_STATE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x820, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_RAISE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x821, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_DMA CTL_CODE(FILE_DEVICE_UNKNOWN, 0x822, METHOD_OUT_DIRECT, FILE_ANY_ACCESS)
+#define IOCTL_DMA_RESULT CTL_CODE(FILE_DEVICE_UNKNOWN, 0x823, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 static const GUID guid_synthpnp = {0x5b2a7e10, 0x4c1d, 0x4f6e, {0x9a, 0x2b, 0x31, 0x7c, 0x55, 0x0e, 0x8d, 0x42}};
 
@@ -92,6 +94,22 @@ int main(void)
     memset(r, 0xff, sizeof(r));
     ok = DeviceIoControl(h, IOCTL_RAISE, NULL, 0, r, sizeof(r), &n, NULL);
     printf("pnp raise %d wait %lx isr %lu dpc %lu\n", ok, r[0], r[1], r[2]);
+
+    /* DMA: the card writes a pattern into 4 KiB of this buffer that starts mid-page, so it spans two pages: one
+       scatter/gather element when their frames happen to be adjacent, two when not */
+    unsigned char *page = VirtualAlloc(NULL, 0x3000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    unsigned char *buf = page + 0x800;
+    memset(buf, 0, 0x1000);
+    ok = page && DeviceIoControl(h, IOCTL_DMA, NULL, 0, buf, 0x1000, &n, NULL);
+    int same = 0;
+    for (int i = 0; page && i < 0x1000; i++)
+        same += buf[i] == (unsigned char)(i * 7 + 3);
+    memset(r, 0xff, sizeof(r));
+    BOOL got = DeviceIoControl(h, IOCTL_DMA_RESULT, NULL, 0, r, sizeof(r), &n, NULL);
+    printf("pnp dma %d %d bus %lx config %lu regs %lu to card %lu elements %d back %lu high %lu align %lu same %d\n",
+           ok, got, r[0], r[1], r[2], r[3], r[4] == 1 || r[4] == 2, r[5], r[6], r[7], same);
+    if (page)
+        VirtualFree(page, 0, MEM_RELEASE);
     CloseHandle(h);
 
     char ipath[300] = "";
