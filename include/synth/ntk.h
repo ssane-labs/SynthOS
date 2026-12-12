@@ -6,6 +6,7 @@
 /* Windows kernel drivers (.sys, x64) in the 64-bit kernel (kernel/ntk/ntk.c). Results are NTSTATUS values. */
 int ntk_load(const char *service, const char *path); /* path in the SynthOS file system */
 int ntk_unload(const char *service);
+void ntk_pnp_add(const char *service); /* the devices installed for a loaded driver: AddDevice, START_DEVICE */
 bool ntk_loaded(const char *service);
 bool ntk_device_exists(
     const char *name); /* \\.\Name, \DosDevices\Name or Name; also \\.\PhysicalDriveN, \\.\C: */

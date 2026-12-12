@@ -54,6 +54,40 @@ void pci_foreach(void (*fn)(const struct pci_device *d, void *ctx), void *ctx)
             }
 }
 
+struct pci_list_ctx {
+    struct pci_info *out;
+    int max, n;
+};
+
+static void pci_list_one(const struct pci_device *d, void *ctx)
+{
+    struct pci_list_ctx *c = ctx;
+    if (c->n >= c->max)
+        return;
+    struct pci_info *p = &c->out[c->n++];
+    uint32_t sub = (pci_read(d, 0x0c) >> 16 & 0x7f) == 0 ? pci_read(d, 0x2c) : 0;
+    p->bus = d->bus;
+    p->dev = d->dev;
+    p->fn = d->fn;
+    p->rev = (uint8_t)pci_read(d, 0x08);
+    p->vendor = d->vendor;
+    p->device = d->device;
+    p->subvendor = (uint16_t)sub;
+    p->subdevice = (uint16_t)(sub >> 16);
+    p->class_code = d->class_code;
+    p->subclass = d->subclass;
+    p->prog_if = d->prog_if;
+    p->irq = (uint8_t)pci_read(d, 0x3c);
+}
+
+/* every PCI function, in bus order; the subsystem ids only of ordinary functions (header type 0) */
+int pci_list(struct pci_info *out, int max)
+{
+    struct pci_list_ctx c = {out, max, 0};
+    pci_foreach(pci_list_one, &c);
+    return c.n;
+}
+
 /* A device another system left asleep (Windows' fast startup can leave the network card in D3) answers
    nothing until it is woken: its power state goes back to D0, which takes up to 10 ms. */
 void pci_power_on(const struct pci_device *d)

@@ -620,6 +620,22 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
 (ntoskrnl.exe, HAL, IRP, PnP, DPC/IRQL, NDIS‑обёртки) — по объёму это отдельная ОС, как ReactOS. Реалистичный
 первый шаг: NDIS‑обёртка для сетевых драйверов (как ndiswrapper в Linux) только для 64‑битного ядра.
 
+- [x] 42.1. Дерево устройств для программ Windows (setupapi/cfgmgr32). Сделано (64 бита, `kernel/win32/devtree.c`):
+  настоящие устройства PCI с кодами `PCI\VEN_…&DEV_…&SUBSYS_…&REV_…`, классы с GUID Windows (Display, Net,
+  HDC, USB, MEDIA, System…), интерфейсы устройств (`\\?\pci#…`), SetupDiGetClassDevs/EnumDeviceInfo/
+  GetDeviceRegistryProperty/GetDeviceInterfaceDetail, CM_Locate_DevNode/Get_Child/Get_Sibling/Get_Device_ID/
+  Get_Device_Interface_List и др. Программы, которые ищут видеокарту или сетевую карту через setupapi
+  (установщики драйверов, утилиты сведений о системе), видят их; с настоящими утилитами пока не проверено. В 32‑битном ядре места нет — там дерево пустое, как раньше.
+- [x] 42.2. Пакеты драйверов (INF). Сделано (64 бита, `kernel/win32/inf.c`): чтение INF (UTF‑16/UTF‑8/ANSI,
+  [Strings], %dirid%), SetupOpenInfFile/SetupFindFirstLine/SetupGetStringField и др., SetupCopyOEMInf (в
+  C:\Windows\INF\oemN.inf), SetupInstallFromInfSection, InstallHinfSection, UpdateDriverForPlugAndPlayDevices
+  (newdev.dll), DiInstallDriver, DriverPackagePreinstall/Install (difxapi.dll): выбор модели по коду устройства,
+  CopyFiles, AddReg, AddService, запись в Enum и Control\Class. Установщик драйвера с сайта производителя
+  проходит этап «установить INF» и регистрирует службу драйвера. Сам драйвер (.sys) пока не загружается.
+- [ ] 42.3. Загрузка драйверов ядра (.sys): эмуляция ntoskrnl/HAL (IoCreateDevice, символьные ссылки, IRP,
+  DeviceIoControl), служба SERVICE_KERNEL_DRIVER через StartService/NtLoadDriver. Начать с простых драйверов
+  без железа (как у утилит мониторинга и античитов); драйверы видеокарт (WDDM, dxgkrnl) — очень далеко.
+
 ## 43. Отзыв от 08.12.2026: стекло, Dock с ИИ, экран блокировки, значки, виджеты
 
 - [x] 43.1. Убрать размытие вокруг Dock, когда открыт ИИ; включать его отдельной настройкой (по умолчанию выключено).
@@ -917,8 +933,17 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
 - [x] `\\.\PhysicalDriveN` и `\\.\C:` для программ: чтение секторов, SetFilePointer, IOCTL геометрии, длины,
   номера устройства, STORAGE_QUERY_PROPERTY, экстентов тома, сведений о разделе. Запись на «сырой» диск
   запрещена (защита смонтированных файловых систем).
-- [ ] PnP (AddDevice, IRP_MJ_PNP), прерывания (IoConnectInterrupt), DMA‑адаптеры, системные потоки
-  (PsCreateSystemThread), 32‑битные драйверы.
+- [x] Системные потоки драйверов (PsCreateSystemThread/PsTerminateSystemThread, ожидание объекта потока,
+  ZwWaitForSingleObject) и рабочие элементы (IoAllocateWorkItem/IoQueueWorkItem(Ex), ExQueueWorkItem): у потока
+  свой стек, потоки идут по очереди, пока ждут или спят; очередь им дают ожидания ядра и ожидания самого драйвера.
+  Тест: `kdrvhw64` + `synthhw.sys`; тот же драйвер из 32‑битной программы — `wincompat driver`. `\\.\Global\Имя`.
+- [x] Прерывания для драйверов: `IoConnectInterrupt(Ex)`, `HalGetInterruptVector`, `KeSynchronizeExecution`, спин‑блокировки прерывания; ISR делит линию PIC с прежним обработчиком, DPC из ISR выполняются в `ntk_service()`. Тест: `kdrvhw64` + `synthhw.sys` на устройстве QEMU `edu`.
+- [x] Plug and Play: стеки устройств (IoAttachDeviceToDeviceStack, IofCallDriver, завершающие процедуры,
+  IoBuild*Request, remove‑блокировки), PCI‑PDO от шины, AddDevice и IRP_MN_START_DEVICE с ресурсами из BAR и
+  линии прерывания после установки INF, IRP_MN_REMOVE_DEVICE при остановке, IoConnectInterruptEx (line‑based),
+  интерфейсы устройств (IoRegisterDeviceInterface → SetupDi/CM_Get_Device_Interface_List, открытие по \\?\‑пути).
+  Тест: kpnp64 + synthpnp.sys на QEMU edu.
+- [ ] DMA‑адаптеры (IoGetDmaAdapter), 32‑битные драйверы, KMDF (Wdf01000.sys).
 
 ## 53. Совместимость программ Windows (продолжение)
 

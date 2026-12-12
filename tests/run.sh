@@ -1646,6 +1646,34 @@ grep "kdrv missing" /tmp/kdrv.txt
 kdrv missing 0 err 2
 grep "kdrv ntload" /tmp/kdrv.txt
 kdrv ntload 0 open 1 unload 0
+kdrvhw64 > /tmp/hwdrv.txt; grep "hwdrv start" /tmp/hwdrv.txt
+hwdrv start 1 err 0
+grep "hwdrv thread" /tmp/hwdrv.txt
+hwdrv thread 1 ticks 1 system 3 stopped 0 object 1
+grep "hwdrv handshake" /tmp/hwdrv.txt
+hwdrv handshake 1 pong 0 ended 0 ids 1 create 0
+grep "hwdrv again" /tmp/hwdrv.txt
+hwdrv again 1 pong 0 ended 0
+grep "hwdrv work" /tmp/hwdrv.txt
+hwdrv work 1 io 0 ex 0 value 37 item 1
+grep "hwdrv irq" /tmp/hwdrv.txt
+hwdrv irq 1 found 3 line 1 connect 0 isr 1 status 5 dpc 5 wait 0 sync 101
+grep "hwdrv stop" /tmp/hwdrv.txt
+hwdrv stop 1 state 1 thread end 0
+kpnp64 > /tmp/pnp.txt; grep "pnp install" /tmp/pnp.txt
+pnp install 1 copied 1 err 0 reboot 0
+grep "pnp service" /tmp/pnp.txt
+pnp service 1 state 4
+grep "pnp state" /tmp/pnp.txt
+pnp state 1 started 1 memory 1 irq 1 id 1 connect 0 iface 0 stack 2 hwid 1
+grep "pnp raise" /tmp/pnp.txt
+pnp raise 1 wait 0 isr 1 dpc 9
+grep "pnp interface" /tmp/pnp.txt
+pnp interface 1 edu 1 open 1 started 1
+grep "pnp stop" /tmp/pnp.txt
+pnp stop 1 state 1 removed 1 interface 0
+wincompat driver
+driver start=1/0 open=1 global=1 thread=1/1/3 work=1/37 stop=1/1 ntload=0/1/0
 EOF
     cat >> "$work/cases" <<'EOF'
 ls /mnt/hdcp1; cat /mnt/hdcp1/README.txt
@@ -1772,6 +1800,14 @@ audio64
 wasapi: Speakers (SynthOS Audio), flow 0, 1 device, mic no, 48000 Hz 2 ch float, buffer ok, again refused, early refused, full refused, volume 0.5, wakes ok, paced 1, clock 1, after stop kept, s16 ok, mp3 refused, resampled 1
 sys64 | grep dinput
 dinput load=1 create=0 devices=2 kbd=0 acquire=0 state=0 events=0 mouse=0 xinput=1167
+sys64 | grep devices64
+devices64 found=1 devinst=1 hw=PCI\VEN_1234&DEV_1111 need>0=1 path=\\?\pci
+sys64 | grep inf64
+inf64 open=1 class=Net key=Second int=16 fields=3
+wincompat devices
+devices count>0=1 display=PCI\VEN_1234&DEV_1111&SUBSYS_11001AF4&REV_02 class=Display instance=PCI\VEN_1234&DEV_1111 iface=\\?\pci#ven_1234&dev_111 cm=1 root=HTREE\ROOT\0 started=1 listed=1
+wincompat inf
+inf class=Display desc=SynthOS Test Display int=42 text=hello,   world strings=3 oem=1/oem part=1 update=1/0 reboot=0 devdesc=SynthOS Test Display service=synthtst file=1 type=1 value=42 image=\SystemRoot\System32\drivers\synthtst.sys none=0/e000020b
 EOF
 else
     # Direct3D 11, Core Audio and DirectInput for 64-bit programs are in the 64-bit kernel only: here they say so
@@ -2012,12 +2048,12 @@ left-0-0
 EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
         "$work/cases" | sed -e 's|^1  /tmp/auto.txt$|  /tmp/auto.txt|' > "$work/cases.native" &&
         mv "$work/cases.native" "$work/cases"
 elif [ "$NO_WIN64" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
         "$work/cases" > "$work/cases.native" && mv "$work/cases.native" "$work/cases"
 fi
 
@@ -2039,7 +2075,7 @@ v6peer="$v6peer $!"
 timeout 300 "$qemu" -drive format=raw,file="$work/disk.img" -drive format=raw,file="$work/fat.img" $foreign -m 64 \
     -device qemu-xhci,id=usb -device usb-kbd,bus=usb.0 -nic user,model=e1000 -display none -serial stdio \
     -netdev socket,id=v6,udp=127.0.0.1:$v6port,localaddr=127.0.0.1:$((v6port + 1)) \
-    -device e1000,netdev=v6,mac=52:54:00:12:34:57 < "$work/input" > "$work/output" 2>&1
+    -device e1000,netdev=v6,mac=52:54:00:12:34:57 -device edu < "$work/input" > "$work/output" 2>&1
 kill $v6peer 2>/dev/null
 
 [ -n "$server" ] && kill $server 2>/dev/null

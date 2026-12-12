@@ -120,6 +120,22 @@ void irq_install(int irq, irq_handler handler)
     irq_unmask(irq);
 }
 
+/* the handler a line has now, so that another can share the line by calling it first */
+irq_handler irq_current(int irq)
+{
+    return irq >= 0 && irq < 16 ? irq_handlers[irq] : NULL;
+}
+
+/* takes a line's handler away and masks the line, which nothing then answers */
+void irq_remove(int irq)
+{
+    if (irq < 0 || irq >= 16)
+        return;
+    irq_handlers[irq] = NULL;
+    uint16_t port = irq < 8 ? 0x21 : 0xa1;
+    outb(port, (uint8_t)(inb(port) | 1u << (irq & 7)));
+}
+
 /* Programs run at CPL 0 on their own stacks: when a program moves its stack into committed memory that has no page
    yet (Go's goroutine stacks), the page fault cannot push its frame and becomes a double fault. A task gate gives
    that one a stack of its own: the missing page is mapped and the task switch back retries the instruction. */

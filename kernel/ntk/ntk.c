@@ -7,11 +7,14 @@
    with the buffers of the request's method (buffered, direct with an MDL, or neither). Started from the
    service control manager (a service of type kernel driver) or NtLoadDriver; stopped by unloading it.
 
+   A driver's own system threads and work items take turns with each other on stacks of their own (below).
+
    What it is not: the Plug and Play manager, interrupts and DMA for hardware drivers, KMDF (WdfLdr) and the
    display driver model (dxgkrnl): a graphics card's driver from its maker's site needs all of these and the
    card itself; such a driver is refused with a message naming what it imports. Every import with no
    implementation here is bound to a stub that logs its name and returns STATUS_NOT_IMPLEMENTED. */
 #ifdef __x86_64__
+#include <synth/arch_win32.h>
 #include <synth/fmt.h>
 #include <synth/hal.h>
 #include <synth/heap.h>
@@ -181,7 +184,7 @@ struct device {
 };
 
 struct link {
-    char name[64]; /* what follows \DosDevices\ or \??\ */
+    char name[192]; /* what follows \DosDevices\ or \??\: a device interface's name is long */
     char target[64];
 };
 
@@ -302,10 +305,14 @@ static struct ustr *widen(const char *s)
 static const char *link_base(const char *name)
 {
     static const char *const prefixes[] = {
-        "\\DosDevices\\Global\\", "\\DosDevices\\", "\\??\\Global\\", "\\??\\", "\\GLOBAL??\\", "\\\\.\\"};
+        "\\DosDevices\\Global\\", "\\DosDevices\\", "\\??\\Global\\", "\\??\\", "\\GLOBAL??\\", "\\\\.\\", "\\\\?\\"};
     for (size_t i = 0; i < ARRAY_SIZE(prefixes); i++)
-        if (!str_ncasecmp(name, prefixes[i], strlen(prefixes[i])))
-            return name + strlen(prefixes[i]);
+        if (!str_ncasecmp(name, prefixes[i], strlen(prefixes[i]))) {
+            name += strlen(prefixes[i]);
+            if (!str_ncasecmp(name, "Global\\", 7)) /* \\.\Global\Name: hardware tools open their drivers so */
+                name += 7;
+            return name;
+        }
     return name;
 }
 
@@ -1577,6 +1584,67 @@ static MS void KeStallExecutionProcessor(uint32_t us)
         inb(0x80);
 }
 
+/* ---- system threads (PsCreateSystemThread) and work items. SynthOS runs a driver's code on the thread that
+   called it, so a driver's own threads take turns: each has its own stack, runs until it waits, sleeps or ends,
+   and the kernel's waits (ntk_service) and a driver's own waits outside its threads give them their turns. */
+
+#define MAX_THREADS 16
+#define THREAD_STACK (64 * 1024)
+#define THREAD_HANDLE_BASE 0x7d000000u
+#define THREAD_OBJECT 0x600 /* a KTHREAD's size; its dispatcher header is signalled when the thread ends */
+#define NO_WAKE (~0ull)
+
+enum { T_FREE, T_READY, T_WAITING, T_DONE };
+
+struct sys_thread {
+    int state;
+    uint8_t *stack;
+    uint32_t esp;
+    void(MS *fn)(void *);
+    void *ctx;
+    uint8_t *obj; /* the KTHREAD drivers wait for; kept until its driver goes */
+    struct dispatcher_header *wait_on;
+    uint64_t wake_at; /* hal_ticks_ms, or NO_WAKE */
+    NTSTATUS wait_result, exit_status;
+    uint32_t id;
+    uint8_t fpu_area[ARCH_FPU_AREA + 64];
+};
+
+static struct sys_thread threads[MAX_THREADS];
+static struct sys_thread *running; /* the driver thread on the processor now */
+static uint32_t sched_esp;         /* where a driver thread goes back to when it waits */
+static int threads_live;
+static uint8_t sched_fpu[ARCH_FPU_AREA + 64];
+
+static uint8_t *fpu_of(uint8_t *area)
+{
+    return (uint8_t *)(((uintptr_t)area + 63) & ~(uintptr_t)63);
+}
+
+/* gives the processor back to whoever ran the threads; the thread carries on from here when its turn comes */
+static void thread_yield(void)
+{
+    struct sys_thread *t = running;
+    arch_fpu_save(fpu_of(t->fpu_area));
+    arch_switch(&t->esp, sched_esp);
+    arch_fpu_restore(fpu_of(t->fpu_area));
+}
+
+/* a wait inside a driver thread: until h is signalled (h may be NULL) or ms pass (NO_WAKE: no end) */
+static NTSTATUS thread_wait(struct dispatcher_header *h, uint64_t ms)
+{
+    struct sys_thread *t = running;
+    t->wait_on = h;
+    t->wake_at = ms == NO_WAKE ? NO_WAKE : hal_ticks_ms() + ms;
+    t->wait_result = STATUS_SUCCESS;
+    t->state = T_WAITING;
+    thread_yield();
+    return t->wait_result;
+}
+
+static bool take(struct dispatcher_header *h);
+static void run_threads(void);
+
 static MS NTSTATUS KeDelayExecutionThread(int8_t mode, uint8_t alertable, const int64_t *interval)
 {
     (void)mode, (void)alertable;
@@ -1586,7 +1654,15 @@ static MS NTSTATUS KeDelayExecutionThread(int8_t mode, uint8_t alertable, const 
         uint64_t now = (time_now_ms() + 11644473600000ull) * 10000ull;
         ms = (uint64_t)t > now ? ((uint64_t)t - now) / 10000u : 0;
     }
-    hal_sleep_ms((uint32_t)MIN(ms, 60000u));
+    if (running) /* a driver thread lets the others run meanwhile */
+        return thread_wait(NULL, ms);
+    uint64_t end = hal_ticks_ms() + MIN(ms, 60000u);
+    while (threads_live && hal_ticks_ms() < end) { /* so do the driver's other calls, for its threads */
+        run_threads();
+        hal_sleep_ms(1);
+    }
+    if (hal_ticks_ms() < end)
+        hal_sleep_ms((uint32_t)(end - hal_ticks_ms()));
     return STATUS_SUCCESS;
 }
 
@@ -1667,6 +1743,9 @@ static bool take(struct dispatcher_header *h)
     return true;
 }
 
+static volatile int dpcs_queued; /* DPCs that interrupts queued (below) */
+static int interrupts_live;       /* ISRs connected (below): a DPC of theirs can set what a driver waits for */
+
 static MS NTSTATUS KeWaitForSingleObject(void *obj, int reason, int8_t mode, uint8_t alertable,
                                          const int64_t *timeout)
 {
@@ -1675,14 +1754,29 @@ static MS NTSTATUS KeWaitForSingleObject(void *obj, int reason, int8_t mode, uin
     uint64_t start = hal_ticks_ms(), limit = ~0ull;
     if (timeout)
         limit = *timeout < 0 ? (uint64_t)(-*timeout) / 10000u : 0;
+    if (running) { /* a driver thread waits in turn with the others */
+        if (take(h))
+            return STATUS_SUCCESS;
+        if (!limit)
+            return STATUS_TIMEOUT;
+        return thread_wait(h, limit == ~0ull ? NO_WAKE : limit);
+    }
     for (;;) {
         if (take(h))
             return STATUS_SUCCESS;
         if (hal_ticks_ms() - start >= limit)
             return STATUS_TIMEOUT;
-        if (timers_set && h->type >= 8 && h->type <= 9) { /* a timer: it fires while the driver waits */
+        /* a timer, a driver thread or an interrupt's DPC */
+        if ((timers_set && h->type >= 8 && h->type <= 9) || threads_live || interrupts_live || dpcs_queued) {
             ntk_service();
-            continue;
+            if (take(h))
+                return STATUS_SUCCESS;
+            if ((threads_live || interrupts_live) && hal_ticks_ms() - start <= 60000) {
+                hal_sleep_ms(1);
+                continue;
+            }
+            if (!threads_live && !interrupts_live)
+                continue;
         }
         if (hal_ticks_ms() - start > 10000) { /* nothing else can set it while this thread waits */
             klog("ntk: a driver waits for an object nobody signals; giving up");
@@ -1739,7 +1833,7 @@ static MS uint8_t KfRaiseIrql(uint8_t irql)
 
 static MS void *KeGetCurrentThread(void)
 {
-    return fake_thread;
+    return running ? running->obj : fake_thread;
 }
 
 static MS void *IoGetCurrentProcess(void)
@@ -1749,12 +1843,26 @@ static MS void *IoGetCurrentProcess(void)
 
 static MS uint64_t PsGetCurrentProcessId(void)
 {
-    return caller_pid;
+    return running ? 4 : caller_pid; /* driver threads belong to the System process */
 }
 
 static MS uint64_t PsGetCurrentThreadId(void)
 {
-    return caller_tid;
+    return running ? running->id : caller_tid;
+}
+
+static struct sys_thread *thread_of_object(const void *obj)
+{
+    for (int i = 0; i < MAX_THREADS; i++)
+        if (threads[i].obj && threads[i].obj == obj)
+            return &threads[i];
+    return NULL;
+}
+
+static MS uint64_t PsGetThreadId(void *thread)
+{
+    struct sys_thread *t = thread_of_object(thread);
+    return t ? t->id : caller_tid;
 }
 
 static MS uint64_t PsGetProcessId(void *p)
@@ -1842,10 +1950,75 @@ static MS void KeInitializeDpc(struct kdpc *d, void(MS *routine)(struct kdpc *, 
     d->context = ctx;
 }
 
+/* A DPC queued at an interrupt (an ISR's IoRequestDpc) waits here for ntk_service(); one queued anywhere else runs
+   at once, as the processor would get to it before the caller goes on. */
+#define MAX_DPCS 32
+static struct queued_dpc {
+    struct kdpc *dpc;
+    void *a1, *a2;
+} dpc_queue[MAX_DPCS];
+
 static MS uint8_t KeInsertQueueDpc(struct kdpc *d, void *a1, void *a2)
 {
-    d->routine(d, d->context, a1, a2);
-    return 1;
+    if (!hal_in_interrupt()) {
+        d->routine(d, d->context, a1, a2);
+        return 1;
+    }
+    for (int i = 0; i < MAX_DPCS; i++)
+        if (dpc_queue[i].dpc == d)
+            return 0; /* already queued */
+    for (int i = 0; i < MAX_DPCS; i++)
+        if (!dpc_queue[i].dpc) {
+            dpc_queue[i] = (struct queued_dpc){d, a1, a2};
+            dpcs_queued++;
+            return 1;
+        }
+    return 0;
+}
+
+static MS uint8_t KeRemoveQueueDpc(struct kdpc *d)
+{
+    uint32_t flags = hal_irq_save();
+    uint8_t found = 0;
+    for (int i = 0; i < MAX_DPCS; i++)
+        if (dpc_queue[i].dpc == d) {
+            dpc_queue[i].dpc = NULL;
+            dpcs_queued--;
+            found = 1;
+        }
+    hal_irq_restore(flags);
+    return found;
+}
+
+static int run_queued_dpc(struct queued_dpc q)
+{
+    q.dpc->routine(q.dpc, q.dpc->context, q.a1, q.a2);
+    return 0;
+}
+
+/* runs the DPCs that interrupts queued, each with interrupts on */
+static void run_dpcs(void)
+{
+    while (dpcs_queued > 0) {
+        struct queued_dpc q = {0};
+        uint32_t flags = hal_irq_save();
+        for (int i = 0; i < MAX_DPCS && !q.dpc; i++)
+            if (dpc_queue[i].dpc) {
+                q = dpc_queue[i];
+                dpc_queue[i].dpc = NULL;
+                dpcs_queued--;
+            }
+        hal_irq_restore(flags);
+        if (!q.dpc)
+            break;
+        DRIVER_CALL(run_queued_dpc(q));
+    }
+}
+
+static MS void KeFlushQueuedDpcs(void)
+{
+    if (!hal_in_interrupt())
+        run_dpcs();
 }
 
 static MS void KeInitializeTimer(struct dispatcher_header *t)
@@ -1929,9 +2102,10 @@ static int run_dpc(struct kdpc *d)
 void ntk_service(void)
 {
     static bool busy;
-    if (!timers_set || busy)
+    if ((!timers_set && !threads_live && !dpcs_queued) || busy || running || hal_in_interrupt())
         return;
     busy = true;
+    run_dpcs();
     uint64_t now = hal_ticks_ms();
     for (int i = 0; i < MAX_TIMERS; i++) {
         struct ktimer_slot *k = &timers[i];
@@ -1950,8 +2124,249 @@ void ntk_service(void)
         if (dpc && dpc->routine)
             DRIVER_CALL(run_dpc(dpc));
     }
+    run_threads();
     busy = false;
 }
+
+/* ---- interrupts
+
+   A driver's ISR is put on a PIC line next to whatever answered the line before (a line can be shared, as PCI
+   lines are): the line's old handler runs first, then each ISR connected to it, with the driver's GS and with the
+   floating-point registers kept for the code the interrupt stopped. A line's vector, as HalGetInterruptVector and
+   a device's resources give it, is VECTOR_BASE + the line. */
+#define MAX_INTERRUPTS 8
+#define VECTOR_BASE 0x30u
+#define DEVICE_IRQL 12
+#define KINTERRUPT_SIZE 0x100
+static struct kint {
+    uint8_t *obj; /* the KINTERRUPT the driver holds */
+    uint8_t(MS *isr)(void *, void *);
+    void *ctx;
+    int line;
+    uint32_t lock_flags;
+    uint32_t count;
+} kints[MAX_INTERRUPTS];
+static irq_handler line_before[16];
+static bool line_ours[16];
+static uint8_t irq_fpu[ARCH_FPU_AREA] __attribute__((aligned(64)));
+
+static int call_isr(struct kint *k)
+{
+    return k->isr(k->obj, k->ctx);
+}
+
+static void ntk_irq(struct regs *r)
+{
+    int line = (int)r->vector - 32;
+    if (line < 0 || line >= 16)
+        return;
+    if (line_before[line])
+        line_before[line](r);
+    bool saved = false;
+    for (int i = 0; i < MAX_INTERRUPTS; i++) {
+        struct kint *k = &kints[i];
+        if (!k->obj || k->line != line)
+            continue;
+        if (!saved)
+            arch_fpu_save(irq_fpu), saved = true;
+        if (DRIVER_CALL(call_isr(k)))
+            k->count++;
+    }
+    if (saved)
+        arch_fpu_restore(irq_fpu);
+}
+
+static int line_of_vector(uint32_t vector)
+{
+    if (vector >= VECTOR_BASE && vector < VECTOR_BASE + 16)
+        return (int)(vector - VECTOR_BASE);
+    return vector < 16 ? (int)vector : -1;
+}
+
+static MS uint32_t HalGetInterruptVector(int type, uint32_t bus, uint32_t level, uint32_t vector, uint8_t *irql,
+                                         uint64_t *affinity)
+{
+    (void)type, (void)bus, (void)vector;
+    if (level >= 16)
+        return 0;
+    if (irql)
+        *irql = DEVICE_IRQL;
+    if (affinity)
+        *affinity = 1;
+    return VECTOR_BASE + level;
+}
+
+static NTSTATUS connect_line(void **out, void *isr, void *ctx, int line)
+{
+    if (!out || !isr || line < 1 || line >= 16 || line == 2)
+        return STATUS_INVALID_PARAMETER;
+    uint8_t *obj = kzalloc(KINTERRUPT_SIZE);
+    if (!obj)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    *(uint16_t *)obj = 0x16; /* InterruptObject */
+    *(uint16_t *)(obj + 2) = KINTERRUPT_SIZE;
+    uint32_t flags = hal_irq_save();
+    struct kint *k = NULL;
+    for (int i = 0; i < MAX_INTERRUPTS && !k; i++)
+        if (!kints[i].obj)
+            k = &kints[i];
+    if (!k) {
+        hal_irq_restore(flags);
+        kfree(obj);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    *k = (struct kint){.obj = obj, .isr = (uint8_t(MS *)(void *, void *))isr, .ctx = ctx, .line = line};
+    interrupts_live++;
+    if (!line_ours[line]) {
+        line_before[line] = irq_current(line);
+        line_ours[line] = true;
+        irq_install(line, ntk_irq);
+    }
+    hal_irq_restore(flags);
+    *out = obj;
+    klog("ntk: interrupt connected on line %d", line);
+    return STATUS_SUCCESS;
+}
+
+static struct kint *kint_of(const void *obj)
+{
+    for (int i = 0; obj && i < MAX_INTERRUPTS; i++)
+        if (kints[i].obj == obj)
+            return &kints[i];
+    return NULL;
+}
+
+static void disconnect(struct kint *k)
+{
+    uint32_t flags = hal_irq_save();
+    int line = k->line;
+    uint8_t *obj = k->obj;
+    k->obj = NULL;
+    interrupts_live--;
+    bool left = false;
+    for (int i = 0; i < MAX_INTERRUPTS; i++)
+        left |= kints[i].obj && kints[i].line == line;
+    if (!left && line_ours[line]) {
+        line_ours[line] = false;
+        if (line_before[line])
+            irq_install(line, line_before[line]);
+        else
+            irq_remove(line);
+        line_before[line] = NULL;
+    }
+    hal_irq_restore(flags);
+    kfree(obj);
+}
+
+static MS NTSTATUS IoConnectInterrupt(void **out, void *isr, void *ctx, void *lock, uint32_t vector, uint8_t irql,
+                                      uint8_t sync_irql, int mode, uint8_t share, uint64_t mask, uint8_t floating)
+{
+    (void)lock, (void)irql, (void)sync_irql, (void)mode, (void)share, (void)mask, (void)floating;
+    return connect_line(out, isr, ctx, line_of_vector(vector));
+}
+
+static MS void IoDisconnectInterrupt(void *obj)
+{
+    struct kint *k = kint_of(obj);
+    if (k)
+        disconnect(k);
+}
+
+static int pdo_line(const void *pdo);
+
+/* IO_CONNECT_INTERRUPT_PARAMETERS: fully specified (1), line based (2), or message based (3), which falls back to
+   the device's line, as on a machine without MSI, and says so in Version */
+static MS NTSTATUS IoConnectInterruptEx(uint8_t *p)
+{
+    uint32_t *version = (uint32_t *)p;
+    void *pdo = *(void **)(p + 8);
+    void **out = *(void ***)(p + 16);
+    void *routine = *(void **)(p + 24), *ctx = *(void **)(p + 32);
+    switch (*version) {
+    case 1:
+        return connect_line(out, routine, ctx, line_of_vector(*(uint32_t *)(p + 52)));
+    case 2:
+        return connect_line(out, routine, ctx, pdo_line(pdo));
+    case 3: {
+        void *fallback = *(void **)(p + 56);
+        if (!fallback)
+            return STATUS_NOT_SUPPORTED;
+        NTSTATUS s = connect_line(out, fallback, ctx, pdo_line(pdo));
+        if (s >= 0)
+            *version = 2;
+        return s;
+    }
+    }
+    return STATUS_INVALID_PARAMETER;
+}
+
+static MS void IoDisconnectInterruptEx(uint8_t *p)
+{
+    struct kint *k = kint_of(*(void **)(p + 8));
+    if (k)
+        disconnect(k);
+}
+
+static MS uint8_t KeSynchronizeExecution(void *obj, uint8_t(MS *routine)(void *), void *ctx)
+{
+    (void)obj;
+    uint32_t flags = hal_irq_save();
+    uint8_t r = routine(ctx);
+    hal_irq_restore(flags);
+    return r;
+}
+
+static MS uint8_t KeAcquireInterruptSpinLock(void *obj)
+{
+    uint32_t flags = hal_irq_save();
+    struct kint *k = kint_of(obj);
+    if (k)
+        k->lock_flags = flags;
+    return 0;
+}
+
+static MS void KeReleaseInterruptSpinLock(void *obj, uint8_t irql)
+{
+    (void)irql;
+    struct kint *k = kint_of(obj);
+    hal_irq_restore(k ? k->lock_flags : 0x200);
+}
+
+static MS NTSTATUS IoReportResourceForDetection(void *drv, void *drv_list, uint32_t drv_size, void *dev,
+                                                void *dev_list, uint32_t dev_size, uint8_t *conflict)
+{
+    (void)drv, (void)drv_list, (void)drv_size, (void)dev, (void)dev_list, (void)dev_size;
+    if (conflict)
+        *conflict = 0;
+    return STATUS_SUCCESS;
+}
+
+static MS NTSTATUS IoReportResourceUsage(void *cls, void *drv, void *drv_list, uint32_t drv_size, void *dev,
+                                         void *dev_list, uint32_t dev_size, uint8_t override, uint8_t *conflict)
+{
+    (void)cls, (void)override;
+    return IoReportResourceForDetection(drv, drv_list, drv_size, dev, dev_list, dev_size, conflict);
+}
+
+/* a driver going away takes its interrupts and queued DPCs with it */
+static void interrupts_drop(const uint8_t *image, uint32_t size)
+{
+    for (int i = 0; i < MAX_INTERRUPTS; i++)
+        if (kints[i].obj && (const uint8_t *)(uintptr_t)kints[i].isr >= image &&
+            (const uint8_t *)(uintptr_t)kints[i].isr < image + size) {
+            klog("ntk: driver left an interrupt connected on line %d", kints[i].line);
+            disconnect(&kints[i]);
+        }
+    uint32_t flags = hal_irq_save();
+    for (int i = 0; i < MAX_DPCS; i++)
+        if (dpc_queue[i].dpc && (const uint8_t *)(uintptr_t)dpc_queue[i].dpc->routine >= image &&
+            (const uint8_t *)(uintptr_t)dpc_queue[i].dpc->routine < image + size) {
+            dpc_queue[i].dpc = NULL;
+            dpcs_queued--;
+        }
+    hal_irq_restore(flags);
+}
+
 
 /* a driver going away takes its timers with it */
 static void timers_drop(const uint8_t *image, uint32_t size)
@@ -1966,12 +2381,301 @@ static void timers_drop(const uint8_t *image, uint32_t size)
     }
 }
 
-static MS NTSTATUS PsCreateSystemThread(void **h, uint32_t access, void *attr, void *process, void *cid,
-                                        void *fn, void *ctx)
+static void thread_entry(void)
 {
-    (void)h, (void)access, (void)attr, (void)process, (void)cid, (void)fn, (void)ctx;
-    klog("ntk: a driver wants a system thread of its own; not supported");
-    return STATUS_INSUFFICIENT_RESOURCES;
+    struct sys_thread *t = running;
+    arch_fpu_restore(fpu_of(t->fpu_area));
+    t->fn(t->ctx);
+    t->exit_status = STATUS_SUCCESS;
+    t->state = T_DONE;
+    uint32_t dead;
+    arch_switch(&dead, sched_esp);
+    for (;;)
+        ;
+}
+
+/* the stack arch_switch starts a thread from: the flags, six saved registers, then thread_entry */
+static uint32_t thread_frame(uint8_t *top)
+{
+    uint64_t *sp = (uint64_t *)(((uintptr_t)top - 64) & ~(uintptr_t)15);
+    *--sp = 0;
+    *--sp = (uint64_t)(uintptr_t)thread_entry;
+    for (int i = 0; i < 6; i++)
+        *--sp = 0;
+    *--sp = 0x202;
+    return (uint32_t)(uintptr_t)sp;
+}
+
+/* a thread is the driver's while its code is in the driver's image */
+static bool thread_in(const struct sys_thread *t, const uint8_t *image, uint32_t size)
+{
+    uintptr_t f = (uintptr_t)t->fn;
+    return f >= (uintptr_t)image && f < (uintptr_t)image + size;
+}
+
+static NTSTATUS thread_start(void(MS *fn)(void *), void *ctx, void **handle, void **object)
+{
+    struct sys_thread *t = NULL;
+    for (int i = 0; i < MAX_THREADS && !t; i++)
+        if (threads[i].state == T_FREE && !threads[i].obj)
+            t = &threads[i];
+    for (int i = 0; i < MAX_THREADS && !t; i++) /* the object of a thread that ended long ago */
+        if (threads[i].state == T_FREE && !threads[i].stack)
+            t = &threads[i];
+    if (!t) {
+        klog("ntk: more than %d driver threads", MAX_THREADS);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    uint8_t *obj = t->obj ? t->obj : kzalloc(THREAD_OBJECT);
+    uint8_t *stack = kmalloc_pages(THREAD_STACK);
+    if (!obj || !stack) {
+        if (!t->obj)
+            kfree(obj);
+        if (stack)
+            kfree_pages(stack);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    memset(obj, 0, THREAD_OBJECT);
+    struct dispatcher_header *h = (struct dispatcher_header *)obj;
+    h->type = 6; /* ThreadObject */
+    h->size = 0x40; /* in longwords, as far as a byte holds */
+    h->list[0] = h->list[1] = &h->list[0];
+    uint64_t process = (uint64_t)(uintptr_t)fake_process;
+    memcpy(obj + 0xb8, &process, 8);
+    memcpy(obj + 0x220, &process, 8);
+    int index = (int)(t - threads);
+    static uint32_t next_id = 0x1000;
+    *t = (struct sys_thread){.state = T_READY, .stack = stack, .fn = fn, .ctx = ctx, .obj = obj,
+                             .wake_at = NO_WAKE, .id = next_id};
+    next_id += 4;
+    arch_fpu_save(fpu_of(t->fpu_area));
+    t->esp = thread_frame(stack + THREAD_STACK);
+    threads_live++;
+    if (handle)
+        *handle = (void *)(uintptr_t)(THREAD_HANDLE_BASE + (uint32_t)index * 4);
+    if (object)
+        *object = obj;
+    return STATUS_SUCCESS;
+}
+
+static struct sys_thread *thread_of_handle(void *h)
+{
+    uintptr_t v = (uintptr_t)h;
+    if (v < THREAD_HANDLE_BASE || v >= THREAD_HANDLE_BASE + MAX_THREADS * 4 || (v & 3))
+        return NULL;
+    struct sys_thread *t = &threads[(v - THREAD_HANDLE_BASE) / 4];
+    return t->obj ? t : NULL;
+}
+
+/* gives each driver thread that can run its turn, until all of them wait or end */
+static void run_threads(void)
+{
+    static bool busy;
+    if (!threads_live || running || busy || hal_in_interrupt())
+        return;
+    busy = true;
+    world_init();
+    for (int pass = 0; pass < 4; pass++) {
+        bool ran = false;
+        for (int i = 0; i < MAX_THREADS; i++) {
+            struct sys_thread *t = &threads[i];
+            if (t->state == T_WAITING) {
+                if (t->wait_on && take(t->wait_on)) {
+                    t->wait_result = STATUS_SUCCESS;
+                    t->state = T_READY;
+                } else if (t->wake_at != NO_WAKE && hal_ticks_ms() >= t->wake_at) {
+                    t->wait_result = t->wait_on ? STATUS_TIMEOUT : STATUS_SUCCESS;
+                    t->state = T_READY;
+                }
+            }
+            if (t->state != T_READY)
+                continue;
+            ran = true;
+            t->wait_on = NULL;
+            arch_fpu_save(fpu_of(sched_fpu));
+            uint64_t gs = rdmsr_(0xc0000101u);
+            wrmsr_(0xc0000101u, (uint64_t)(uintptr_t)fake_pcr);
+            uint64_t me = (uint64_t)(uintptr_t)t->obj, base = (uint64_t)(uintptr_t)fake_thread;
+            memcpy(fake_pcr + 0x188, &me, 8); /* KPRCB.CurrentThread */
+            running = t;
+            arch_switch(&sched_esp, t->esp);
+            running = NULL;
+            memcpy(fake_pcr + 0x188, &base, 8);
+            wrmsr_(0xc0000101u, gs);
+            arch_fpu_restore(fpu_of(sched_fpu));
+            if (t->state == T_DONE) {
+                ((struct dispatcher_header *)t->obj)->signal = 1;
+                kfree_pages(t->stack);
+                t->stack = NULL;
+                t->state = T_FREE;
+                threads_live--;
+            }
+        }
+        if (!ran)
+            break;
+    }
+    busy = false;
+}
+
+static MS NTSTATUS PsCreateSystemThread(void **h, uint32_t access, void *attr, void *process, void *cid,
+                                        void(MS *fn)(void *), void *ctx)
+{
+    (void)access, (void)attr, (void)process;
+    if (!fn)
+        return STATUS_INVALID_PARAMETER;
+    NTSTATUS st = thread_start(fn, ctx, h, NULL);
+    if (st == STATUS_SUCCESS && cid) { /* CLIENT_ID: the System process and the thread's id */
+        struct sys_thread *t = thread_of_handle(*h);
+        uint64_t ids[2] = {4, t ? t->id : 0};
+        memcpy(cid, ids, sizeof(ids));
+    }
+    return st;
+}
+
+static MS NTSTATUS PsTerminateSystemThread(NTSTATUS status)
+{
+    if (!running)
+        return STATUS_INVALID_PARAMETER; /* only a driver's own thread can end itself */
+    running->exit_status = status;
+    running->state = T_DONE;
+    uint32_t dead;
+    arch_switch(&dead, sched_esp);
+    for (;;)
+        ;
+}
+
+static MS NTSTATUS KeWaitForSingleObject(void *obj, int reason, int8_t mode, uint8_t alertable,
+                                         const int64_t *timeout);
+
+/* ZwWaitForSingleObject on the handle PsCreateSystemThread gave: waits for the thread to end */
+static MS NTSTATUS ZwWaitForSingleObject(void *h, uint8_t alertable, const int64_t *timeout)
+{
+    struct sys_thread *t = thread_of_handle(h);
+    if (!t)
+        return STATUS_INVALID_HANDLE;
+    return KeWaitForSingleObject(t->obj, 0, 0, alertable, timeout);
+}
+
+static MS NTSTATUS ZwYieldExecution(void)
+{
+    if (running)
+        thread_wait(NULL, 0);
+    else
+        run_threads();
+    return STATUS_SUCCESS;
+}
+
+static MS int32_t KeSetPriorityThread(void *thread, int32_t priority)
+{
+    (void)thread, (void)priority;
+    return 8;
+}
+
+static MS uint8_t PsIsSystemThread(void *thread)
+{
+    return thread_of_object(thread) != NULL;
+}
+
+/* work items run on a thread of their own, the way a system worker thread runs them */
+struct work_call {
+    int kind; /* 0 IoQueueWorkItem, 1 IoQueueWorkItemEx, 2 ExQueueWorkItem */
+    void *routine, *dev, *ctx, *item;
+};
+
+static MS void work_thread(void *arg)
+{
+    struct work_call w = *(struct work_call *)arg;
+    kfree(arg);
+    if (w.kind == 0)
+        ((void(MS *)(void *, void *))w.routine)(w.dev, w.ctx);
+    else if (w.kind == 1)
+        ((void(MS *)(void *, void *, void *))w.routine)(w.dev, w.ctx, w.item);
+    else
+        ((void(MS *)(void *))w.routine)(w.ctx);
+}
+
+static void work_queue(int kind, void *routine, void *dev, void *ctx, void *item)
+{
+    struct work_call *w = kzalloc(sizeof(*w));
+    if (!w || !routine) {
+        kfree(w);
+        return;
+    }
+    *w = (struct work_call){kind, routine, dev, ctx, item};
+    if (thread_start(work_thread, w, NULL, NULL) != STATUS_SUCCESS)
+        kfree(w);
+}
+
+struct io_work { /* what IoAllocateWorkItem returns: opaque to the driver */
+    void *dev;
+};
+
+static MS void *IoAllocateWorkItem(void *dev)
+{
+    struct io_work *w = kzalloc(sizeof(*w));
+    if (w)
+        w->dev = dev;
+    return w;
+}
+
+static MS void IoFreeWorkItem(void *item)
+{
+    kfree(item);
+}
+
+static MS void IoQueueWorkItem(struct io_work *item, void *routine, int queue, void *ctx)
+{
+    (void)queue;
+    if (item)
+        work_queue(0, routine, item->dev, ctx, item);
+}
+
+static MS void IoQueueWorkItemEx(struct io_work *item, void *routine, int queue, void *ctx)
+{
+    (void)queue;
+    if (item)
+        work_queue(1, routine, item->dev, ctx, item);
+}
+
+static MS uint32_t IoSizeofWorkItem(void)
+{
+    return sizeof(struct io_work);
+}
+
+static MS void IoInitializeWorkItem(void *dev, struct io_work *item)
+{
+    if (item)
+        item->dev = dev;
+}
+
+struct work_queue_item { /* WORK_QUEUE_ITEM */
+    void *list[2];
+    void *routine;
+    void *parameter;
+};
+
+static MS void ExQueueWorkItem(struct work_queue_item *item, int queue)
+{
+    (void)queue;
+    if (item)
+        work_queue(2, item->routine, NULL, item->parameter, item);
+}
+
+/* a driver going away takes its threads with it; one still running at that point is stopped where it waits */
+static void threads_drop(const uint8_t *image, uint32_t size)
+{
+    for (int i = 0; i < MAX_THREADS; i++) {
+        struct sys_thread *t = &threads[i];
+        if (!t->obj || !thread_in(t, image, size))
+            continue;
+        if (t->state != T_FREE) {
+            klog("ntk: a driver thread was still running when its driver unloaded; stopped");
+            kfree_pages(t->stack);
+            threads_live--;
+        }
+        kfree(t->obj);
+        memset(t, 0, sizeof(*t));
+    }
 }
 
 /* PCI configuration space (HAL) */
@@ -2054,10 +2758,14 @@ static MS void WRITE_PORT_ULONG(uintptr_t p, uint32_t v)
 static MS NTSTATUS ObReferenceObjectByHandle(void *h, uint32_t access, void *type, int8_t mode, void **obj,
                                              void *info)
 {
-    (void)h, (void)access, (void)type, (void)mode, (void)info;
+    (void)access, (void)type, (void)mode, (void)info;
+    struct sys_thread *t = thread_of_handle(h);
+    void *o = t ? t->obj : NULL;
+    if ((intptr_t)h == -2) /* NtCurrentThread() */
+        o = KeGetCurrentThread();
     if (obj)
-        *obj = NULL;
-    return STATUS_INVALID_HANDLE;
+        *obj = o;
+    return o ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
 }
 
 static MS intptr_t ObfReferenceObject(void *o)
@@ -2105,9 +2813,12 @@ static MS NTSTATUS IoCreateDevice(struct drv_obj *drv, uint32_t ext_size, const 
 
 static MS void IoDeleteDevice(struct dev_obj *d)
 {
-    for (int i = 0; i < MAX_DEVICES; i++)
+    for (int i = 0; i < MAX_DEVICES; i++) {
         if (devices[i].obj == d)
             devices[i].obj = NULL;
+        else if (devices[i].obj && devices[i].obj->attached == d) /* deleted without IoDetachDevice */
+            devices[i].obj->attached = NULL;
+    }
     for (int i = 0; i < MAX_OPEN; i++)
         if (opened[i].used && opened[i].dev == d)
             opened[i].dev = NULL;
@@ -2123,7 +2834,7 @@ static MS void IoDeleteDevice(struct dev_obj *d)
 
 static MS NTSTATUS IoCreateSymbolicLink(const struct ustr *link, const struct ustr *target)
 {
-    char l[96], t[64];
+    char l[200], t[64];
     narrow(link, l, sizeof(l));
     narrow(target, t, sizeof(t));
     for (int i = 0; i < MAX_LINKS; i++)
@@ -2138,7 +2849,7 @@ static MS NTSTATUS IoCreateSymbolicLink(const struct ustr *link, const struct us
 
 static MS NTSTATUS IoDeleteSymbolicLink(const struct ustr *link)
 {
-    char l[96];
+    char l[200];
     narrow(link, l, sizeof(l));
     for (int i = 0; i < MAX_LINKS; i++)
         if (links[i].name[0] && !str_casecmp(links[i].name, link_base(l))) {
@@ -2148,11 +2859,787 @@ static MS NTSTATUS IoDeleteSymbolicLink(const struct ustr *link)
     return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
+/* ---- requests going down a stack of devices
+
+   An IRP has a stack location for each device in the stack it is sent to. IoCallDriver moves to the next one down
+   and calls that device's driver; IoCompleteRequest walks back up, calling each completion routine an upper driver
+   set, until one wants the request back (STATUS_MORE_PROCESSING_REQUIRED) or the top is passed. Then the request is
+   finished as its sender asked: the status block written, the event set, a buffered result copied out, and a
+   request the I/O manager built freed. */
+#define SL_PENDING_RETURNED 0x01
+#define SL_INVOKE_ON_CANCEL 0x20
+#define SL_INVOKE_ON_SUCCESS 0x40
+#define SL_INVOKE_ON_ERROR 0x80
+#define IRP_BUFFERED_IO 0x10
+#define IRP_DEALLOCATE_BUFFER 0x20
+#define IRP_INPUT_OPERATION 0x40
+#define IRP_FREE_WHEN_DONE 0x80 /* in AllocationFlags: built by IoBuild*Request, freed when it completes */
+#define STATUS_MORE_PROCESSING_REQUIRED ((NTSTATUS)0xc0000016u)
+#define IRP_BYTES(n) (__builtin_offsetof(struct irp, stack) + (size_t)(n) * sizeof(struct stack_loc))
+
+static void irp_init(struct irp *irp, int8_t stacks)
+{
+    memset(irp, 0, IRP_BYTES(stacks));
+    irp->type = 6;
+    irp->size = (uint16_t)IRP_BYTES(stacks);
+    irp->stack_count = stacks;
+    irp->current_location = (int8_t)(stacks + 1);
+    irp->current_stack = &irp->stack[stacks]; /* one past the last: IoGetNextIrpStackLocation is the last */
+    irp->thread = fake_thread;
+    irp->thread_list[0] = irp->thread_list[1] = &irp->thread_list[0];
+}
+
+static MS struct irp *IoAllocateIrp(int8_t stacks, uint8_t charge)
+{
+    (void)charge;
+    if (stacks < 1)
+        stacks = 1;
+    struct irp *irp = kmalloc(IRP_BYTES(stacks));
+    if (irp)
+        irp_init(irp, stacks);
+    return irp;
+}
+
+static MS void IoInitializeIrp(struct irp *irp, uint16_t size, int8_t stacks)
+{
+    (void)size;
+    irp_init(irp, stacks);
+}
+
+static MS void IoFreeIrp(struct irp *irp)
+{
+    kfree(irp);
+}
+
+static MS void IoReuseIrp(struct irp *irp, NTSTATUS status)
+{
+    uint8_t flags = irp->alloc_flags;
+    irp_init(irp, irp->stack_count);
+    irp->alloc_flags = flags;
+    irp->status = status;
+}
+
+static struct dev_obj *top_of(struct dev_obj *d)
+{
+    while (d && d->attached)
+        d = d->attached;
+    return d;
+}
+
+static MS NTSTATUS IofCallDriver(struct dev_obj *dev, struct irp *irp)
+{
+    if (irp->current_location <= 1) {
+        klog("ntk: a request was sent further down than it has stack locations for");
+        return STATUS_INVALID_PARAMETER;
+    }
+    irp->current_location--;
+    struct stack_loc *s = --irp->current_stack;
+    s->device = dev;
+    typedef NTSTATUS(MS * dispatch_fn)(struct dev_obj *, struct irp *);
+    return ((dispatch_fn)dev->driver->major[s->major])(dev, irp);
+}
+
+static void irp_finish(struct irp *irp)
+{
+    if (irp->user_iosb) {
+        int64_t *iosb = irp->user_iosb;
+        iosb[0] = irp->status;
+        iosb[1] = (int64_t)irp->information;
+    }
+    if ((irp->flags & IRP_INPUT_OPERATION) && irp->system_buffer && irp->user_buffer && irp->status >= 0)
+        memcpy(irp->user_buffer, irp->system_buffer, (size_t)irp->information);
+    if (irp->flags & IRP_DEALLOCATE_BUFFER) {
+        kfree(irp->system_buffer);
+        irp->system_buffer = NULL;
+    }
+    if (irp->mdl && (irp->alloc_flags & IRP_FREE_WHEN_DONE)) {
+        IoFreeMdl(irp->mdl);
+        irp->mdl = NULL;
+    }
+    void *event = irp->user_event;
+    bool free_it = irp->alloc_flags & IRP_FREE_WHEN_DONE;
+    if (free_it)
+        kfree(irp);
+    if (event)
+        KeSetEvent(event, 0, 0);
+}
+
 static MS void IofCompleteRequest(struct irp *irp, int8_t boost)
 {
     (void)boost;
-    irp->pending_returned = 2; /* completed */
+    typedef NTSTATUS(MS * completion_fn)(struct dev_obj *, struct irp *, void *);
+    while (irp->current_location <= irp->stack_count) {
+        struct stack_loc *s = irp->current_stack;
+        irp->pending_returned = s->control & SL_PENDING_RETURNED;
+        completion_fn routine = (completion_fn)s->completion;
+        void *ctx = s->context;
+        uint8_t control = s->control;
+        s->minor = s->flags = s->control = 0;
+        s->completion = s->context = NULL;
+        irp->current_location++;
+        irp->current_stack++;
+        struct dev_obj *dev = irp->current_location <= irp->stack_count ? irp->current_stack->device : NULL;
+        bool call = routine && ((irp->status >= 0 && (control & SL_INVOKE_ON_SUCCESS)) ||
+                                (irp->status < 0 && (control & SL_INVOKE_ON_ERROR)) ||
+                                (irp->cancel && (control & SL_INVOKE_ON_CANCEL)));
+        if (call) {
+            if (routine(dev, irp, ctx) == STATUS_MORE_PROCESSING_REQUIRED)
+                return;
+        } else if (irp->pending_returned && irp->current_location <= irp->stack_count) {
+            irp->current_stack->control |= SL_PENDING_RETURNED;
+        }
+    }
+    irp_finish(irp);
 }
+
+static MS NTSTATUS IoSetCompletionRoutineEx(struct dev_obj *dev, struct irp *irp, void *routine, void *ctx,
+                                            uint8_t success, uint8_t error, uint8_t cancel)
+{
+    (void)dev;
+    struct stack_loc *s = irp->current_stack - 1;
+    s->completion = routine;
+    s->context = ctx;
+    s->control = (uint8_t)((success ? SL_INVOKE_ON_SUCCESS : 0) | (error ? SL_INVOKE_ON_ERROR : 0) |
+                           (cancel ? SL_INVOKE_ON_CANCEL : 0));
+    return STATUS_SUCCESS;
+}
+
+static MS uint8_t IoCancelIrp(struct irp *irp)
+{
+    irp->cancel = 1;
+    typedef void(MS * cancel_fn)(struct dev_obj *, struct irp *);
+    cancel_fn routine = (cancel_fn)irp->cancel_routine;
+    if (!routine)
+        return 0;
+    irp->cancel_routine = NULL;
+    struct dev_obj *dev = irp->current_location <= irp->stack_count ? irp->current_stack->device : NULL;
+    routine(dev, irp);
+    return 1;
+}
+
+/* IoBuildDeviceIoControlRequest: a request for another driver's device, buffers as the code's method says */
+static MS struct irp *IoBuildDeviceIoControlRequest(uint32_t code, struct dev_obj *dev, void *in, uint32_t in_len,
+                                                    void *out, uint32_t out_len, uint8_t internal, void *event,
+                                                    void *iosb)
+{
+    struct irp *irp = IoAllocateIrp(top_of(dev)->stack_size, 0);
+    if (!irp)
+        return NULL;
+    struct stack_loc *s = irp->current_stack - 1;
+    s->major = internal ? 0x0f : IRP_MJ_DEVICE_CONTROL;
+    s->params[0] = out_len;
+    s->params[1] = in_len;
+    s->params[2] = code;
+    unsigned method = code & 3;
+    if (method == 0) {
+        size_t n = MAX(MAX(in_len, out_len), 1u);
+        irp->system_buffer = kzalloc(n);
+        if (!irp->system_buffer) {
+            kfree(irp);
+            return NULL;
+        }
+        if (in && in_len)
+            memcpy(irp->system_buffer, in, in_len);
+        irp->flags = IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | (out && out_len ? IRP_INPUT_OPERATION : 0);
+        irp->user_buffer = out;
+    } else if (method == 3) {
+        s->params[3] = (uint64_t)(uintptr_t)in;
+        irp->user_buffer = out;
+    } else {
+        irp->system_buffer = in;
+        if (out && out_len) {
+            irp->mdl = IoAllocateMdl(out, out_len, 0, 0, NULL);
+            if (irp->mdl)
+                ((struct mdl *)irp->mdl)->flags |= MDL_MAPPED_TO_SYSTEM_VA | MDL_PAGES_LOCKED;
+        }
+        irp->user_buffer = out;
+    }
+    irp->user_event = event;
+    irp->user_iosb = iosb;
+    irp->alloc_flags |= IRP_FREE_WHEN_DONE;
+    return irp;
+}
+
+/* IoBuildSynchronousFsdRequest / IoBuildAsynchronousFsdRequest: a read, write, flush or shutdown */
+static MS struct irp *IoBuildAsynchronousFsdRequest(uint32_t major, struct dev_obj *dev, void *buf, uint32_t len,
+                                                    const int64_t *offset, void *iosb)
+{
+    struct dev_obj *top = top_of(dev);
+    struct irp *irp = IoAllocateIrp(top->stack_size, 0);
+    if (!irp)
+        return NULL;
+    struct stack_loc *s = irp->current_stack - 1;
+    s->major = (uint8_t)major;
+    if (major == IRP_MJ_READ || major == IRP_MJ_WRITE) {
+        s->params[0] = len;
+        s->params[2] = offset ? (uint64_t)*offset : 0;
+        irp->user_buffer = buf;
+        if (top->flags & 4) { /* DO_BUFFERED_IO */
+            irp->system_buffer = kzalloc(MAX(len, 1u));
+            if (irp->system_buffer && major == IRP_MJ_WRITE && buf)
+                memcpy(irp->system_buffer, buf, len);
+            irp->flags = IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | (major == IRP_MJ_READ ? IRP_INPUT_OPERATION : 0);
+        } else if (top->flags & 0x10) { /* DO_DIRECT_IO */
+            irp->mdl = IoAllocateMdl(buf, len, 0, 0, NULL);
+            if (irp->mdl)
+                ((struct mdl *)irp->mdl)->flags |= MDL_MAPPED_TO_SYSTEM_VA | MDL_PAGES_LOCKED;
+        }
+    }
+    irp->user_iosb = iosb;
+    irp->alloc_flags |= IRP_FREE_WHEN_DONE;
+    return irp;
+}
+
+static MS struct irp *IoBuildSynchronousFsdRequest(uint32_t major, struct dev_obj *dev, void *buf, uint32_t len,
+                                                   const int64_t *offset, void *event, void *iosb)
+{
+    struct irp *irp = IoBuildAsynchronousFsdRequest(major, dev, buf, len, offset, iosb);
+    if (irp)
+        irp->user_event = event;
+    return irp;
+}
+
+/* ---- stacks of devices: a filter or function driver attached above another device */
+
+static MS struct dev_obj *IoGetAttachedDevice(struct dev_obj *d)
+{
+    return top_of(d);
+}
+
+static MS struct dev_obj *IoAttachDeviceToDeviceStack(struct dev_obj *src, struct dev_obj *target)
+{
+    struct dev_obj *top = top_of(target);
+    if (!src || !top || top == src)
+        return NULL;
+    top->attached = src;
+    src->stack_size = (int8_t)(top->stack_size + 1);
+    klog("ntk: a device attached above another, %d stack locations", src->stack_size);
+    return top;
+}
+
+static MS NTSTATUS IoAttachDeviceToDeviceStackSafe(struct dev_obj *src, struct dev_obj *target,
+                                                   struct dev_obj **attached_to)
+{
+    struct dev_obj *top = IoAttachDeviceToDeviceStack(src, target);
+    if (attached_to)
+        *attached_to = top;
+    return top ? STATUS_SUCCESS : (NTSTATUS)0xc000000eu; /* STATUS_NO_SUCH_DEVICE */
+}
+
+static MS NTSTATUS IoAttachDevice(struct dev_obj *src, const struct ustr *name, struct dev_obj **attached_to)
+{
+    char n[64];
+    narrow(name, n, sizeof(n));
+    struct dev_obj *target = NULL;
+    for (int i = 0; i < MAX_DEVICES && !target; i++)
+        if (devices[i].obj && !str_casecmp(devices[i].name, n))
+            target = devices[i].obj;
+    if (!target)
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    return IoAttachDeviceToDeviceStackSafe(src, target, attached_to);
+}
+
+static MS void IoDetachDevice(struct dev_obj *target)
+{
+    if (target)
+        target->attached = NULL;
+}
+
+/* the device below one in its stack, with a reference the caller drops */
+static MS struct dev_obj *IoGetLowerDeviceObject(struct dev_obj *d)
+{
+    for (int i = 0; d && i < MAX_DEVICES; i++)
+        if (devices[i].obj && devices[i].obj->attached == d)
+            return devices[i].obj;
+    return NULL;
+}
+
+static MS struct dev_obj *IoGetDeviceAttachmentBaseRef(struct dev_obj *d)
+{
+    struct dev_obj *below;
+    while ((below = IoGetLowerDeviceObject(d)))
+        d = below;
+    return d;
+}
+
+/* IO_REMOVE_LOCK: Removed, three reserved bytes, IoCount, then an event */
+static MS void IoInitializeRemoveLockEx(uint8_t *lock, uint32_t tag, uint32_t minutes, uint32_t high, uint32_t size)
+{
+    (void)tag, (void)minutes, (void)high;
+    memset(lock, 0, MIN(size, 32u));
+    *(int32_t *)(lock + 4) = 1;
+}
+
+static MS NTSTATUS IoAcquireRemoveLockEx(uint8_t *lock, void *tag, const char *file, uint32_t line, uint32_t size)
+{
+    (void)tag, (void)file, (void)line, (void)size;
+    if (lock[0])
+        return (NTSTATUS)0xc0000056u; /* STATUS_DELETE_PENDING */
+    (*(int32_t *)(lock + 4))++;
+    return STATUS_SUCCESS;
+}
+
+static MS void IoReleaseRemoveLockEx(uint8_t *lock, void *tag, uint32_t size)
+{
+    (void)tag, (void)size;
+    (*(int32_t *)(lock + 4))--;
+}
+
+static MS void IoReleaseRemoveLockAndWaitEx(uint8_t *lock, void *tag, uint32_t size)
+{
+    (void)tag, (void)size;
+    lock[0] = 1;
+    *(int32_t *)(lock + 4) -= 2; /* this caller's hold and the one the lock started with */
+}
+
+static MS void PoStartNextPowerIrp(struct irp *irp)
+{
+    (void)irp;
+}
+
+static MS uint32_t PoSetPowerState(struct dev_obj *dev, int type, uint32_t state)
+{
+    (void)dev, (void)type;
+    return state;
+}
+
+/* ---- Plug and Play
+
+   A driver an INF installed for PCI devices (inf.c writes the device's Service) is started the way Windows starts
+   it: after DriverEntry, its AddDevice gets a physical device object for each such device, which the PCI bus driver
+   here owns, and the stack the driver builds on it gets IRP_MN_START_DEVICE with the device's resources: its BARs
+   as memory and port ranges and its line as an interrupt. Stopping the driver removes the devices first. */
+#define IRP_MJ_POWER 0x16
+#define IRP_MJ_SYSTEM_CONTROL 0x17
+#define IRP_MJ_PNP 0x1b
+#define IRP_MN_START_DEVICE 0x00
+#define IRP_MN_REMOVE_DEVICE 0x02
+#define IRP_MN_QUERY_DEVICE_RELATIONS 0x07
+#define IRP_MN_QUERY_CAPABILITIES 0x09
+#define MAX_PNP 8
+#define SPDRP_SERVICE 4u
+#define SPDRP_BUSNUMBER 0x15u
+#define SPDRP_ADDRESS 0x1cu
+int w32_dev_count(void);
+bool w32_dev_property(int i, uint32_t spdrp, char *text, size_t cap);
+bool w32_dev_instance(int i, char *out, size_t cap);
+bool w32_dev_interface(int i, const void *guid, bool on);
+
+static struct pnp_dev {
+    struct dev_obj *pdo;
+    struct drv_obj *driver; /* the function driver whose AddDevice took it */
+    int index;              /* in devtree.c's list */
+    struct pci_device pci;
+    uint8_t line;
+    bool started;
+} pnp[MAX_PNP];
+static struct drv_obj *bus_driver; /* the PCI bus driver: the owner of the physical device objects */
+
+static struct pnp_dev *pnp_of(const struct dev_obj *pdo)
+{
+    for (int i = 0; pdo && i < MAX_PNP; i++)
+        if (pnp[i].pdo == pdo)
+            return &pnp[i];
+    return NULL;
+}
+
+static int pdo_line(const void *pdo)
+{
+    struct pnp_dev *p = pnp_of(pdo);
+    return p && p->line ? p->line : -1;
+}
+
+/* the bus driver's answers: start, stop and remove succeed, capabilities and the target relation are given, the
+   rest keep the status the request came with */
+static MS NTSTATUS pdo_pnp(struct dev_obj *d, struct irp *irp)
+{
+    struct stack_loc *s = irp->current_stack;
+    struct pnp_dev *p = pnp_of(d);
+    NTSTATUS st = irp->status;
+    switch (s->minor) {
+    case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x17:
+        st = STATUS_SUCCESS;
+        break;
+    case IRP_MN_QUERY_CAPABILITIES: { /* DEVICE_CAPABILITIES */
+        uint8_t *caps = (uint8_t *)(uintptr_t)s->params[0];
+        if (caps && p) {
+            *(uint32_t *)(caps + 4) |= 1u << 6;                                 /* UniqueID */
+            *(uint32_t *)(caps + 8) = (uint32_t)p->pci.dev << 16 | p->pci.fn; /* Address */
+            *(uint32_t *)(caps + 0x0c) = 0xffffffffu;                           /* UINumber */
+            for (int i = 0; i < 7; i++)                                         /* DeviceState: D0 when working */
+                *(uint32_t *)(caps + 0x10 + 4 * i) = i == 1 ? 1 : 4;
+        }
+        st = STATUS_SUCCESS;
+        break;
+    }
+    case IRP_MN_QUERY_DEVICE_RELATIONS:
+        if ((uint32_t)s->params[0] == 4) { /* TargetDeviceRelation: this device */
+            void **rel = kzalloc(16);
+            if (rel) {
+                *(uint32_t *)rel = 1;
+                rel[1] = d;
+                irp->information = (uint64_t)(uintptr_t)rel;
+                st = STATUS_SUCCESS;
+            }
+        }
+        break;
+    }
+    irp->status = st;
+    IofCompleteRequest(irp, 0);
+    return st;
+}
+
+static MS NTSTATUS pdo_power(struct dev_obj *d, struct irp *irp)
+{
+    (void)d;
+    irp->status = STATUS_SUCCESS;
+    IofCompleteRequest(irp, 0);
+    return STATUS_SUCCESS;
+}
+
+static MS NTSTATUS pdo_other(struct dev_obj *d, struct irp *irp)
+{
+    (void)d;
+    NTSTATUS st = irp->status;
+    IofCompleteRequest(irp, 0);
+    return st;
+}
+
+static bool bus_init(void)
+{
+    if (bus_driver)
+        return true;
+    bus_driver = kzalloc(sizeof(*bus_driver) + 64);
+    if (!bus_driver)
+        return false;
+    bus_driver->type = 4;
+    bus_driver->size = sizeof(*bus_driver);
+    bus_driver->extension = (uint8_t *)(bus_driver + 1);
+    memcpy(bus_driver->extension, &bus_driver, 8);
+    struct ustr *name = widen("\\Driver\\PCI");
+    if (name)
+        bus_driver->name = *name;
+    for (int i = 0; i < IRP_MJ_COUNT; i++)
+        bus_driver->major[i] = (void *)pdo_other;
+    bus_driver->major[IRP_MJ_PNP] = (void *)pdo_pnp;
+    bus_driver->major[IRP_MJ_POWER] = (void *)pdo_power;
+    return true;
+}
+
+/* a PnP request down the device's stack, waited for */
+static NTSTATUS pnp_request(struct dev_obj *pdo, uint8_t minor, uint64_t p0, uint64_t p1)
+{
+    struct dev_obj *top = top_of(pdo);
+    struct irp *irp = IoAllocateIrp(top->stack_size, 0);
+    if (!irp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    struct dispatcher_header done = {0};
+    irp->status = STATUS_NOT_SUPPORTED;
+    irp->user_event = &done;
+    struct stack_loc *s = irp->current_stack - 1;
+    s->major = IRP_MJ_PNP;
+    s->minor = minor;
+    s->params[0] = p0;
+    s->params[1] = p1;
+    NTSTATUS st = DRIVER_CALL(IofCallDriver(top, irp));
+    for (int i = 0; i < 5000 && st == STATUS_PENDING && !done.signal; i++) {
+        ntk_service();
+        if (!done.signal)
+            hal_sleep_ms(1);
+    }
+    if (!done.signal) {
+        irp->user_event = NULL;
+        return st == STATUS_PENDING ? STATUS_TIMEOUT : st;
+    }
+    st = irp->status;
+    kfree(irp);
+    return st;
+}
+
+/* a BAR's size, found as the bus driver finds it: all ones written with decoding off, the mask read back */
+static uint32_t bar_size(const struct pci_device *d, uint8_t off, uint32_t v)
+{
+    uint32_t flags = hal_irq_save();
+    uint32_t cmd = pci_read(d, 4) & 0xffff;
+    pci_write(d, 4, cmd & ~3u);
+    pci_write(d, off, 0xffffffffu);
+    uint32_t m = pci_read(d, off);
+    pci_write(d, off, v);
+    pci_write(d, 4, cmd);
+    hal_irq_restore(flags);
+    m &= v & 1 ? ~3u : ~0xfu;
+    if (v & 1)
+        m |= 0xffff0000u;
+    return m ? ~m + 1 : 0;
+}
+
+/* CM_RESOURCE_LIST with one full descriptor; the partial ones are 20 bytes each, packed to 4 */
+static uint8_t *resource_list(const struct pnp_dev *p, bool translated)
+{
+    uint8_t *l = kzalloc(0x14 + 8 * 20);
+    if (!l)
+        return NULL;
+    *(uint32_t *)l = 1;
+    *(uint32_t *)(l + 4) = 5; /* PCIBus */
+    *(uint32_t *)(l + 8) = p->pci.bus;
+    *(uint16_t *)(l + 0x0c) = 1;
+    *(uint16_t *)(l + 0x0e) = 1;
+    uint32_t n = 0;
+    for (int b = 0; b < 6 && n < 7; b++) {
+        uint8_t off = (uint8_t)(0x10 + 4 * b);
+        uint32_t v = pci_read(&p->pci, off);
+        if (!v || v == 0xffffffffu)
+            continue;
+        uint32_t size = bar_size(&p->pci, off, v);
+        uint64_t start = v & (v & 1 ? ~3u : ~0xfu);
+        if (!(v & 1) && (v >> 1 & 3) == 2 && b < 5) /* 64-bit: the next BAR holds the high half */
+            start |= (uint64_t)pci_read(&p->pci, (uint8_t)(off + 4)) << 32, b++;
+        if (!size)
+            continue;
+        uint8_t *d = l + 0x14 + 20 * n++;
+        d[0] = v & 1 ? 1 : 3; /* CmResourceTypePort, CmResourceTypeMemory */
+        d[1] = 1;             /* CmResourceShareDeviceExclusive */
+        *(uint16_t *)(d + 2) = v & 1 ? 1 : 0; /* CM_RESOURCE_PORT_IO, CM_RESOURCE_MEMORY_READ_WRITE */
+        memcpy(d + 4, &start, 8);
+        memcpy(d + 12, &size, 4);
+    }
+    if (p->line) {
+        uint8_t *d = l + 0x14 + 20 * n++;
+        d[0] = 2; /* CmResourceTypeInterrupt */
+        d[1] = 3; /* CmResourceShareShared */
+        uint32_t level = p->line, vector = translated ? VECTOR_BASE + p->line : p->line;
+        uint64_t affinity = 1;
+        memcpy(d + 4, &level, 4);
+        memcpy(d + 8, &vector, 4);
+        memcpy(d + 12, &affinity, 8);
+    }
+    *(uint32_t *)(l + 0x10) = n;
+    return l;
+}
+
+static int parse_uint(const char *s)
+{
+    int v = 0;
+    while (*s >= '0' && *s <= '9')
+        v = v * 10 + (*s++ - '0');
+    return v;
+}
+
+static struct drv_obj *driver_named(const char *service)
+{
+    for (int i = 0; i < MAX_DRIVERS; i++)
+        if (drivers[i].used && !str_casecmp(drivers[i].name, service))
+            return drivers[i].obj;
+    return NULL;
+}
+
+static MS NTSTATUS IoCreateDevice(struct drv_obj *drv, uint32_t ext_size, const struct ustr *name,
+                                  uint32_t type, uint32_t characteristics, uint8_t exclusive,
+                                  struct dev_obj **out);
+static MS void IoDeleteDevice(struct dev_obj *d);
+
+/* each device installed for the service that has no driver yet: a physical device object, AddDevice, then start */
+void ntk_pnp_add(const char *service)
+{
+    struct drv_obj *obj = driver_named(service);
+    typedef NTSTATUS(MS * add_fn)(struct drv_obj *, struct dev_obj *);
+    add_fn add = obj ? *(add_fn *)((uint8_t *)obj->extension + 8) : NULL;
+    if (!add || !bus_init())
+        return;
+    int count = w32_dev_count();
+    for (int i = 0; i < count; i++) {
+        char text[64];
+        if (!w32_dev_property(i, SPDRP_SERVICE, text, sizeof(text)) || str_casecmp(text, service))
+            continue;
+        bool known = false;
+        for (int k = 0; k < MAX_PNP; k++)
+            known |= pnp[k].pdo && pnp[k].index == i;
+        struct pnp_dev *p = NULL;
+        for (int k = 0; k < MAX_PNP && !p && !known; k++)
+            if (!pnp[k].pdo)
+                p = &pnp[k];
+        if (!p || !w32_dev_property(i, SPDRP_BUSNUMBER, text, sizeof(text)))
+            continue;
+        int bus = parse_uint(text);
+        if (!w32_dev_property(i, SPDRP_ADDRESS, text, sizeof(text)))
+            continue;
+        int address = parse_uint(text);
+        char name[48];
+        ksnprintf(name, sizeof(name), "\\Device\\NTPNP_PCI%04d", i);
+        struct ustr *uname = widen(name);
+        struct dev_obj *pdo = NULL;
+        NTSTATUS st = uname ? IoCreateDevice(bus_driver, 0, uname, 0x22, 0x100 /* FILE_AUTOGENERATED_DEVICE_NAME */,
+                                             0, &pdo)
+                            : STATUS_INSUFFICIENT_RESOURCES;
+        kfree(uname);
+        if (st < 0)
+            continue;
+        pdo->flags &= ~0x80u;
+        *p = (struct pnp_dev){.pdo = pdo, .driver = obj, .index = i};
+        p->pci = (struct pci_device){.bus = (uint8_t)bus, .dev = (uint8_t)(address >> 16), .fn = (uint8_t)address};
+        uint8_t line = (uint8_t)pci_read(&p->pci, 0x3c);
+        p->line = line > 0 && line < 16 ? line : 0;
+        st = DRIVER_CALL(add(obj, pdo));
+        if (st < 0 || !pdo->attached) {
+            klog("ntk: %s: AddDevice for %s returned %x", service, name, (uint32_t)st);
+            IoDeleteDevice(pdo);
+            memset(p, 0, sizeof(*p));
+            continue;
+        }
+        uint8_t *raw = resource_list(p, false), *translated = resource_list(p, true);
+        st = pnp_request(pdo, IRP_MN_START_DEVICE, (uint64_t)(uintptr_t)raw, (uint64_t)(uintptr_t)translated);
+        kfree(raw);
+        kfree(translated);
+        p->started = st >= 0;
+        klog("ntk: %s: device %02x:%02x.%x started: %x", service, p->pci.bus, p->pci.dev, p->pci.fn,
+             (uint32_t)st);
+        if (!p->started) {
+            pnp_request(pdo, IRP_MN_REMOVE_DEVICE, 0, 0);
+            IoDeleteDevice(pdo);
+            memset(p, 0, sizeof(*p));
+        }
+    }
+}
+
+/* a driver going away: its devices are removed first, the function driver taking its own device off each */
+static void pnp_remove(struct drv_obj *obj)
+{
+    for (int i = 0; i < MAX_PNP; i++) {
+        struct pnp_dev *p = &pnp[i];
+        if (!p->pdo || p->driver != obj)
+            continue;
+        NTSTATUS st = pnp_request(p->pdo, IRP_MN_REMOVE_DEVICE, 0, 0);
+        klog("ntk: device %02x:%02x.%x removed: %x", p->pci.bus, p->pci.dev, p->pci.fn, (uint32_t)st);
+        IoDeleteDevice(p->pdo);
+        memset(p, 0, sizeof(*p));
+    }
+}
+
+/* DEVICE_REGISTRY_PROPERTY to the property devtree.c keeps: text, a list, or a number */
+static MS NTSTATUS IoGetDeviceProperty(struct dev_obj *dev, uint32_t prop, uint32_t len, void *buf, uint32_t *result)
+{
+    static const uint8_t spdrp[] = {0, 1, 2, 0xff, 0xff, 7, 8, 9, 0xb, 0xc, 0xd, 0xe, 0xff, 0xff, 0x15, 0x16, 0x1c,
+                                    0x10, 0x22};
+    struct pnp_dev *p = pnp_of(dev);
+    if (!p)
+        return (NTSTATUS)0xc0000010u; /* STATUS_INVALID_DEVICE_REQUEST */
+    uint8_t out[512];
+    uint32_t need = 0;
+    if (prop == 0xd) { /* LegacyBusType */
+        uint32_t v = 5;
+        memcpy(out, &v, need = 4);
+    } else if (prop == 0xc) { /* BusTypeGuid: GUID_BUS_TYPE_PCI */
+        static const uint8_t pci_guid[16] = {0xb0, 0xdf, 0xeb, 0xc8, 0x10, 0xb5, 0xd0, 0x11,
+                                             0x80, 0xe5, 0x00, 0xa0, 0xc9, 0x25, 0x42, 0xe3};
+        memcpy(out, pci_guid, need = 16);
+    } else {
+        char text[256];
+        if (prop >= sizeof(spdrp) || spdrp[prop] == 0xff || !w32_dev_property(p->index, spdrp[prop], text, sizeof(text)))
+            return (NTSTATUS)0xc00000f0u; /* STATUS_INVALID_PARAMETER_2 */
+        if (prop == 0xe || prop == 0x10 || prop == 0x11 || prop == 0x12) {
+            uint32_t v = (uint32_t)parse_uint(text);
+            memcpy(out, &v, need = 4);
+        } else {
+            bool list = prop == 1 || prop == 2;
+            size_t n = strlen(text);
+            for (size_t k = 0; k < n && k < 250; k++) {
+                uint16_t c = text[k] == '\n' && list ? 0 : (uint8_t)text[k];
+                memcpy(out + 2 * k, &c, 2);
+            }
+            n = MIN(n, (size_t)250);
+            memset(out + 2 * n, 0, list ? 4 : 2);
+            need = (uint32_t)(2 * n + (list ? 4 : 2));
+        }
+    }
+    if (result)
+        *result = need;
+    if (len < need)
+        return (NTSTATUS)0xc0000023u; /* STATUS_BUFFER_TOO_SMALL */
+    memcpy(buf, out, need);
+    return STATUS_SUCCESS;
+}
+
+/* a device interface: \??\ and the instance id with '#' for '\', then the class GUID; turning it on makes the link */
+static MS NTSTATUS IoRegisterDeviceInterface(struct dev_obj *pdo, const uint8_t *guid, const struct ustr *ref,
+                                             struct ustr *out)
+{
+    (void)ref;
+    struct pnp_dev *p = pnp_of(pdo);
+    char inst[128], name[200];
+    if (!p || !guid || !out || !w32_dev_instance(p->index, inst, sizeof(inst)))
+        return (NTSTATUS)0xc0000010u;
+    for (char *c = inst; *c; c++)
+        *c = *c == '\\' ? '#' : *c;
+    uint32_t d1;
+    uint16_t d2, d3;
+    memcpy(&d1, guid, 4), memcpy(&d2, guid + 4, 2), memcpy(&d3, guid + 6, 2);
+    ksnprintf(name, sizeof(name), "\\??\\%s#{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}", inst, d1, d2, d3,
+              guid[8], guid[9], guid[10], guid[11], guid[12], guid[13], guid[14], guid[15]);
+    size_t n = strlen(name);
+    out->buf = kmalloc((n + 1) * 2);
+    if (!out->buf)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    for (size_t k = 0; k <= n; k++)
+        out->buf[k] = (uint8_t)name[k];
+    out->len = (uint16_t)(n * 2);
+    out->max = (uint16_t)(n * 2 + 2);
+    return STATUS_SUCCESS;
+}
+
+static MS NTSTATUS IoCreateSymbolicLink(const struct ustr *link, const struct ustr *target);
+static MS NTSTATUS IoDeleteSymbolicLink(const struct ustr *link);
+
+/* the {xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx} at the end of an interface's link, as GUID bytes */
+static bool guid_of_link(const char *l, uint8_t *g)
+{
+    const char *b = NULL;
+    for (const char *c = l; *c; c++)
+        if (*c == '{')
+            b = c + 1;
+    if (!b || strlen(b) < 37)
+        return false;
+    static const int at[16] = {6, 4, 2, 0, 11, 9, 16, 14, 19, 21, 24, 26, 28, 30, 32, 34};
+    for (int i = 0; i < 16; i++) {
+        int v = 0;
+        for (int k = 0; k < 2; k++) {
+            char c = b[at[i] + k];
+            int d = c >= '0' && c <= '9' ? c - '0' : (c | 0x20) >= 'a' && (c | 0x20) <= 'f' ? (c | 0x20) - 'a' + 10 : -1;
+            if (d < 0)
+                return false;
+            v = v * 16 + d;
+        }
+        g[i] = (uint8_t)v;
+    }
+    return true;
+}
+
+static MS NTSTATUS IoSetDeviceInterfaceState(const struct ustr *link, uint8_t enable)
+{
+    char l[200], inst[128];
+    narrow(link, l, sizeof(l));
+    for (int i = 0; i < MAX_PNP; i++) {
+        if (!pnp[i].pdo || !w32_dev_instance(pnp[i].index, inst, sizeof(inst)))
+            continue;
+        for (char *c = inst; *c; c++)
+            *c = *c == '\\' ? '#' : *c;
+        if (str_ncasecmp(link_base(l), inst, strlen(inst)))
+            continue;
+        uint8_t guid[16];
+        if (guid_of_link(l, guid))
+            w32_dev_interface(pnp[i].index, guid, enable != 0); /* user mode finds it with SetupDi */
+        if (!enable)
+            return IoDeleteSymbolicLink(link);
+        char target[48];
+        ksnprintf(target, sizeof(target), "\\Device\\NTPNP_PCI%04d", pnp[i].index);
+        struct ustr *t = widen(target);
+        NTSTATUS st = t ? IoCreateSymbolicLink(link, t) : STATUS_INSUFFICIENT_RESOURCES;
+        kfree(t);
+        return st;
+    }
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+
 
 static MS uint8_t IoIs32bitProcess(struct irp *irp)
 {
@@ -2164,12 +3651,6 @@ static MS NTSTATUS IoGetDeviceObjectPointer(const struct ustr *name, uint32_t ac
 {
     (void)name, (void)access, (void)file, (void)dev;
     return STATUS_OBJECT_NAME_NOT_FOUND;
-}
-
-static MS void *IoAllocateWorkItem(void *dev)
-{
-    (void)dev;
-    return NULL;
 }
 
 static MS uint32_t __C_specific_handler(void *record, void *frame, void *context, void *dispatch)
@@ -2382,8 +3863,7 @@ static const struct ntk_export ntk_exports[] = {
     E(PsGetCurrentProcessId),
     E(PsGetCurrentThreadId),
     E(PsGetProcessId),
-    A("PsGetThreadId", PsGetCurrentThreadId),
-    A("PsIsSystemThread", no),
+    E(PsGetThreadId),
     E(ExGetPreviousMode),
     A("KeGetPreviousMode", ExGetPreviousMode),
     E(KeQueryActiveProcessorCount),
@@ -2404,8 +3884,18 @@ static const struct ntk_export ntk_exports[] = {
     E(ExRaiseStatus),
     E(KeInitializeDpc),
     E(KeInsertQueueDpc),
-    A("KeRemoveQueueDpc", no),
-    A("KeFlushQueuedDpcs", nothing),
+    E(KeRemoveQueueDpc),
+    E(HalGetInterruptVector),
+    E(IoConnectInterrupt),
+    E(IoConnectInterruptEx),
+    E(IoDisconnectInterrupt),
+    E(IoDisconnectInterruptEx),
+    E(KeSynchronizeExecution),
+    E(KeAcquireInterruptSpinLock),
+    E(KeReleaseInterruptSpinLock),
+    E(IoReportResourceForDetection),
+    E(IoReportResourceUsage),
+    E(KeFlushQueuedDpcs),
     E(KeInitializeTimer),
     E(KeInitializeTimerEx),
     E(KeSetTimer),
@@ -2413,7 +3903,13 @@ static const struct ntk_export ntk_exports[] = {
     E(KeCancelTimer),
     E(KeReadStateTimer),
     E(PsCreateSystemThread),
-    A("PsTerminateSystemThread", status_ok),
+    E(PsTerminateSystemThread),
+    E(KeSetPriorityThread),
+    E(ZwWaitForSingleObject),
+    A("NtWaitForSingleObject", ZwWaitForSingleObject),
+    E(ZwYieldExecution),
+    A("KeSetBasePriorityThread", KeSetPriorityThread),
+    E(PsIsSystemThread),
     E(HalGetBusDataByOffset),
     E(HalSetBusDataByOffset),
     E(HalGetBusData),
@@ -2435,11 +3931,48 @@ static const struct ntk_export ntk_exports[] = {
     A("IoCreateUnprotectedSymbolicLink", IoCreateSymbolicLink),
     E(IoDeleteSymbolicLink),
     E(IofCompleteRequest),
+    E(IofCallDriver),
+    A("IoCallDriver", IofCallDriver),
+    A("PoCallDriver", IofCallDriver),
+    E(IoAllocateIrp),
+    E(IoInitializeIrp),
+    E(IoFreeIrp),
+    E(IoReuseIrp),
+    E(IoSetCompletionRoutineEx),
+    E(IoCancelIrp),
+    E(IoBuildDeviceIoControlRequest),
+    E(IoBuildSynchronousFsdRequest),
+    E(IoBuildAsynchronousFsdRequest),
+    E(IoGetAttachedDevice),
+    A("IoGetAttachedDeviceReference", IoGetAttachedDevice),
+    E(IoAttachDeviceToDeviceStack),
+    E(IoAttachDeviceToDeviceStackSafe),
+    E(IoAttachDevice),
+    E(IoDetachDevice),
+    E(IoGetLowerDeviceObject),
+    E(IoGetDeviceAttachmentBaseRef),
+    E(IoInitializeRemoveLockEx),
+    E(IoAcquireRemoveLockEx),
+    E(IoReleaseRemoveLockEx),
+    E(IoReleaseRemoveLockAndWaitEx),
+    E(PoStartNextPowerIrp),
+    E(PoSetPowerState),
+    E(IoGetDeviceProperty),
+    E(IoRegisterDeviceInterface),
+    E(IoSetDeviceInterfaceState),
+    A("IoInvalidateDeviceRelations", nothing),
+    A("IoInvalidateDeviceState", nothing),
     A("IoCompleteRequest", IofCompleteRequest),
     E(IoIs32bitProcess),
     E(IoGetDeviceObjectPointer),
     E(IoAllocateWorkItem),
-    A("IoFreeWorkItem", nothing),
+    E(IoFreeWorkItem),
+    E(IoQueueWorkItem),
+    E(IoQueueWorkItemEx),
+    E(IoSizeofWorkItem),
+    E(IoInitializeWorkItem),
+    A("IoUninitializeWorkItem", nothing),
+    E(ExQueueWorkItem),
     A("IoRegisterShutdownNotification", status_ok),
     A("IoUnregisterShutdownNotification", nothing),
     A("IoWMIRegistrationControl", status_ok),
@@ -2633,7 +4166,9 @@ int ntk_load(const char *service, const char *path)
         drivers[slot].used = false;
         kfree(obj);
         kfree_pages(img);
+        return s;
     }
+    ntk_pnp_add(service);
     return s;
 }
 
@@ -2646,11 +4181,14 @@ int ntk_unload(const char *service)
         if (!d->obj->unload)
             return STATUS_INVALID_DEVICE_REQUEST; /* a driver with no unload routine stays */
         world_init();
+        pnp_remove(d->obj);
         typedef void(MS * unload_fn)(struct drv_obj *);
         DRIVER_CALL((((unload_fn)d->obj->unload)(d->obj), 0));
         while (d->obj->device)
             IoDeleteDevice(d->obj->device);
         timers_drop(d->image, d->size);
+        threads_drop(d->image, d->size);
+        interrupts_drop(d->image, d->size);
         kfree(d->obj);
         kfree_pages(d->image);
         d->used = false;
@@ -2698,35 +4236,47 @@ void ntk_caller(uint32_t pid, uint32_t tid, bool is32)
     caller_pid = pid, caller_tid = tid, caller_32 = is32;
 }
 
-/* builds an IRP with one stack location, sends it and waits for it to complete */
-static NTSTATUS send(struct dev_obj *dev, struct file_obj *file, uint8_t major, struct irp *irp,
+/* sends a request, built by the caller in a one-location template, to the top of the device's stack in an IRP with
+   a location for each device there, and waits for it to complete */
+static NTSTATUS send(struct dev_obj *dev, struct file_obj *file, uint8_t major, struct irp *tmpl,
                      uint64_t *info)
 {
-    irp->type = 6;
-    irp->size = sizeof(struct irp);
-    irp->stack_count = 1;
-    irp->current_location = 1;
-    irp->requestor_mode = 1;
-    irp->status = STATUS_PENDING;
-    irp->thread = fake_thread;
-    irp->current_stack = &irp->stack[0];
-    irp->original_file = file;
-    irp->stack[0].major = major;
-    irp->stack[0].device = dev;
-    irp->stack[0].file = file;
-    typedef NTSTATUS(MS * dispatch_fn)(struct dev_obj *, struct irp *);
-    dispatch_fn fn = (dispatch_fn)dev->driver->major[major];
     if (!world_init())
         return STATUS_INSUFFICIENT_RESOURCES;
-    NTSTATUS s = DRIVER_CALL(fn(dev, irp));
-    if (s == STATUS_PENDING) {
-        for (int i = 0; i < 5000 && irp->pending_returned != 2; i++)
-            hal_sleep_ms(1);
-        s = irp->pending_returned == 2 ? irp->status : STATUS_TIMEOUT;
+    struct dev_obj *top = top_of(dev);
+    struct irp *irp = IoAllocateIrp(top->stack_size, 0);
+    if (!irp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    struct dispatcher_header done = {0}; /* a notification event the completion sets */
+    irp->mdl = tmpl->mdl;
+    irp->flags = tmpl->flags;
+    irp->system_buffer = tmpl->system_buffer;
+    irp->user_buffer = tmpl->user_buffer;
+    irp->requestor_mode = 1;
+    irp->status = STATUS_PENDING;
+    irp->original_file = file;
+    irp->user_event = &done;
+    struct stack_loc *s = irp->current_stack - 1;
+    *s = tmpl->stack[0];
+    s->major = major;
+    s->file = file;
+    NTSTATUS st = DRIVER_CALL(IofCallDriver(top, irp));
+    if (st == STATUS_PENDING) {
+        for (int i = 0; i < 5000 && !done.signal; i++) {
+            ntk_service();
+            if (!done.signal)
+                hal_sleep_ms(1);
+        }
+        if (!done.signal) { /* the driver still holds it: it stays, and nothing waits for it */
+            irp->user_event = NULL;
+            return STATUS_TIMEOUT;
+        }
+        st = irp->status;
     }
     if (info)
         *info = irp->information;
-    return s;
+    kfree(irp);
+    return st;
 }
 
 /* An open of \\.\name: IRP_MJ_CREATE; a handle (1..) or a negative NTSTATUS */
