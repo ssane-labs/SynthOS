@@ -184,7 +184,7 @@ struct device {
 };
 
 struct link {
-    char name[64]; /* what follows \DosDevices\ or \??\ */
+    char name[192]; /* what follows \DosDevices\ or \??\: a device interface's name is long */
     char target[64];
 };
 
@@ -2367,12 +2367,6 @@ static void interrupts_drop(const uint8_t *image, uint32_t size)
     hal_irq_restore(flags);
 }
 
-/* no Plug and Play devices yet: a line-based connection needs one */
-static int pdo_line(const void *pdo)
-{
-    (void)pdo;
-    return -1;
-}
 
 /* a driver going away takes its timers with it */
 static void timers_drop(const uint8_t *image, uint32_t size)
@@ -2819,9 +2813,12 @@ static MS NTSTATUS IoCreateDevice(struct drv_obj *drv, uint32_t ext_size, const 
 
 static MS void IoDeleteDevice(struct dev_obj *d)
 {
-    for (int i = 0; i < MAX_DEVICES; i++)
+    for (int i = 0; i < MAX_DEVICES; i++) {
         if (devices[i].obj == d)
             devices[i].obj = NULL;
+        else if (devices[i].obj && devices[i].obj->attached == d) /* deleted without IoDetachDevice */
+            devices[i].obj->attached = NULL;
+    }
     for (int i = 0; i < MAX_OPEN; i++)
         if (opened[i].used && opened[i].dev == d)
             opened[i].dev = NULL;
@@ -2837,7 +2834,7 @@ static MS void IoDeleteDevice(struct dev_obj *d)
 
 static MS NTSTATUS IoCreateSymbolicLink(const struct ustr *link, const struct ustr *target)
 {
-    char l[96], t[64];
+    char l[200], t[64];
     narrow(link, l, sizeof(l));
     narrow(target, t, sizeof(t));
     for (int i = 0; i < MAX_LINKS; i++)
@@ -2852,7 +2849,7 @@ static MS NTSTATUS IoCreateSymbolicLink(const struct ustr *link, const struct us
 
 static MS NTSTATUS IoDeleteSymbolicLink(const struct ustr *link)
 {
-    char l[96];
+    char l[200];
     narrow(link, l, sizeof(l));
     for (int i = 0; i < MAX_LINKS; i++)
         if (links[i].name[0] && !str_casecmp(links[i].name, link_base(l))) {
@@ -2862,11 +2859,787 @@ static MS NTSTATUS IoDeleteSymbolicLink(const struct ustr *link)
     return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
+/* ---- requests going down a stack of devices
+
+   An IRP has a stack location for each device in the stack it is sent to. IoCallDriver moves to the next one down
+   and calls that device's driver; IoCompleteRequest walks back up, calling each completion routine an upper driver
+   set, until one wants the request back (STATUS_MORE_PROCESSING_REQUIRED) or the top is passed. Then the request is
+   finished as its sender asked: the status block written, the event set, a buffered result copied out, and a
+   request the I/O manager built freed. */
+#define SL_PENDING_RETURNED 0x01
+#define SL_INVOKE_ON_CANCEL 0x20
+#define SL_INVOKE_ON_SUCCESS 0x40
+#define SL_INVOKE_ON_ERROR 0x80
+#define IRP_BUFFERED_IO 0x10
+#define IRP_DEALLOCATE_BUFFER 0x20
+#define IRP_INPUT_OPERATION 0x40
+#define IRP_FREE_WHEN_DONE 0x80 /* in AllocationFlags: built by IoBuild*Request, freed when it completes */
+#define STATUS_MORE_PROCESSING_REQUIRED ((NTSTATUS)0xc0000016u)
+#define IRP_BYTES(n) (__builtin_offsetof(struct irp, stack) + (size_t)(n) * sizeof(struct stack_loc))
+
+static void irp_init(struct irp *irp, int8_t stacks)
+{
+    memset(irp, 0, IRP_BYTES(stacks));
+    irp->type = 6;
+    irp->size = (uint16_t)IRP_BYTES(stacks);
+    irp->stack_count = stacks;
+    irp->current_location = (int8_t)(stacks + 1);
+    irp->current_stack = &irp->stack[stacks]; /* one past the last: IoGetNextIrpStackLocation is the last */
+    irp->thread = fake_thread;
+    irp->thread_list[0] = irp->thread_list[1] = &irp->thread_list[0];
+}
+
+static MS struct irp *IoAllocateIrp(int8_t stacks, uint8_t charge)
+{
+    (void)charge;
+    if (stacks < 1)
+        stacks = 1;
+    struct irp *irp = kmalloc(IRP_BYTES(stacks));
+    if (irp)
+        irp_init(irp, stacks);
+    return irp;
+}
+
+static MS void IoInitializeIrp(struct irp *irp, uint16_t size, int8_t stacks)
+{
+    (void)size;
+    irp_init(irp, stacks);
+}
+
+static MS void IoFreeIrp(struct irp *irp)
+{
+    kfree(irp);
+}
+
+static MS void IoReuseIrp(struct irp *irp, NTSTATUS status)
+{
+    uint8_t flags = irp->alloc_flags;
+    irp_init(irp, irp->stack_count);
+    irp->alloc_flags = flags;
+    irp->status = status;
+}
+
+static struct dev_obj *top_of(struct dev_obj *d)
+{
+    while (d && d->attached)
+        d = d->attached;
+    return d;
+}
+
+static MS NTSTATUS IofCallDriver(struct dev_obj *dev, struct irp *irp)
+{
+    if (irp->current_location <= 1) {
+        klog("ntk: a request was sent further down than it has stack locations for");
+        return STATUS_INVALID_PARAMETER;
+    }
+    irp->current_location--;
+    struct stack_loc *s = --irp->current_stack;
+    s->device = dev;
+    typedef NTSTATUS(MS * dispatch_fn)(struct dev_obj *, struct irp *);
+    return ((dispatch_fn)dev->driver->major[s->major])(dev, irp);
+}
+
+static void irp_finish(struct irp *irp)
+{
+    if (irp->user_iosb) {
+        int64_t *iosb = irp->user_iosb;
+        iosb[0] = irp->status;
+        iosb[1] = (int64_t)irp->information;
+    }
+    if ((irp->flags & IRP_INPUT_OPERATION) && irp->system_buffer && irp->user_buffer && irp->status >= 0)
+        memcpy(irp->user_buffer, irp->system_buffer, (size_t)irp->information);
+    if (irp->flags & IRP_DEALLOCATE_BUFFER) {
+        kfree(irp->system_buffer);
+        irp->system_buffer = NULL;
+    }
+    if (irp->mdl && (irp->alloc_flags & IRP_FREE_WHEN_DONE)) {
+        IoFreeMdl(irp->mdl);
+        irp->mdl = NULL;
+    }
+    void *event = irp->user_event;
+    bool free_it = irp->alloc_flags & IRP_FREE_WHEN_DONE;
+    if (free_it)
+        kfree(irp);
+    if (event)
+        KeSetEvent(event, 0, 0);
+}
+
 static MS void IofCompleteRequest(struct irp *irp, int8_t boost)
 {
     (void)boost;
-    irp->pending_returned = 2; /* completed */
+    typedef NTSTATUS(MS * completion_fn)(struct dev_obj *, struct irp *, void *);
+    while (irp->current_location <= irp->stack_count) {
+        struct stack_loc *s = irp->current_stack;
+        irp->pending_returned = s->control & SL_PENDING_RETURNED;
+        completion_fn routine = (completion_fn)s->completion;
+        void *ctx = s->context;
+        uint8_t control = s->control;
+        s->minor = s->flags = s->control = 0;
+        s->completion = s->context = NULL;
+        irp->current_location++;
+        irp->current_stack++;
+        struct dev_obj *dev = irp->current_location <= irp->stack_count ? irp->current_stack->device : NULL;
+        bool call = routine && ((irp->status >= 0 && (control & SL_INVOKE_ON_SUCCESS)) ||
+                                (irp->status < 0 && (control & SL_INVOKE_ON_ERROR)) ||
+                                (irp->cancel && (control & SL_INVOKE_ON_CANCEL)));
+        if (call) {
+            if (routine(dev, irp, ctx) == STATUS_MORE_PROCESSING_REQUIRED)
+                return;
+        } else if (irp->pending_returned && irp->current_location <= irp->stack_count) {
+            irp->current_stack->control |= SL_PENDING_RETURNED;
+        }
+    }
+    irp_finish(irp);
 }
+
+static MS NTSTATUS IoSetCompletionRoutineEx(struct dev_obj *dev, struct irp *irp, void *routine, void *ctx,
+                                            uint8_t success, uint8_t error, uint8_t cancel)
+{
+    (void)dev;
+    struct stack_loc *s = irp->current_stack - 1;
+    s->completion = routine;
+    s->context = ctx;
+    s->control = (uint8_t)((success ? SL_INVOKE_ON_SUCCESS : 0) | (error ? SL_INVOKE_ON_ERROR : 0) |
+                           (cancel ? SL_INVOKE_ON_CANCEL : 0));
+    return STATUS_SUCCESS;
+}
+
+static MS uint8_t IoCancelIrp(struct irp *irp)
+{
+    irp->cancel = 1;
+    typedef void(MS * cancel_fn)(struct dev_obj *, struct irp *);
+    cancel_fn routine = (cancel_fn)irp->cancel_routine;
+    if (!routine)
+        return 0;
+    irp->cancel_routine = NULL;
+    struct dev_obj *dev = irp->current_location <= irp->stack_count ? irp->current_stack->device : NULL;
+    routine(dev, irp);
+    return 1;
+}
+
+/* IoBuildDeviceIoControlRequest: a request for another driver's device, buffers as the code's method says */
+static MS struct irp *IoBuildDeviceIoControlRequest(uint32_t code, struct dev_obj *dev, void *in, uint32_t in_len,
+                                                    void *out, uint32_t out_len, uint8_t internal, void *event,
+                                                    void *iosb)
+{
+    struct irp *irp = IoAllocateIrp(top_of(dev)->stack_size, 0);
+    if (!irp)
+        return NULL;
+    struct stack_loc *s = irp->current_stack - 1;
+    s->major = internal ? 0x0f : IRP_MJ_DEVICE_CONTROL;
+    s->params[0] = out_len;
+    s->params[1] = in_len;
+    s->params[2] = code;
+    unsigned method = code & 3;
+    if (method == 0) {
+        size_t n = MAX(MAX(in_len, out_len), 1u);
+        irp->system_buffer = kzalloc(n);
+        if (!irp->system_buffer) {
+            kfree(irp);
+            return NULL;
+        }
+        if (in && in_len)
+            memcpy(irp->system_buffer, in, in_len);
+        irp->flags = IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | (out && out_len ? IRP_INPUT_OPERATION : 0);
+        irp->user_buffer = out;
+    } else if (method == 3) {
+        s->params[3] = (uint64_t)(uintptr_t)in;
+        irp->user_buffer = out;
+    } else {
+        irp->system_buffer = in;
+        if (out && out_len) {
+            irp->mdl = IoAllocateMdl(out, out_len, 0, 0, NULL);
+            if (irp->mdl)
+                ((struct mdl *)irp->mdl)->flags |= MDL_MAPPED_TO_SYSTEM_VA | MDL_PAGES_LOCKED;
+        }
+        irp->user_buffer = out;
+    }
+    irp->user_event = event;
+    irp->user_iosb = iosb;
+    irp->alloc_flags |= IRP_FREE_WHEN_DONE;
+    return irp;
+}
+
+/* IoBuildSynchronousFsdRequest / IoBuildAsynchronousFsdRequest: a read, write, flush or shutdown */
+static MS struct irp *IoBuildAsynchronousFsdRequest(uint32_t major, struct dev_obj *dev, void *buf, uint32_t len,
+                                                    const int64_t *offset, void *iosb)
+{
+    struct dev_obj *top = top_of(dev);
+    struct irp *irp = IoAllocateIrp(top->stack_size, 0);
+    if (!irp)
+        return NULL;
+    struct stack_loc *s = irp->current_stack - 1;
+    s->major = (uint8_t)major;
+    if (major == IRP_MJ_READ || major == IRP_MJ_WRITE) {
+        s->params[0] = len;
+        s->params[2] = offset ? (uint64_t)*offset : 0;
+        irp->user_buffer = buf;
+        if (top->flags & 4) { /* DO_BUFFERED_IO */
+            irp->system_buffer = kzalloc(MAX(len, 1u));
+            if (irp->system_buffer && major == IRP_MJ_WRITE && buf)
+                memcpy(irp->system_buffer, buf, len);
+            irp->flags = IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | (major == IRP_MJ_READ ? IRP_INPUT_OPERATION : 0);
+        } else if (top->flags & 0x10) { /* DO_DIRECT_IO */
+            irp->mdl = IoAllocateMdl(buf, len, 0, 0, NULL);
+            if (irp->mdl)
+                ((struct mdl *)irp->mdl)->flags |= MDL_MAPPED_TO_SYSTEM_VA | MDL_PAGES_LOCKED;
+        }
+    }
+    irp->user_iosb = iosb;
+    irp->alloc_flags |= IRP_FREE_WHEN_DONE;
+    return irp;
+}
+
+static MS struct irp *IoBuildSynchronousFsdRequest(uint32_t major, struct dev_obj *dev, void *buf, uint32_t len,
+                                                   const int64_t *offset, void *event, void *iosb)
+{
+    struct irp *irp = IoBuildAsynchronousFsdRequest(major, dev, buf, len, offset, iosb);
+    if (irp)
+        irp->user_event = event;
+    return irp;
+}
+
+/* ---- stacks of devices: a filter or function driver attached above another device */
+
+static MS struct dev_obj *IoGetAttachedDevice(struct dev_obj *d)
+{
+    return top_of(d);
+}
+
+static MS struct dev_obj *IoAttachDeviceToDeviceStack(struct dev_obj *src, struct dev_obj *target)
+{
+    struct dev_obj *top = top_of(target);
+    if (!src || !top || top == src)
+        return NULL;
+    top->attached = src;
+    src->stack_size = (int8_t)(top->stack_size + 1);
+    klog("ntk: a device attached above another, %d stack locations", src->stack_size);
+    return top;
+}
+
+static MS NTSTATUS IoAttachDeviceToDeviceStackSafe(struct dev_obj *src, struct dev_obj *target,
+                                                   struct dev_obj **attached_to)
+{
+    struct dev_obj *top = IoAttachDeviceToDeviceStack(src, target);
+    if (attached_to)
+        *attached_to = top;
+    return top ? STATUS_SUCCESS : (NTSTATUS)0xc000000eu; /* STATUS_NO_SUCH_DEVICE */
+}
+
+static MS NTSTATUS IoAttachDevice(struct dev_obj *src, const struct ustr *name, struct dev_obj **attached_to)
+{
+    char n[64];
+    narrow(name, n, sizeof(n));
+    struct dev_obj *target = NULL;
+    for (int i = 0; i < MAX_DEVICES && !target; i++)
+        if (devices[i].obj && !str_casecmp(devices[i].name, n))
+            target = devices[i].obj;
+    if (!target)
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    return IoAttachDeviceToDeviceStackSafe(src, target, attached_to);
+}
+
+static MS void IoDetachDevice(struct dev_obj *target)
+{
+    if (target)
+        target->attached = NULL;
+}
+
+/* the device below one in its stack, with a reference the caller drops */
+static MS struct dev_obj *IoGetLowerDeviceObject(struct dev_obj *d)
+{
+    for (int i = 0; d && i < MAX_DEVICES; i++)
+        if (devices[i].obj && devices[i].obj->attached == d)
+            return devices[i].obj;
+    return NULL;
+}
+
+static MS struct dev_obj *IoGetDeviceAttachmentBaseRef(struct dev_obj *d)
+{
+    struct dev_obj *below;
+    while ((below = IoGetLowerDeviceObject(d)))
+        d = below;
+    return d;
+}
+
+/* IO_REMOVE_LOCK: Removed, three reserved bytes, IoCount, then an event */
+static MS void IoInitializeRemoveLockEx(uint8_t *lock, uint32_t tag, uint32_t minutes, uint32_t high, uint32_t size)
+{
+    (void)tag, (void)minutes, (void)high;
+    memset(lock, 0, MIN(size, 32u));
+    *(int32_t *)(lock + 4) = 1;
+}
+
+static MS NTSTATUS IoAcquireRemoveLockEx(uint8_t *lock, void *tag, const char *file, uint32_t line, uint32_t size)
+{
+    (void)tag, (void)file, (void)line, (void)size;
+    if (lock[0])
+        return (NTSTATUS)0xc0000056u; /* STATUS_DELETE_PENDING */
+    (*(int32_t *)(lock + 4))++;
+    return STATUS_SUCCESS;
+}
+
+static MS void IoReleaseRemoveLockEx(uint8_t *lock, void *tag, uint32_t size)
+{
+    (void)tag, (void)size;
+    (*(int32_t *)(lock + 4))--;
+}
+
+static MS void IoReleaseRemoveLockAndWaitEx(uint8_t *lock, void *tag, uint32_t size)
+{
+    (void)tag, (void)size;
+    lock[0] = 1;
+    *(int32_t *)(lock + 4) -= 2; /* this caller's hold and the one the lock started with */
+}
+
+static MS void PoStartNextPowerIrp(struct irp *irp)
+{
+    (void)irp;
+}
+
+static MS uint32_t PoSetPowerState(struct dev_obj *dev, int type, uint32_t state)
+{
+    (void)dev, (void)type;
+    return state;
+}
+
+/* ---- Plug and Play
+
+   A driver an INF installed for PCI devices (inf.c writes the device's Service) is started the way Windows starts
+   it: after DriverEntry, its AddDevice gets a physical device object for each such device, which the PCI bus driver
+   here owns, and the stack the driver builds on it gets IRP_MN_START_DEVICE with the device's resources: its BARs
+   as memory and port ranges and its line as an interrupt. Stopping the driver removes the devices first. */
+#define IRP_MJ_POWER 0x16
+#define IRP_MJ_SYSTEM_CONTROL 0x17
+#define IRP_MJ_PNP 0x1b
+#define IRP_MN_START_DEVICE 0x00
+#define IRP_MN_REMOVE_DEVICE 0x02
+#define IRP_MN_QUERY_DEVICE_RELATIONS 0x07
+#define IRP_MN_QUERY_CAPABILITIES 0x09
+#define MAX_PNP 8
+#define SPDRP_SERVICE 4u
+#define SPDRP_BUSNUMBER 0x15u
+#define SPDRP_ADDRESS 0x1cu
+int w32_dev_count(void);
+bool w32_dev_property(int i, uint32_t spdrp, char *text, size_t cap);
+bool w32_dev_instance(int i, char *out, size_t cap);
+bool w32_dev_interface(int i, const void *guid, bool on);
+
+static struct pnp_dev {
+    struct dev_obj *pdo;
+    struct drv_obj *driver; /* the function driver whose AddDevice took it */
+    int index;              /* in devtree.c's list */
+    struct pci_device pci;
+    uint8_t line;
+    bool started;
+} pnp[MAX_PNP];
+static struct drv_obj *bus_driver; /* the PCI bus driver: the owner of the physical device objects */
+
+static struct pnp_dev *pnp_of(const struct dev_obj *pdo)
+{
+    for (int i = 0; pdo && i < MAX_PNP; i++)
+        if (pnp[i].pdo == pdo)
+            return &pnp[i];
+    return NULL;
+}
+
+static int pdo_line(const void *pdo)
+{
+    struct pnp_dev *p = pnp_of(pdo);
+    return p && p->line ? p->line : -1;
+}
+
+/* the bus driver's answers: start, stop and remove succeed, capabilities and the target relation are given, the
+   rest keep the status the request came with */
+static MS NTSTATUS pdo_pnp(struct dev_obj *d, struct irp *irp)
+{
+    struct stack_loc *s = irp->current_stack;
+    struct pnp_dev *p = pnp_of(d);
+    NTSTATUS st = irp->status;
+    switch (s->minor) {
+    case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x17:
+        st = STATUS_SUCCESS;
+        break;
+    case IRP_MN_QUERY_CAPABILITIES: { /* DEVICE_CAPABILITIES */
+        uint8_t *caps = (uint8_t *)(uintptr_t)s->params[0];
+        if (caps && p) {
+            *(uint32_t *)(caps + 4) |= 1u << 6;                                 /* UniqueID */
+            *(uint32_t *)(caps + 8) = (uint32_t)p->pci.dev << 16 | p->pci.fn; /* Address */
+            *(uint32_t *)(caps + 0x0c) = 0xffffffffu;                           /* UINumber */
+            for (int i = 0; i < 7; i++)                                         /* DeviceState: D0 when working */
+                *(uint32_t *)(caps + 0x10 + 4 * i) = i == 1 ? 1 : 4;
+        }
+        st = STATUS_SUCCESS;
+        break;
+    }
+    case IRP_MN_QUERY_DEVICE_RELATIONS:
+        if ((uint32_t)s->params[0] == 4) { /* TargetDeviceRelation: this device */
+            void **rel = kzalloc(16);
+            if (rel) {
+                *(uint32_t *)rel = 1;
+                rel[1] = d;
+                irp->information = (uint64_t)(uintptr_t)rel;
+                st = STATUS_SUCCESS;
+            }
+        }
+        break;
+    }
+    irp->status = st;
+    IofCompleteRequest(irp, 0);
+    return st;
+}
+
+static MS NTSTATUS pdo_power(struct dev_obj *d, struct irp *irp)
+{
+    (void)d;
+    irp->status = STATUS_SUCCESS;
+    IofCompleteRequest(irp, 0);
+    return STATUS_SUCCESS;
+}
+
+static MS NTSTATUS pdo_other(struct dev_obj *d, struct irp *irp)
+{
+    (void)d;
+    NTSTATUS st = irp->status;
+    IofCompleteRequest(irp, 0);
+    return st;
+}
+
+static bool bus_init(void)
+{
+    if (bus_driver)
+        return true;
+    bus_driver = kzalloc(sizeof(*bus_driver) + 64);
+    if (!bus_driver)
+        return false;
+    bus_driver->type = 4;
+    bus_driver->size = sizeof(*bus_driver);
+    bus_driver->extension = (uint8_t *)(bus_driver + 1);
+    memcpy(bus_driver->extension, &bus_driver, 8);
+    struct ustr *name = widen("\\Driver\\PCI");
+    if (name)
+        bus_driver->name = *name;
+    for (int i = 0; i < IRP_MJ_COUNT; i++)
+        bus_driver->major[i] = (void *)pdo_other;
+    bus_driver->major[IRP_MJ_PNP] = (void *)pdo_pnp;
+    bus_driver->major[IRP_MJ_POWER] = (void *)pdo_power;
+    return true;
+}
+
+/* a PnP request down the device's stack, waited for */
+static NTSTATUS pnp_request(struct dev_obj *pdo, uint8_t minor, uint64_t p0, uint64_t p1)
+{
+    struct dev_obj *top = top_of(pdo);
+    struct irp *irp = IoAllocateIrp(top->stack_size, 0);
+    if (!irp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    struct dispatcher_header done = {0};
+    irp->status = STATUS_NOT_SUPPORTED;
+    irp->user_event = &done;
+    struct stack_loc *s = irp->current_stack - 1;
+    s->major = IRP_MJ_PNP;
+    s->minor = minor;
+    s->params[0] = p0;
+    s->params[1] = p1;
+    NTSTATUS st = DRIVER_CALL(IofCallDriver(top, irp));
+    for (int i = 0; i < 5000 && st == STATUS_PENDING && !done.signal; i++) {
+        ntk_service();
+        if (!done.signal)
+            hal_sleep_ms(1);
+    }
+    if (!done.signal) {
+        irp->user_event = NULL;
+        return st == STATUS_PENDING ? STATUS_TIMEOUT : st;
+    }
+    st = irp->status;
+    kfree(irp);
+    return st;
+}
+
+/* a BAR's size, found as the bus driver finds it: all ones written with decoding off, the mask read back */
+static uint32_t bar_size(const struct pci_device *d, uint8_t off, uint32_t v)
+{
+    uint32_t flags = hal_irq_save();
+    uint32_t cmd = pci_read(d, 4) & 0xffff;
+    pci_write(d, 4, cmd & ~3u);
+    pci_write(d, off, 0xffffffffu);
+    uint32_t m = pci_read(d, off);
+    pci_write(d, off, v);
+    pci_write(d, 4, cmd);
+    hal_irq_restore(flags);
+    m &= v & 1 ? ~3u : ~0xfu;
+    if (v & 1)
+        m |= 0xffff0000u;
+    return m ? ~m + 1 : 0;
+}
+
+/* CM_RESOURCE_LIST with one full descriptor; the partial ones are 20 bytes each, packed to 4 */
+static uint8_t *resource_list(const struct pnp_dev *p, bool translated)
+{
+    uint8_t *l = kzalloc(0x14 + 8 * 20);
+    if (!l)
+        return NULL;
+    *(uint32_t *)l = 1;
+    *(uint32_t *)(l + 4) = 5; /* PCIBus */
+    *(uint32_t *)(l + 8) = p->pci.bus;
+    *(uint16_t *)(l + 0x0c) = 1;
+    *(uint16_t *)(l + 0x0e) = 1;
+    uint32_t n = 0;
+    for (int b = 0; b < 6 && n < 7; b++) {
+        uint8_t off = (uint8_t)(0x10 + 4 * b);
+        uint32_t v = pci_read(&p->pci, off);
+        if (!v || v == 0xffffffffu)
+            continue;
+        uint32_t size = bar_size(&p->pci, off, v);
+        uint64_t start = v & (v & 1 ? ~3u : ~0xfu);
+        if (!(v & 1) && (v >> 1 & 3) == 2 && b < 5) /* 64-bit: the next BAR holds the high half */
+            start |= (uint64_t)pci_read(&p->pci, (uint8_t)(off + 4)) << 32, b++;
+        if (!size)
+            continue;
+        uint8_t *d = l + 0x14 + 20 * n++;
+        d[0] = v & 1 ? 1 : 3; /* CmResourceTypePort, CmResourceTypeMemory */
+        d[1] = 1;             /* CmResourceShareDeviceExclusive */
+        *(uint16_t *)(d + 2) = v & 1 ? 1 : 0; /* CM_RESOURCE_PORT_IO, CM_RESOURCE_MEMORY_READ_WRITE */
+        memcpy(d + 4, &start, 8);
+        memcpy(d + 12, &size, 4);
+    }
+    if (p->line) {
+        uint8_t *d = l + 0x14 + 20 * n++;
+        d[0] = 2; /* CmResourceTypeInterrupt */
+        d[1] = 3; /* CmResourceShareShared */
+        uint32_t level = p->line, vector = translated ? VECTOR_BASE + p->line : p->line;
+        uint64_t affinity = 1;
+        memcpy(d + 4, &level, 4);
+        memcpy(d + 8, &vector, 4);
+        memcpy(d + 12, &affinity, 8);
+    }
+    *(uint32_t *)(l + 0x10) = n;
+    return l;
+}
+
+static int parse_uint(const char *s)
+{
+    int v = 0;
+    while (*s >= '0' && *s <= '9')
+        v = v * 10 + (*s++ - '0');
+    return v;
+}
+
+static struct drv_obj *driver_named(const char *service)
+{
+    for (int i = 0; i < MAX_DRIVERS; i++)
+        if (drivers[i].used && !str_casecmp(drivers[i].name, service))
+            return drivers[i].obj;
+    return NULL;
+}
+
+static MS NTSTATUS IoCreateDevice(struct drv_obj *drv, uint32_t ext_size, const struct ustr *name,
+                                  uint32_t type, uint32_t characteristics, uint8_t exclusive,
+                                  struct dev_obj **out);
+static MS void IoDeleteDevice(struct dev_obj *d);
+
+/* each device installed for the service that has no driver yet: a physical device object, AddDevice, then start */
+void ntk_pnp_add(const char *service)
+{
+    struct drv_obj *obj = driver_named(service);
+    typedef NTSTATUS(MS * add_fn)(struct drv_obj *, struct dev_obj *);
+    add_fn add = obj ? *(add_fn *)((uint8_t *)obj->extension + 8) : NULL;
+    if (!add || !bus_init())
+        return;
+    int count = w32_dev_count();
+    for (int i = 0; i < count; i++) {
+        char text[64];
+        if (!w32_dev_property(i, SPDRP_SERVICE, text, sizeof(text)) || str_casecmp(text, service))
+            continue;
+        bool known = false;
+        for (int k = 0; k < MAX_PNP; k++)
+            known |= pnp[k].pdo && pnp[k].index == i;
+        struct pnp_dev *p = NULL;
+        for (int k = 0; k < MAX_PNP && !p && !known; k++)
+            if (!pnp[k].pdo)
+                p = &pnp[k];
+        if (!p || !w32_dev_property(i, SPDRP_BUSNUMBER, text, sizeof(text)))
+            continue;
+        int bus = parse_uint(text);
+        if (!w32_dev_property(i, SPDRP_ADDRESS, text, sizeof(text)))
+            continue;
+        int address = parse_uint(text);
+        char name[48];
+        ksnprintf(name, sizeof(name), "\\Device\\NTPNP_PCI%04d", i);
+        struct ustr *uname = widen(name);
+        struct dev_obj *pdo = NULL;
+        NTSTATUS st = uname ? IoCreateDevice(bus_driver, 0, uname, 0x22, 0x100 /* FILE_AUTOGENERATED_DEVICE_NAME */,
+                                             0, &pdo)
+                            : STATUS_INSUFFICIENT_RESOURCES;
+        kfree(uname);
+        if (st < 0)
+            continue;
+        pdo->flags &= ~0x80u;
+        *p = (struct pnp_dev){.pdo = pdo, .driver = obj, .index = i};
+        p->pci = (struct pci_device){.bus = (uint8_t)bus, .dev = (uint8_t)(address >> 16), .fn = (uint8_t)address};
+        uint8_t line = (uint8_t)pci_read(&p->pci, 0x3c);
+        p->line = line > 0 && line < 16 ? line : 0;
+        st = DRIVER_CALL(add(obj, pdo));
+        if (st < 0 || !pdo->attached) {
+            klog("ntk: %s: AddDevice for %s returned %x", service, name, (uint32_t)st);
+            IoDeleteDevice(pdo);
+            memset(p, 0, sizeof(*p));
+            continue;
+        }
+        uint8_t *raw = resource_list(p, false), *translated = resource_list(p, true);
+        st = pnp_request(pdo, IRP_MN_START_DEVICE, (uint64_t)(uintptr_t)raw, (uint64_t)(uintptr_t)translated);
+        kfree(raw);
+        kfree(translated);
+        p->started = st >= 0;
+        klog("ntk: %s: device %02x:%02x.%x started: %x", service, p->pci.bus, p->pci.dev, p->pci.fn,
+             (uint32_t)st);
+        if (!p->started) {
+            pnp_request(pdo, IRP_MN_REMOVE_DEVICE, 0, 0);
+            IoDeleteDevice(pdo);
+            memset(p, 0, sizeof(*p));
+        }
+    }
+}
+
+/* a driver going away: its devices are removed first, the function driver taking its own device off each */
+static void pnp_remove(struct drv_obj *obj)
+{
+    for (int i = 0; i < MAX_PNP; i++) {
+        struct pnp_dev *p = &pnp[i];
+        if (!p->pdo || p->driver != obj)
+            continue;
+        NTSTATUS st = pnp_request(p->pdo, IRP_MN_REMOVE_DEVICE, 0, 0);
+        klog("ntk: device %02x:%02x.%x removed: %x", p->pci.bus, p->pci.dev, p->pci.fn, (uint32_t)st);
+        IoDeleteDevice(p->pdo);
+        memset(p, 0, sizeof(*p));
+    }
+}
+
+/* DEVICE_REGISTRY_PROPERTY to the property devtree.c keeps: text, a list, or a number */
+static MS NTSTATUS IoGetDeviceProperty(struct dev_obj *dev, uint32_t prop, uint32_t len, void *buf, uint32_t *result)
+{
+    static const uint8_t spdrp[] = {0, 1, 2, 0xff, 0xff, 7, 8, 9, 0xb, 0xc, 0xd, 0xe, 0xff, 0xff, 0x15, 0x16, 0x1c,
+                                    0x10, 0x22};
+    struct pnp_dev *p = pnp_of(dev);
+    if (!p)
+        return (NTSTATUS)0xc0000010u; /* STATUS_INVALID_DEVICE_REQUEST */
+    uint8_t out[512];
+    uint32_t need = 0;
+    if (prop == 0xd) { /* LegacyBusType */
+        uint32_t v = 5;
+        memcpy(out, &v, need = 4);
+    } else if (prop == 0xc) { /* BusTypeGuid: GUID_BUS_TYPE_PCI */
+        static const uint8_t pci_guid[16] = {0xb0, 0xdf, 0xeb, 0xc8, 0x10, 0xb5, 0xd0, 0x11,
+                                             0x80, 0xe5, 0x00, 0xa0, 0xc9, 0x25, 0x42, 0xe3};
+        memcpy(out, pci_guid, need = 16);
+    } else {
+        char text[256];
+        if (prop >= sizeof(spdrp) || spdrp[prop] == 0xff || !w32_dev_property(p->index, spdrp[prop], text, sizeof(text)))
+            return (NTSTATUS)0xc00000f0u; /* STATUS_INVALID_PARAMETER_2 */
+        if (prop == 0xe || prop == 0x10 || prop == 0x11 || prop == 0x12) {
+            uint32_t v = (uint32_t)parse_uint(text);
+            memcpy(out, &v, need = 4);
+        } else {
+            bool list = prop == 1 || prop == 2;
+            size_t n = strlen(text);
+            for (size_t k = 0; k < n && k < 250; k++) {
+                uint16_t c = text[k] == '\n' && list ? 0 : (uint8_t)text[k];
+                memcpy(out + 2 * k, &c, 2);
+            }
+            n = MIN(n, (size_t)250);
+            memset(out + 2 * n, 0, list ? 4 : 2);
+            need = (uint32_t)(2 * n + (list ? 4 : 2));
+        }
+    }
+    if (result)
+        *result = need;
+    if (len < need)
+        return (NTSTATUS)0xc0000023u; /* STATUS_BUFFER_TOO_SMALL */
+    memcpy(buf, out, need);
+    return STATUS_SUCCESS;
+}
+
+/* a device interface: \??\ and the instance id with '#' for '\', then the class GUID; turning it on makes the link */
+static MS NTSTATUS IoRegisterDeviceInterface(struct dev_obj *pdo, const uint8_t *guid, const struct ustr *ref,
+                                             struct ustr *out)
+{
+    (void)ref;
+    struct pnp_dev *p = pnp_of(pdo);
+    char inst[128], name[200];
+    if (!p || !guid || !out || !w32_dev_instance(p->index, inst, sizeof(inst)))
+        return (NTSTATUS)0xc0000010u;
+    for (char *c = inst; *c; c++)
+        *c = *c == '\\' ? '#' : *c;
+    uint32_t d1;
+    uint16_t d2, d3;
+    memcpy(&d1, guid, 4), memcpy(&d2, guid + 4, 2), memcpy(&d3, guid + 6, 2);
+    ksnprintf(name, sizeof(name), "\\??\\%s#{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}", inst, d1, d2, d3,
+              guid[8], guid[9], guid[10], guid[11], guid[12], guid[13], guid[14], guid[15]);
+    size_t n = strlen(name);
+    out->buf = kmalloc((n + 1) * 2);
+    if (!out->buf)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    for (size_t k = 0; k <= n; k++)
+        out->buf[k] = (uint8_t)name[k];
+    out->len = (uint16_t)(n * 2);
+    out->max = (uint16_t)(n * 2 + 2);
+    return STATUS_SUCCESS;
+}
+
+static MS NTSTATUS IoCreateSymbolicLink(const struct ustr *link, const struct ustr *target);
+static MS NTSTATUS IoDeleteSymbolicLink(const struct ustr *link);
+
+/* the {xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx} at the end of an interface's link, as GUID bytes */
+static bool guid_of_link(const char *l, uint8_t *g)
+{
+    const char *b = NULL;
+    for (const char *c = l; *c; c++)
+        if (*c == '{')
+            b = c + 1;
+    if (!b || strlen(b) < 37)
+        return false;
+    static const int at[16] = {6, 4, 2, 0, 11, 9, 16, 14, 19, 21, 24, 26, 28, 30, 32, 34};
+    for (int i = 0; i < 16; i++) {
+        int v = 0;
+        for (int k = 0; k < 2; k++) {
+            char c = b[at[i] + k];
+            int d = c >= '0' && c <= '9' ? c - '0' : (c | 0x20) >= 'a' && (c | 0x20) <= 'f' ? (c | 0x20) - 'a' + 10 : -1;
+            if (d < 0)
+                return false;
+            v = v * 16 + d;
+        }
+        g[i] = (uint8_t)v;
+    }
+    return true;
+}
+
+static MS NTSTATUS IoSetDeviceInterfaceState(const struct ustr *link, uint8_t enable)
+{
+    char l[200], inst[128];
+    narrow(link, l, sizeof(l));
+    for (int i = 0; i < MAX_PNP; i++) {
+        if (!pnp[i].pdo || !w32_dev_instance(pnp[i].index, inst, sizeof(inst)))
+            continue;
+        for (char *c = inst; *c; c++)
+            *c = *c == '\\' ? '#' : *c;
+        if (str_ncasecmp(link_base(l), inst, strlen(inst)))
+            continue;
+        uint8_t guid[16];
+        if (guid_of_link(l, guid))
+            w32_dev_interface(pnp[i].index, guid, enable != 0); /* user mode finds it with SetupDi */
+        if (!enable)
+            return IoDeleteSymbolicLink(link);
+        char target[48];
+        ksnprintf(target, sizeof(target), "\\Device\\NTPNP_PCI%04d", pnp[i].index);
+        struct ustr *t = widen(target);
+        NTSTATUS st = t ? IoCreateSymbolicLink(link, t) : STATUS_INSUFFICIENT_RESOURCES;
+        kfree(t);
+        return st;
+    }
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+
 
 static MS uint8_t IoIs32bitProcess(struct irp *irp)
 {
@@ -3158,6 +3931,37 @@ static const struct ntk_export ntk_exports[] = {
     A("IoCreateUnprotectedSymbolicLink", IoCreateSymbolicLink),
     E(IoDeleteSymbolicLink),
     E(IofCompleteRequest),
+    E(IofCallDriver),
+    A("IoCallDriver", IofCallDriver),
+    A("PoCallDriver", IofCallDriver),
+    E(IoAllocateIrp),
+    E(IoInitializeIrp),
+    E(IoFreeIrp),
+    E(IoReuseIrp),
+    E(IoSetCompletionRoutineEx),
+    E(IoCancelIrp),
+    E(IoBuildDeviceIoControlRequest),
+    E(IoBuildSynchronousFsdRequest),
+    E(IoBuildAsynchronousFsdRequest),
+    E(IoGetAttachedDevice),
+    A("IoGetAttachedDeviceReference", IoGetAttachedDevice),
+    E(IoAttachDeviceToDeviceStack),
+    E(IoAttachDeviceToDeviceStackSafe),
+    E(IoAttachDevice),
+    E(IoDetachDevice),
+    E(IoGetLowerDeviceObject),
+    E(IoGetDeviceAttachmentBaseRef),
+    E(IoInitializeRemoveLockEx),
+    E(IoAcquireRemoveLockEx),
+    E(IoReleaseRemoveLockEx),
+    E(IoReleaseRemoveLockAndWaitEx),
+    E(PoStartNextPowerIrp),
+    E(PoSetPowerState),
+    E(IoGetDeviceProperty),
+    E(IoRegisterDeviceInterface),
+    E(IoSetDeviceInterfaceState),
+    A("IoInvalidateDeviceRelations", nothing),
+    A("IoInvalidateDeviceState", nothing),
     A("IoCompleteRequest", IofCompleteRequest),
     E(IoIs32bitProcess),
     E(IoGetDeviceObjectPointer),
@@ -3362,7 +4166,9 @@ int ntk_load(const char *service, const char *path)
         drivers[slot].used = false;
         kfree(obj);
         kfree_pages(img);
+        return s;
     }
+    ntk_pnp_add(service);
     return s;
 }
 
@@ -3375,6 +4181,7 @@ int ntk_unload(const char *service)
         if (!d->obj->unload)
             return STATUS_INVALID_DEVICE_REQUEST; /* a driver with no unload routine stays */
         world_init();
+        pnp_remove(d->obj);
         typedef void(MS * unload_fn)(struct drv_obj *);
         DRIVER_CALL((((unload_fn)d->obj->unload)(d->obj), 0));
         while (d->obj->device)
@@ -3429,38 +4236,47 @@ void ntk_caller(uint32_t pid, uint32_t tid, bool is32)
     caller_pid = pid, caller_tid = tid, caller_32 = is32;
 }
 
-/* builds an IRP with one stack location, sends it and waits for it to complete */
-static NTSTATUS send(struct dev_obj *dev, struct file_obj *file, uint8_t major, struct irp *irp,
+/* sends a request, built by the caller in a one-location template, to the top of the device's stack in an IRP with
+   a location for each device there, and waits for it to complete */
+static NTSTATUS send(struct dev_obj *dev, struct file_obj *file, uint8_t major, struct irp *tmpl,
                      uint64_t *info)
 {
-    irp->type = 6;
-    irp->size = sizeof(struct irp);
-    irp->stack_count = 1;
-    irp->current_location = 1;
-    irp->requestor_mode = 1;
-    irp->status = STATUS_PENDING;
-    irp->thread = fake_thread;
-    irp->current_stack = &irp->stack[0];
-    irp->original_file = file;
-    irp->stack[0].major = major;
-    irp->stack[0].device = dev;
-    irp->stack[0].file = file;
-    typedef NTSTATUS(MS * dispatch_fn)(struct dev_obj *, struct irp *);
-    dispatch_fn fn = (dispatch_fn)dev->driver->major[major];
     if (!world_init())
         return STATUS_INSUFFICIENT_RESOURCES;
-    NTSTATUS s = DRIVER_CALL(fn(dev, irp));
-    if (s == STATUS_PENDING) {
-        for (int i = 0; i < 5000 && irp->pending_returned != 2; i++) {
+    struct dev_obj *top = top_of(dev);
+    struct irp *irp = IoAllocateIrp(top->stack_size, 0);
+    if (!irp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    struct dispatcher_header done = {0}; /* a notification event the completion sets */
+    irp->mdl = tmpl->mdl;
+    irp->flags = tmpl->flags;
+    irp->system_buffer = tmpl->system_buffer;
+    irp->user_buffer = tmpl->user_buffer;
+    irp->requestor_mode = 1;
+    irp->status = STATUS_PENDING;
+    irp->original_file = file;
+    irp->user_event = &done;
+    struct stack_loc *s = irp->current_stack - 1;
+    *s = tmpl->stack[0];
+    s->major = major;
+    s->file = file;
+    NTSTATUS st = DRIVER_CALL(IofCallDriver(top, irp));
+    if (st == STATUS_PENDING) {
+        for (int i = 0; i < 5000 && !done.signal; i++) {
             ntk_service();
-            if (irp->pending_returned != 2)
+            if (!done.signal)
                 hal_sleep_ms(1);
         }
-        s = irp->pending_returned == 2 ? irp->status : STATUS_TIMEOUT;
+        if (!done.signal) { /* the driver still holds it: it stays, and nothing waits for it */
+            irp->user_event = NULL;
+            return STATUS_TIMEOUT;
+        }
+        st = irp->status;
     }
     if (info)
         *info = irp->information;
-    return s;
+    kfree(irp);
+    return st;
 }
 
 /* An open of \\.\name: IRP_MJ_CREATE; a handle (1..) or a negative NTSTATUS */

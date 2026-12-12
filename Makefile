@@ -454,9 +454,10 @@ $(BUILD)/rootfs/apps/dll64.exe: $(BUILD)/rootfs/apps/tls64.dll
 
 $(BUILD)/rootfs/apps/kdrv64.exe: $(BUILD)/rootfs/apps/synthtst.sys
 $(BUILD)/rootfs/apps/kdrvhw64.exe: $(BUILD)/rootfs/apps/synthhw.sys
+$(BUILD)/rootfs/apps/kpnp64.exe: $(BUILD)/rootfs/apps/synthpnp.sys
 
 # Windows kernel drivers for the driver host (kernel/ntk)
-$(BUILD)/rootfs/apps/synthtst.sys $(BUILD)/rootfs/apps/synthhw.sys: $(BUILD)/rootfs/apps/%.sys: programs/win64/drv/%.c
+$(BUILD)/rootfs/apps/synthtst.sys $(BUILD)/rootfs/apps/synthhw.sys $(BUILD)/rootfs/apps/synthpnp.sys: $(BUILD)/rootfs/apps/%.sys: programs/win64/drv/%.c
 	@mkdir -p $(@D)
 ifneq ($(W64CC),)
 	@echo "  W64CC   $< (driver)"

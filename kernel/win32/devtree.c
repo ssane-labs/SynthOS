@@ -75,7 +75,10 @@ static const struct dt_class classes[C_COUNT] = {
 /* device interface classes a device can expose */
 enum { I_DISPLAY, I_DISPLAY_ARRIVAL, I_NET, I_USB_HOST, I_COUNT };
 
-static const struct guid interfaces[I_COUNT] = {
+/* the classes devices have from the start, then the ones drivers register (IoRegisterDeviceInterface) */
+#define I_MAX 16
+static int iface_count = I_COUNT;
+static struct guid interfaces[I_MAX] = {
     {0x5b45201d, 0xf2f2, 0x4f3b, {0x85, 0xbb, 0x30, 0xff, 0x1f, 0x95, 0x35, 0x99}}, /* GUID_DEVINTERFACE_DISPLAY_ADAPTER */
     {0x1ca05180, 0xa699, 0x450a, {0x9a, 0x0c, 0xde, 0x4f, 0xbe, 0x3d, 0xdd, 0x89}}, /* GUID_DISPLAY_DEVICE_ARRIVAL */
     {0xcac88484, 0x7515, 0x4c03, {0x82, 0xe6, 0x71, 0xa8, 0x7a, 0xba, 0xc3, 0x61}}, /* GUID_DEVINTERFACE_NET */
@@ -467,10 +470,32 @@ static bool guid_eq(const void *a, const struct guid *b)
 
 static int interface_index(const void *g)
 {
-    for (int i = 0; i < I_COUNT; i++)
+    for (int i = 0; i < iface_count; i++)
         if (guid_eq(g, &interfaces[i]))
             return i;
     return -1;
+}
+
+/* a driver turned one of its device's interfaces on or off: SetupDi and CM_Get_Device_Interface_List list it */
+bool w32_dev_interface(int i, const void *guid, bool on)
+{
+    build();
+    if (i < 0 || i >= dev_count || !guid)
+        return false;
+    int k = interface_index(guid);
+    if (k < 0) {
+        if (!on)
+            return true;
+        if (iface_count >= I_MAX)
+            return false;
+        k = iface_count++;
+        memcpy(&interfaces[k], guid, sizeof(interfaces[k]));
+    }
+    if (on)
+        devs[i].ifaces |= 1u << k;
+    else
+        devs[i].ifaces &= ~(1u << k);
+    return true;
 }
 
 static bool enumerator_matches(const WCHAR *enumerator, const struct dt_dev *d)
@@ -796,7 +821,7 @@ static bool nth_interface(const struct devset *s, const struct dt_dev *only, con
         const struct dt_dev *d = &devs[s->dev[i]];
         if (only && d != only)
             continue;
-        for (int k = 0; k < I_COUNT; k++) {
+        for (int k = 0; k < iface_count; k++) {
             if (!(d->ifaces >> k & 1) || (guid && !guid_eq(guid, &interfaces[k])))
                 continue;
             if (n-- == 0) {
@@ -861,7 +886,7 @@ static BOOL interface_detail(HANDLE h, const uint8_t *ifdata, uint8_t *detail, D
     if (ifdata)
         memcpy(&tag, ifdata + 24, 4);
     int dev = (int)(tag >> 8 & 0xff), iface = (int)(tag & 0xff);
-    if ((tag & 0xff000000u) != 0x5d000000u || dev >= dev_count || iface >= I_COUNT) {
+    if ((tag & 0xff000000u) != 0x5d000000u || dev >= dev_count || iface >= iface_count) {
         w32_set_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1280,7 +1305,7 @@ static uint32_t interface_list(const void *guid, const char *id, void *buf, DWOR
     for (int i = 0; i < dev_count; i++) {
         if (id && id[0] && !id_eq(devs[i].id, id))
             continue;
-        for (int k = 0; k < I_COUNT; k++) {
+        for (int k = 0; k < iface_count; k++) {
             if (!(devs[i].ifaces >> k & 1) || !guid || !guid_eq(guid, &interfaces[k]))
                 continue;
             char path[200];

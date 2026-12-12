@@ -714,6 +714,7 @@ void w32_registry_flush(void);
 int w32_dev_count(void);
 bool w32_dev_property(int i, uint32_t spdrp, char *text, size_t cap);
 bool w32_dev_instance(int i, char *out, size_t cap);
+bool w32_dev_interface(int i, const void *guid, bool on);
 bool w32_reg_read(const char *path, const char *name, char *out, size_t cap);
 bool w32_reg_get(const char *path, const char *name, uint32_t *type, void *data, uint32_t *size);
 bool w32_reg_key(const char *path, bool create);
@@ -757,6 +758,7 @@ void w32_input_boost(void);
 uint32_t w32_thread_id(void);
 DWORD w32_kdev_error(int status);
 uint32_t w32_nt_load_driver(const char *registry_path, bool load);
+void w32_driver_for_device(const char *service);
     /* an NTSTATUS */ /* the Win32 error for a kernel driver's NTSTATUS */
 bool w32_readable(const void *p, size_t size);
 void w32_idle(int ms);

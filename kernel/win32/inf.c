@@ -1725,6 +1725,8 @@ static bool install_device(struct install *in, int dev, const struct match *m, c
         reg_text(class_key, "DriverVersion", 1, v, false);
     klog("win32: inf: %s installed for %s (%d files, %d values, %d services)", dd, instance, in->files, in->values,
          in->services);
+    if (in->service[0])
+        w32_driver_for_device(in->service);
     return true;
 }
 
