@@ -1077,9 +1077,14 @@ static MS NTSTATUS ZwCreateKey(void **out, uint32_t access, const struct obj_att
     return st;
 }
 
+static bool close_object_handle(void *h);
+static void *object_of_handle(void *h);
+
 static MS NTSTATUS ZwClose(void *h)
 {
     uintptr_t v = (uintptr_t)h;
+    if (close_object_handle(h))
+        return STATUS_SUCCESS;
     if (key_path(h)) {
         kfree(open_keys[(v - KEY_HANDLE_BASE) / 4]);
         open_keys[(v - KEY_HANDLE_BASE) / 4] = NULL;
@@ -1551,17 +1556,7 @@ static MS void MmBuildMdlForNonPagedPool(struct mdl *m)
 }
 
 static MS void *MmMapLockedPagesSpecifyCache(struct mdl *m, int mode, int cache, void *at, uint32_t bug,
-                                             uint32_t prio)
-{
-    (void)mode, (void)cache, (void)at, (void)bug, (void)prio;
-    m->flags |= MDL_MAPPED_TO_SYSTEM_VA;
-    return m->mapped = (uint8_t *)m->start + m->offset;
-}
-
-static MS void *MmMapLockedPages(struct mdl *m, int mode)
-{
-    return MmMapLockedPagesSpecifyCache(m, mode, 0, NULL, 0, 0);
-}
+                                             uint32_t prio); /* in ntmore.inc */
 
 /* time */
 static MS uint64_t KeQueryPerformanceCounter(uint64_t *freq)
@@ -2782,6 +2777,8 @@ static MS NTSTATUS ObReferenceObjectByHandle(void *h, uint32_t access, void *typ
     void *o = t ? t->obj : NULL;
     if ((intptr_t)h == -2) /* NtCurrentThread() */
         o = KeGetCurrentThread();
+    if (!o)
+        o = object_of_handle(h);
     if (obj)
         *obj = o;
     return o ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
@@ -4008,11 +4005,11 @@ static void *v_type_ptr = v_object_type;
 
 static void *missing_stub(const char *name);
 #include "wdf.inc"
-
 struct ntk_export {
     const char *name;
     void *fn;
 };
+#include "ntmore.inc"
 
 #define E(n)                                                                                                 \
     {                                                                                                        \
@@ -4136,9 +4133,6 @@ static const struct ntk_export ntk_exports[] = {
     E(MmProbeAndLockPages),
     A("MmUnlockPages", nothing),
     E(MmBuildMdlForNonPagedPool),
-    E(MmMapLockedPagesSpecifyCache),
-    E(MmMapLockedPages),
-    A("MmUnmapLockedPages", nothing),
     E(MmGetSystemRoutineAddress),
     A("MmIsDriverVerifying", no),
     A("ProbeForRead", nothing),
@@ -4349,7 +4343,8 @@ static const struct ntk_export ntk_exports[] = {
     A("ExEventObjectType", &v_type_ptr),
     A("IoDeviceObjectType", &v_type_ptr),
     A("IoDriverObjectType", &v_type_ptr),
-    A("SeExports", v_object_type),
+    A("SeExports", &v_se_exports_ptr),
+    NTMORE_EXPORTS,
 };
 
 static void *pe_export_unused __attribute__((used)) =
@@ -4400,12 +4395,14 @@ static bool known_dll(const char *dll)
 {
     return !str_casecmp(dll, "ntoskrnl.exe") || !str_casecmp(dll, "hal.dll") ||
            !str_casecmp(dll, "ntdll.dll") || !str_ncasecmp(dll, "ext-ms-win-", 11) ||
-           !str_ncasecmp(dll, "api-ms-win-", 11) || !str_casecmp(dll, "wdfldr.sys");
+           !str_ncasecmp(dll, "api-ms-win-", 11) || !str_casecmp(dll, "wdfldr.sys") ||
+           !str_casecmp(dll, "wpprecorder.sys");
 }
 
 int ntk_load(const char *service, const char *path)
 {
     v_processors = (uint8_t)MIN(hal_cpu_count(), 255);
+    more_init(ntk_exports, ARRAY_SIZE(ntk_exports));
     for (int i = 0; i < MAX_DRIVERS; i++)
         if (drivers[i].used && !str_casecmp(drivers[i].name, service))
             return STATUS_IMAGE_ALREADY_LOADED;

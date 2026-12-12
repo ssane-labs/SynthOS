@@ -513,6 +513,20 @@ int vmm_map_frames(uintptr_t vaddr, const uint32_t *pfns, size_t n)
     return 0;
 }
 
+/* physical memory a Windows driver hands a program (a device's registers, \Device\PhysicalMemory, an MDL's
+   pages): user pages the space does not own, so tearing the space down leaves the frames alone */
+int vmm_map_user_phys(uintptr_t vaddr, uint64_t phys, uint32_t uncached)
+{
+    if (!enabled || (vaddr & 4095) || (phys & 4095))
+        return -1;
+    uint64_t *e = pte(vaddr, true);
+    if (!e)
+        return -1;
+    *e = (phys & P_ADDR) | P_PRESENT | P_WRITE | P_USER | (uncached ? P_PWT | P_PCD : 0);
+    flush_range(vaddr, 4096);
+    return 0;
+}
+
 uint32_t vmm_long_mode_root(void)
 {
     return vmm_phys(current_space->pml4);

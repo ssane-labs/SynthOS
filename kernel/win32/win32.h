@@ -437,6 +437,7 @@ void w32_vm_set_committed(uint32_t start, uint32_t size, bool on);
 uint32_t w32_vm_map_shared(uint8_t *const *pages, uint32_t count, uint32_t at);
 uint32_t w32_view_length(const void *base);
 bool w32_vm_unmap_shared(uint32_t base);
+uint32_t w32_vm_map_phys(const uint64_t *frames, uint32_t count, uint32_t uncached);
 void w32_vm_cleanup(void);
 NORETURN void w32_leave_forever(void);
 

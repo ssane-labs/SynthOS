@@ -246,6 +246,26 @@ bool w32_vm_fault(uintptr_t address)
     return page && vmm_map_pages(v, &page, 1, true) == 0;
 }
 
+#ifdef __x86_64__
+/* physical frames a kernel driver maps into the calling program (released with w32_vm_unmap_shared) */
+uint32_t w32_vm_map_phys(const uint64_t *frames, uint32_t count, uint32_t uncached)
+{
+    uint32_t size = count * 4096u, base = vm() && count ? place(size, 0) : 0;
+    struct vregion *r = base ? add_region(base, size, PAGE_READWRITE) : NULL;
+    if (!r)
+        return 0;
+    r->mapped = true;
+    mark(r, base, base + size, true);
+    for (uint32_t i = 0; i < count; i++)
+        if (vmm_map_user_phys(base + i * 4096u, frames[i] << 12, uncached) != 0) {
+            vmm_unmap(base, i * 4096u);
+            remove_region(find_index(base));
+            return 0;
+        }
+    return base;
+}
+#endif
+
 bool w32_vm_unmap_shared(uint32_t base)
 {
     int i = find_index(base);
