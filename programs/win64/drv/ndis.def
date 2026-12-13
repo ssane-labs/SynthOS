@@ -23,3 +23,15 @@ NdisSetTimerObject
 NdisFreeTimerObject
 NdisRegisterDeviceEx
 NdisDeregisterDeviceEx
+NdisFRegisterFilterDriver
+NdisFDeregisterFilterDriver
+NdisFSetAttributes
+NdisFSendNetBufferLists
+NdisFSendNetBufferListsComplete
+NdisFIndicateReceiveNetBufferLists
+NdisFReturnNetBufferLists
+NdisFOidRequest
+NdisFOidRequestComplete
+NdisFIndicateStatus
+NdisAllocateCloneOidRequest
+NdisFreeCloneOidRequest

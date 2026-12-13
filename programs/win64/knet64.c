@@ -2,7 +2,8 @@
    root-enumerated device with SetupDi, gives it the driver's hardware ID, and installs the driver from an
    INF. The adapter then shows up among the computer's network adapters; the program gives it an address,
    pings the computer the driver pretends is on the other end, reads the driver's counters from its control
-   device, and removes the device again. */
+   device, and removes the device again. In between it starts a lightweight filter (synthlwf.sys) the way
+   Npcap's or a firewall's is started, and checks what the filter sees, drops, sends and asks on the way. */
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
@@ -90,6 +91,157 @@ static BOOL counters(LONG *c)
     return ok && got == C_COUNT * sizeof(LONG);
 }
 
+enum {
+    L_ATTACHES,
+    L_DETACHES,
+    L_RESTARTS,
+    L_PAUSES,
+    L_MODULES,
+    L_VNET,
+    L_SENDS,
+    L_RECEIVES,
+    L_ECHO_OUT,
+    L_REPLY_IN,
+    L_DROPPED,
+    L_INJECTED,
+    L_ARP_IN,
+    L_STATUS,
+    L_OPENS,
+    L_NAMED,
+    L_COUNT
+};
+
+/* pings, each with its own data: the answers that came back */
+static int ping(IPAddr peer, int count, DWORD timeout, int *matched)
+{
+    HANDLE(WINAPI * icmp_open)(void) = (void *)proc("iphlpapi.dll", "IcmpCreateFile");
+    DWORD(WINAPI * icmp_echo)
+    (HANDLE, IPAddr, LPVOID, WORD, PIP_OPTION_INFORMATION, LPVOID, DWORD, DWORD) =
+        (void *)proc("iphlpapi.dll", "IcmpSendEcho");
+    BOOL(WINAPI * icmp_close)(HANDLE) = (void *)proc("iphlpapi.dll", "IcmpCloseHandle");
+    int answered = 0;
+    if (!icmp_open || !icmp_echo || !icmp_close)
+        return 0;
+    HANDLE h = icmp_open();
+    for (int i = 0; i < count; i++) {
+        char data[32];
+        for (int k = 0; k < (int)sizeof(data); k++)
+            data[k] = (char)('a' + (k + i) % 26);
+        BYTE reply[sizeof(ICMP_ECHO_REPLY) + sizeof(data) + 8 + 64];
+        DWORD n = icmp_echo(h, peer, data, sizeof(data), NULL, reply, sizeof(reply), timeout);
+        PICMP_ECHO_REPLY r = (PICMP_ECHO_REPLY)reply;
+        if (n && r->Status == IP_SUCCESS && r->Address == peer) {
+            answered++;
+            if (matched)
+                *matched += r->DataSize == sizeof(data) && !memcmp(r->Data, data, sizeof(data)) &&
+                            r->Options.Ttl == 64;
+        }
+    }
+    icmp_close(h);
+    return answered;
+}
+
+/* a request to the filter's control device */
+static BOOL lwf(DWORD fn, const void *in, DWORD in_len, void *out, DWORD out_len, DWORD *got)
+{
+    HANDLE h = CreateFileA("\\\\.\\SynthLwf", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return FALSE;
+    DWORD n = 0;
+    BOOL ok = DeviceIoControl(h, CTL_CODE(FILE_DEVICE_NETWORK, fn, METHOD_BUFFERED, 0), (void *)in, in_len,
+                              out, out_len, &n, NULL);
+    CloseHandle(h);
+    if (got)
+        *got = n;
+    return ok;
+}
+
+static BOOL lwf_counters(LONG *c)
+{
+    DWORD got = 0;
+    return lwf(0x800, NULL, 0, c, L_COUNT * sizeof(LONG), &got) && got == L_COUNT * sizeof(LONG);
+}
+
+/* the filter started as a service, on every card, then put through its paces on the driver's adapter */
+static void filter_test(IPAddr peer)
+{
+    char path[MAX_PATH];
+    GetModuleFileNameA(NULL, path, sizeof(path));
+    char *slash = strrchr(path, '\\');
+    strcpy(slash ? slash + 1 : path, "synthlwf.sys");
+    CopyFileA(path, "C:\\nettest\\synthlwf.sys", FALSE);
+    SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+    SC_HANDLE svc = scm ? CreateServiceA(scm, "SynthLwf", "SynthOS LWF test filter", SERVICE_ALL_ACCESS,
+                                         SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
+                                         "C:\\nettest\\synthlwf.sys", "NDIS", NULL, NULL, NULL, NULL)
+                        : NULL;
+    if (!svc && scm)
+        svc = OpenServiceA(scm, "SynthLwf", SERVICE_ALL_ACCESS);
+    BOOL started = svc && StartServiceA(svc, 0, NULL);
+    LONG c[L_COUNT] = {0}, b[L_COUNT];
+    for (int i = 0; i < 100 && !(lwf_counters(c) && c[L_VNET] && c[L_RESTARTS] >= c[L_ATTACHES]); i++)
+        Sleep(20); /* NDIS attaches the modules once the driver has started */
+    printf("knet filter started %d vnet %ld cards %d restarted %d named %ld\n", started, c[L_VNET],
+           c[L_MODULES] >= 2, c[L_RESTARTS] == c[L_ATTACHES] && c[L_ATTACHES] >= 2, c[L_NAMED]);
+
+    memcpy(b, c, sizeof(b));
+    int answered = ping(peer, 3, 2000, NULL);
+    Sleep(50);
+    lwf_counters(c);
+    printf("knet filter ping answered %d out %ld in %ld\n", answered, c[L_ECHO_OUT] - b[L_ECHO_OUT],
+           c[L_REPLY_IN] - b[L_REPLY_IN]);
+
+    LONG on = 1, off = 0;
+    memcpy(b, c, sizeof(b));
+    lwf(0x801, &on, 4, NULL, 0, NULL);
+    answered = ping(peer, 2, 300, NULL);
+    lwf(0x801, &off, 4, NULL, 0, NULL);
+    Sleep(50);
+    lwf_counters(c);
+    printf("knet filter drop answered %d dropped %ld\n", answered, c[L_DROPPED] - b[L_DROPPED]);
+    printf("knet filter pass answered %d\n", ping(peer, 1, 2000, NULL));
+
+    lwf_counters(b);
+    LONG v0[C_COUNT] = {0}, v1[C_COUNT] = {0};
+    counters(v0);
+    BOOL sent = lwf(0x802, NULL, 0, NULL, 0, NULL);
+    Sleep(50);
+    lwf_counters(c);
+    counters(v1);
+    printf("knet filter inject sent %d completed %ld driver %d answer %d\n", sent,
+           c[L_INJECTED] - b[L_INJECTED], v1[C_ARPS] - v0[C_ARPS] == 1, c[L_ARP_IN] - b[L_ARP_IN] >= 1);
+
+    LONG r[8] = {0};
+    DWORD got = 0;
+    BOOL asked = lwf(0x803, NULL, 0, r, sizeof(r), &got);
+    counters(v1);
+    printf("knet filter oid %d address %ld mac %d frame %ld %ld set %ld filter 0x%lx link %ld\n",
+           asked && got == sizeof(r), r[0], r[1] == 6 && !memcmp(&r[2], own_mac, 6), r[4], r[5], r[6],
+           v1[C_FILTER], r[7]);
+
+    /* the built-in card still works with the filter on it: the gateway of QEMU's user network answers */
+    lwf_counters(b);
+    int gw = ping(10 | 2 << 16 | 2 << 24, 1, 2000, NULL); /* 10.0.2.2 */
+    lwf_counters(c);
+    fprintf(stderr, "knet filter gateway %d sends %ld receives %ld\n", gw, c[L_SENDS] - b[L_SENDS],
+            c[L_RECEIVES] - b[L_RECEIVES]);
+
+    SERVICE_STATUS st;
+    BOOL stopped = svc && ControlService(svc, SERVICE_CONTROL_STOP, &st);
+    HANDLE h = CreateFileA("\\\\.\\SynthLwf", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    BOOL control_gone = h == INVALID_HANDLE_VALUE;
+    if (!control_gone)
+        CloseHandle(h);
+    printf("knet filter stopped %d control gone %d ping %d\n", stopped, control_gone,
+           ping(peer, 1, 2000, NULL));
+    if (svc) {
+        DeleteService(svc);
+        CloseServiceHandle(svc);
+    }
+    if (scm)
+        CloseServiceHandle(scm);
+}
+
 int main(void)
 {
     char path[MAX_PATH];
@@ -149,29 +301,8 @@ int main(void)
     find_adapter(NULL, 0, &up);
     printf("knet address %lu up %d\n", added, up);
 
-    HANDLE(WINAPI * icmp_open)(void) = (void *)proc("iphlpapi.dll", "IcmpCreateFile");
-    DWORD(WINAPI * icmp_echo)
-    (HANDLE, IPAddr, LPVOID, WORD, PIP_OPTION_INFORMATION, LPVOID, DWORD, DWORD) =
-        (void *)proc("iphlpapi.dll", "IcmpSendEcho");
-    BOOL(WINAPI * icmp_close)(HANDLE) = (void *)proc("iphlpapi.dll", "IcmpCloseHandle");
-    int answered = 0, matched = 0;
-    if (icmp_open && icmp_echo && icmp_close) {
-        HANDLE h = icmp_open();
-        for (int i = 0; i < 3; i++) {
-            char data[32];
-            for (int k = 0; k < (int)sizeof(data); k++)
-                data[k] = (char)('a' + (k + i) % 26);
-            BYTE reply[sizeof(ICMP_ECHO_REPLY) + sizeof(data) + 8 + 64];
-            DWORD n = icmp_echo(h, peer, data, sizeof(data), NULL, reply, sizeof(reply), 2000);
-            PICMP_ECHO_REPLY r = (PICMP_ECHO_REPLY)reply;
-            if (n && r->Status == IP_SUCCESS && r->Address == peer) {
-                answered++;
-                matched += r->DataSize == sizeof(data) && !memcmp(r->Data, data, sizeof(data)) &&
-                           r->Options.Ttl == 64;
-            }
-        }
-        icmp_close(h);
-    }
+    int matched = 0;
+    int answered = ping(peer, 3, 2000, &matched);
     printf("knet ping answered %d matched %d\n", answered, matched);
 
     Sleep(50); /* the system gives the last answer's buffers back to the driver */
@@ -184,6 +315,8 @@ int main(void)
            c[C_RESHAPED] == c[C_SENT] && c[C_SENT] >= 4);
     fprintf(stderr, "knet counts sent %ld arps %ld echoes %ld indicated %ld returned %ld timers %ld\n",
             c[C_SENT], c[C_ARPS], c[C_ECHOES], c[C_INDICATED], c[C_RETURNED], c[C_TIMERS]);
+
+    filter_test(peer);
 
     DWORD deleted = del_ip ? del_ip(context) : ERROR_NOT_FOUND;
     find_adapter(NULL, 0, &up);

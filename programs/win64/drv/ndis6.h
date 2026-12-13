@@ -1,0 +1,265 @@
+/* The NDIS 6 types and calls the test network drivers use: the mingw headers are NDIS 5, so they are written
+   out here, x64 layouts, with the offsets ndis.sys (kernel/ntk/ndis.inc) reads checked. */
+#ifndef SYNTH_NDIS6_H
+#define SYNTH_NDIS6_H
+#include <ntddk.h>
+#include <stddef.h>
+
+typedef int NDIS_STATUS;
+typedef unsigned int UINT;
+typedef PVOID NDIS_HANDLE;
+#define NDIS_STATUS_SUCCESS 0
+#define NDIS_STATUS_PAUSED ((NDIS_STATUS)0xc023002aL)
+#define NDIS_STATUS_NOT_SUPPORTED ((NDIS_STATUS)0xc00000bbL)
+#define NDIS_STATUS_RESOURCES ((NDIS_STATUS)0xc000009aL)
+#define NDIS_STATUS_INVALID_LENGTH ((NDIS_STATUS)0xc0010014L)
+#define NDIS_STATUS_LINK_STATE ((NDIS_STATUS)0x40010017L)
+
+typedef struct {
+    UCHAR Type, Revision;
+    USHORT Size;
+} NDIS_OBJECT_HEADER;
+
+typedef struct _NET_BUFFER {
+    struct _NET_BUFFER *Next;
+    PMDL CurrentMdl;
+    ULONG CurrentMdlOffset;
+    SIZE_T DataLength;
+    PMDL MdlChain;
+    ULONG DataOffset;
+    USHORT ChecksumBias;
+    NDIS_HANDLE NdisPoolHandle;
+    PVOID NdisReserved[2] __attribute__((aligned(16)));
+    PVOID ProtocolReserved[6];
+    PVOID MiniportReserved[4];
+    ULONGLONG DataPhysicalAddress;
+    PVOID ScatterGatherList;
+} NET_BUFFER;
+_Static_assert(offsetof(NET_BUFFER, DataLength) == 0x18 && offsetof(NET_BUFFER, NdisReserved) == 0x40 &&
+                   sizeof(NET_BUFFER) == 0xb0,
+               "NET_BUFFER");
+
+typedef struct _NET_BUFFER_LIST {
+    struct _NET_BUFFER_LIST *Next;
+    NET_BUFFER *FirstNetBuffer;
+    PVOID Context;
+    struct _NET_BUFFER_LIST *ParentNetBufferList;
+    NDIS_HANDLE NdisPoolHandle;
+    PVOID NdisReserved[2] __attribute__((aligned(16)));
+    PVOID ProtocolReserved[4] __attribute__((aligned(16)));
+    PVOID MiniportReserved[2];
+    PVOID Scratch;
+    NDIS_HANDLE SourceHandle;
+    ULONG NblFlags;
+    LONG ChildRefCount;
+    ULONG Flags;
+    NDIS_STATUS Status;
+    PVOID NetBufferListInfo[20];
+} NET_BUFFER_LIST;
+_Static_assert(offsetof(NET_BUFFER_LIST, MiniportReserved) == 0x60 &&
+                   offsetof(NET_BUFFER_LIST, Status) == 0x8c &&
+                   offsetof(NET_BUFFER_LIST, NetBufferListInfo) == 0x90,
+               "NET_BUFFER_LIST");
+
+typedef NDIS_STATUS(NTAPI *init_fn)(NDIS_HANDLE, NDIS_HANDLE, PVOID);
+typedef struct {
+    NDIS_OBJECT_HEADER Header;
+    UCHAR MajorNdisVersion, MinorNdisVersion, MajorDriverVersion, MinorDriverVersion;
+    ULONG Flags;
+    PVOID SetOptionsHandler, InitializeHandlerEx, HaltHandlerEx, UnloadHandler, PauseHandler, RestartHandler,
+        OidRequestHandler, SendNetBufferListsHandler, ReturnNetBufferListsHandler, CancelSendHandler,
+        CheckForHangHandlerEx, ResetHandlerEx, DevicePnPEventNotifyHandler, ShutdownHandlerEx,
+        CancelOidRequestHandler, DirectOidRequestHandler, CancelDirectOidRequestHandler;
+} NDIS_MINIPORT_DRIVER_CHARACTERISTICS;
+_Static_assert(sizeof(NDIS_MINIPORT_DRIVER_CHARACTERISTICS) == 0x98, "characteristics");
+
+typedef struct {
+    NDIS_OBJECT_HEADER Header;
+    ULONG Flags;
+    NDIS_HANDLE MiniportAdapterContext;
+    ULONG AttributeFlags, CheckForHangTimeInSeconds, InterfaceType;
+} NDIS_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES;
+
+typedef struct {
+    NDIS_OBJECT_HEADER Header;
+    ULONG Flags, MediaType, PhysicalMediumType, MtuSize;
+    ULONG64 MaxXmitLinkSpeed, XmitLinkSpeed, MaxRcvLinkSpeed, RcvLinkSpeed;
+    ULONG MediaConnectState, MediaDuplexState, LookaheadSize;
+    PVOID PowerManagementCapabilities;
+    ULONG MacOptions, SupportedPacketFilters, MaxMulticastListSize;
+    USHORT MacAddressLength;
+    UCHAR PermanentMacAddress[32], CurrentMacAddress[32];
+    PVOID RecvScaleCapabilities;
+    ULONG AccessType, DirectionType, ConnectionType;
+    USHORT IfType;
+    BOOLEAN IfConnectorPresent;
+    ULONG SupportedStatistics, SupportedPauseFunctions, DataBackFillSize, ContextBackFillSize;
+    PULONG SupportedOidList;
+    ULONG SupportedOidListLength, AutoNegotiationFlags;
+    PVOID PowerManagementCapabilitiesEx;
+} NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES;
+_Static_assert(offsetof(NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES, MediaConnectState) == 0x38 &&
+                   offsetof(NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES, MacAddressLength) == 0x5c &&
+                   offsetof(NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES, CurrentMacAddress) == 0x7e &&
+                   offsetof(NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES, RecvScaleCapabilities) == 0xa0,
+               "general attributes");
+
+typedef struct {
+    NDIS_OBJECT_HEADER Header;
+    ULONG RequestType;
+    ULONG PortNumber, Timeout;
+    PVOID RequestId;
+    NDIS_HANDLE RequestHandle;
+    union {
+        struct {
+            ULONG Oid;
+            PVOID InformationBuffer;
+            ULONG InformationBufferLength, BytesWritten, BytesNeeded;
+        } QUERY_INFORMATION;
+        struct {
+            ULONG Oid;
+            PVOID InformationBuffer;
+            ULONG InformationBufferLength, BytesRead, BytesNeeded;
+        } SET_INFORMATION;
+    } DATA;
+} NDIS_OID_REQUEST;
+_Static_assert(offsetof(NDIS_OID_REQUEST, DATA) == 0x20, "NDIS_OID_REQUEST");
+
+typedef struct {
+    NDIS_OBJECT_HEADER Header;
+    NDIS_HANDLE SourceHandle;
+    ULONG PortNumber;
+    NDIS_STATUS StatusCode;
+    ULONG Flags;
+    NDIS_HANDLE DestinationHandle;
+    PVOID RequestId, StatusBuffer;
+    ULONG StatusBufferSize;
+    GUID Guid;
+    PVOID NdisReserved[4];
+} NDIS_STATUS_INDICATION;
+_Static_assert(offsetof(NDIS_STATUS_INDICATION, StatusBuffer) == 0x30, "status indication");
+
+typedef struct {
+    NDIS_OBJECT_HEADER Header;
+    ULONG MediaConnectState, MediaDuplexState;
+    ULONG64 XmitLinkSpeed, RcvLinkSpeed;
+    ULONG PauseFunctions, AutoNegotiationFlags;
+} NDIS_LINK_STATE;
+
+typedef struct {
+    NDIS_OBJECT_HEADER Header;
+    UCHAR ProtocolId;
+    BOOLEAN fAllocateNetBuffer;
+    USHORT ContextSize;
+    ULONG PoolTag, DataSize;
+} NET_BUFFER_LIST_POOL_PARAMETERS;
+
+typedef VOID(NTAPI *timer_fn)(PVOID, PVOID, PVOID, PVOID);
+typedef struct {
+    NDIS_OBJECT_HEADER Header;
+    ULONG AllocationTag;
+    timer_fn TimerFunction;
+    PVOID FunctionContext;
+} NDIS_TIMER_CHARACTERISTICS;
+
+typedef struct {
+    NDIS_OBJECT_HEADER Header;
+    PUNICODE_STRING DeviceName, SymbolicName;
+    PDRIVER_DISPATCH *MajorFunctions;
+    ULONG ExtensionSize;
+    PCUNICODE_STRING DefaultSDDLString;
+    LPCGUID DeviceClassGuid;
+} NDIS_DEVICE_OBJECT_ATTRIBUTES;
+
+NDIS_STATUS NTAPI NdisMRegisterMiniportDriver(PDRIVER_OBJECT, PUNICODE_STRING, NDIS_HANDLE,
+                                              NDIS_MINIPORT_DRIVER_CHARACTERISTICS *, NDIS_HANDLE *);
+VOID NTAPI NdisMDeregisterMiniportDriver(NDIS_HANDLE);
+NDIS_STATUS NTAPI NdisMSetMiniportAttributes(NDIS_HANDLE, PVOID);
+NDIS_STATUS NTAPI NdisMGetDeviceProperty(NDIS_HANDLE, PDEVICE_OBJECT *, PDEVICE_OBJECT *, PDEVICE_OBJECT *,
+                                         PVOID, PVOID);
+VOID NTAPI NdisMIndicateReceiveNetBufferLists(NDIS_HANDLE, NET_BUFFER_LIST *, ULONG, ULONG, ULONG);
+VOID NTAPI NdisMSendNetBufferListsComplete(NDIS_HANDLE, NET_BUFFER_LIST *, ULONG);
+VOID NTAPI NdisMIndicateStatusEx(NDIS_HANDLE, NDIS_STATUS_INDICATION *);
+NDIS_HANDLE NTAPI NdisAllocateNetBufferListPool(NDIS_HANDLE, NET_BUFFER_LIST_POOL_PARAMETERS *);
+VOID NTAPI NdisFreeNetBufferListPool(NDIS_HANDLE);
+NET_BUFFER_LIST *NTAPI NdisAllocateNetBufferAndNetBufferList(NDIS_HANDLE, USHORT, USHORT, PMDL, ULONG,
+                                                             SIZE_T);
+VOID NTAPI NdisFreeNetBufferList(NET_BUFFER_LIST *);
+PMDL NTAPI NdisAllocateMdl(NDIS_HANDLE, PVOID, UINT);
+VOID NTAPI NdisFreeMdl(PMDL);
+PVOID NTAPI NdisGetDataBuffer(NET_BUFFER *, ULONG, PVOID, UINT, UINT);
+VOID NTAPI NdisAdvanceNetBufferDataStart(NET_BUFFER *, ULONG, BOOLEAN, PVOID);
+NDIS_STATUS NTAPI NdisRetreatNetBufferDataStart(NET_BUFFER *, ULONG, ULONG, PVOID);
+PVOID NTAPI NdisAllocateMemoryWithTagPriority(NDIS_HANDLE, UINT, ULONG, ULONG);
+VOID NTAPI NdisFreeMemory(PVOID, UINT, UINT);
+NDIS_STATUS NTAPI NdisAllocateTimerObject(NDIS_HANDLE, NDIS_TIMER_CHARACTERISTICS *, NDIS_HANDLE *);
+BOOLEAN NTAPI NdisSetTimerObject(NDIS_HANDLE, LARGE_INTEGER, LONG, PVOID);
+VOID NTAPI NdisFreeTimerObject(NDIS_HANDLE);
+NDIS_STATUS NTAPI NdisRegisterDeviceEx(NDIS_HANDLE, NDIS_DEVICE_OBJECT_ATTRIBUTES *, PDEVICE_OBJECT *,
+                                       NDIS_HANDLE *);
+VOID NTAPI NdisDeregisterDeviceEx(NDIS_HANDLE);
+
+/* lightweight filters */
+typedef struct {
+    NDIS_OBJECT_HEADER Header;
+    UCHAR MajorNdisVersion, MinorNdisVersion, MajorDriverVersion, MinorDriverVersion;
+    ULONG Flags;
+    UNICODE_STRING FriendlyName, UniqueName, ServiceName;
+    PVOID SetOptionsHandler, SetFilterModuleOptionsHandler, AttachHandler, DetachHandler, RestartHandler,
+        PauseHandler, SendNetBufferListsHandler, SendNetBufferListsCompleteHandler,
+        CancelSendNetBufferListsHandler, ReceiveNetBufferListsHandler, ReturnNetBufferListsHandler,
+        OidRequestHandler, OidRequestCompleteHandler, CancelOidRequestHandler, DevicePnPEventNotifyHandler,
+        NetPnPEventHandler, StatusHandler, DirectOidRequestHandler, DirectOidRequestCompleteHandler,
+        CancelDirectOidRequestHandler;
+} NDIS_FILTER_DRIVER_CHARACTERISTICS;
+_Static_assert(offsetof(NDIS_FILTER_DRIVER_CHARACTERISTICS, AttachHandler) == 0x50 &&
+                   offsetof(NDIS_FILTER_DRIVER_CHARACTERISTICS, ReceiveNetBufferListsHandler) == 0x88 &&
+                   offsetof(NDIS_FILTER_DRIVER_CHARACTERISTICS, StatusHandler) == 0xc0 &&
+                   sizeof(NDIS_FILTER_DRIVER_CHARACTERISTICS) == 0xe0,
+               "filter characteristics");
+
+typedef struct {
+    NDIS_OBJECT_HEADER Header;
+    ULONG IfIndex;
+    ULONG64 NetLuid;
+    PUNICODE_STRING FilterModuleGuidName;
+    ULONG BaseMiniportIfIndex;
+    PUNICODE_STRING BaseMiniportInstanceName, BaseMiniportName;
+    ULONG MediaConnectState, MediaDuplexState;
+    ULONG64 XmitLinkSpeed, RcvLinkSpeed;
+    ULONG MiniportMediaType, MiniportPhysicalMediaType;
+    PVOID MiniportMediaSpecificAttributes, DefaultOffloadConfiguration;
+    USHORT MacAddressLength;
+    UCHAR CurrentMacAddress[32];
+    ULONG64 BaseMiniportNetLuid;
+    ULONG LowerIfIndex;
+    ULONG64 LowerIfNetLuid;
+    ULONG Flags;
+} NDIS_FILTER_ATTACH_PARAMETERS;
+_Static_assert(offsetof(NDIS_FILTER_ATTACH_PARAMETERS, BaseMiniportName) == 0x28 &&
+                   offsetof(NDIS_FILTER_ATTACH_PARAMETERS, MiniportMediaType) == 0x48 &&
+                   offsetof(NDIS_FILTER_ATTACH_PARAMETERS, CurrentMacAddress) == 0x62 &&
+                   offsetof(NDIS_FILTER_ATTACH_PARAMETERS, BaseMiniportNetLuid) == 0x88 &&
+                   offsetof(NDIS_FILTER_ATTACH_PARAMETERS, Flags) == 0xa0,
+               "attach parameters");
+
+typedef struct {
+    NDIS_OBJECT_HEADER Header;
+    ULONG Flags;
+} NDIS_FILTER_ATTRIBUTES;
+
+NDIS_STATUS NTAPI NdisFRegisterFilterDriver(PDRIVER_OBJECT, NDIS_HANDLE, NDIS_FILTER_DRIVER_CHARACTERISTICS *,
+                                            NDIS_HANDLE *);
+VOID NTAPI NdisFDeregisterFilterDriver(NDIS_HANDLE);
+NDIS_STATUS NTAPI NdisFSetAttributes(NDIS_HANDLE, NDIS_HANDLE, NDIS_FILTER_ATTRIBUTES *);
+VOID NTAPI NdisFSendNetBufferLists(NDIS_HANDLE, NET_BUFFER_LIST *, ULONG, ULONG);
+VOID NTAPI NdisFSendNetBufferListsComplete(NDIS_HANDLE, NET_BUFFER_LIST *, ULONG);
+VOID NTAPI NdisFIndicateReceiveNetBufferLists(NDIS_HANDLE, NET_BUFFER_LIST *, ULONG, ULONG, ULONG);
+VOID NTAPI NdisFReturnNetBufferLists(NDIS_HANDLE, NET_BUFFER_LIST *, ULONG);
+NDIS_STATUS NTAPI NdisFOidRequest(NDIS_HANDLE, NDIS_OID_REQUEST *);
+VOID NTAPI NdisFOidRequestComplete(NDIS_HANDLE, NDIS_OID_REQUEST *, NDIS_STATUS);
+VOID NTAPI NdisFIndicateStatus(NDIS_HANDLE, NDIS_STATUS_INDICATION *);
+NDIS_STATUS NTAPI NdisAllocateCloneOidRequest(NDIS_HANDLE, NDIS_OID_REQUEST *, ULONG, NDIS_OID_REQUEST **);
+VOID NTAPI NdisFreeCloneOidRequest(NDIS_HANDLE, NDIS_OID_REQUEST *);
+
+#endif

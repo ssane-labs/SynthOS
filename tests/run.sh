@@ -1752,6 +1752,22 @@ grep "knet driver" /tmp/knet.txt
 knet driver read 1 inits 1 restarts 1 link 1 filter 0xb pdo 1 opens 1
 grep "knet traffic" /tmp/knet.txt
 knet traffic arps 1 echoes 1 indicated 1 returned 1 reshaped 1
+grep "knet filter started" /tmp/knet.txt
+knet filter started 1 vnet 1 cards 1 restarted 1 named 1
+grep "knet filter ping" /tmp/knet.txt
+knet filter ping answered 3 out 3 in 3
+grep "knet filter drop" /tmp/knet.txt
+knet filter drop answered 0 dropped 2
+grep "knet filter pass" /tmp/knet.txt
+knet filter pass answered 1
+grep "knet filter inject" /tmp/knet.txt
+knet filter inject sent 1 completed 1 driver 1 answer 1
+grep "knet filter oid" /tmp/knet.txt
+knet filter oid 1 address 0 mac 1 frame 0 1500 set 0 filter 0x2b link 1
+grep "knet filter gateway" /tmp/knet.txt
+knet filter gateway 1 sends 2 receives 2
+grep "knet filter stopped" /tmp/knet.txt
+knet filter stopped 1 control gone 1 ping 1
 grep "knet address deleted" /tmp/knet.txt
 knet address deleted 0 up 0
 grep "knet removed" /tmp/knet.txt

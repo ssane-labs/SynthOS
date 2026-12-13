@@ -222,6 +222,7 @@ void net_register(struct netdev *dev)
 #endif
     klog("net: %s %s %02x:%02x:%02x:%02x:%02x:%02x", dev->name, dev->driver, dev->mac[0], dev->mac[1],
          dev->mac[2], dev->mac[3], dev->mac[4], dev->mac[5]);
+    ntk_net_added(dev); /* Windows network filters attach to it */
 }
 
 void net_unregister(struct netdev *dev)
@@ -229,6 +230,7 @@ void net_unregister(struct netdev *dev)
     for (int i = 0; i < iface_count; i++) {
         if (ifaces[i].dev != dev)
             continue;
+        ntk_net_removed(dev); /* its Windows network filters detach while it still works */
         struct netdev *g = &gone_devs[i];
         *g = (struct netdev){.driver = "gone",
                              .send = gone_send,
