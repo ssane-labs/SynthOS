@@ -262,4 +262,83 @@ VOID NTAPI NdisFIndicateStatus(NDIS_HANDLE, NDIS_STATUS_INDICATION *);
 NDIS_STATUS NTAPI NdisAllocateCloneOidRequest(NDIS_HANDLE, NDIS_OID_REQUEST *, ULONG, NDIS_OID_REQUEST **);
 VOID NTAPI NdisFreeCloneOidRequest(NDIS_HANDLE, NDIS_OID_REQUEST *);
 
+/* protocol drivers */
+typedef struct {
+    NDIS_OBJECT_HEADER Header;
+    UCHAR MajorNdisVersion, MinorNdisVersion, MajorDriverVersion, MinorDriverVersion;
+    ULONG Flags;
+    UNICODE_STRING Name;
+    PVOID SetOptionsHandler, BindAdapterHandlerEx, UnbindAdapterHandlerEx, OpenAdapterCompleteHandlerEx,
+        CloseAdapterCompleteHandlerEx, NetPnPEventHandler, UninstallHandler, OidRequestCompleteHandler,
+        StatusHandlerEx, ReceiveNetBufferListsHandler, SendNetBufferListsCompleteHandler,
+        DirectOidRequestCompleteHandler;
+} NDIS_PROTOCOL_DRIVER_CHARACTERISTICS;
+_Static_assert(offsetof(NDIS_PROTOCOL_DRIVER_CHARACTERISTICS, BindAdapterHandlerEx) == 0x28 &&
+                   offsetof(NDIS_PROTOCOL_DRIVER_CHARACTERISTICS, ReceiveNetBufferListsHandler) == 0x68 &&
+                   sizeof(NDIS_PROTOCOL_DRIVER_CHARACTERISTICS) == 0x80,
+               "protocol characteristics");
+
+typedef struct {
+    NDIS_OBJECT_HEADER Header;
+    PUNICODE_STRING ProtocolSection, AdapterName;
+    PDEVICE_OBJECT PhysicalDeviceObject;
+    ULONG MediaType, MtuSize;
+    ULONG64 MaxXmitLinkSpeed, XmitLinkSpeed, MaxRcvLinkSpeed, RcvLinkSpeed;
+    ULONG MediaConnectState, MediaDuplexState, LookaheadSize;
+    PVOID PowerManagementCapabilities;
+    ULONG SupportedPacketFilters, MaxMulticastListSize;
+    USHORT MacAddressLength;
+    UCHAR CurrentMacAddress[32], PermanentMacAddress[32];
+    ULONG PhysicalMediumType;
+    PVOID RcvScaleCapabilities;
+    ULONG64 BoundIfNetluid;
+    ULONG BoundIfIndex;
+    ULONG64 LowestIfNetluid;
+    ULONG LowestIfIndex;
+} NDIS_BIND_PARAMETERS;
+_Static_assert(offsetof(NDIS_BIND_PARAMETERS, MediaConnectState) == 0x48 &&
+                   offsetof(NDIS_BIND_PARAMETERS, MacAddressLength) == 0x68 &&
+                   offsetof(NDIS_BIND_PARAMETERS, CurrentMacAddress) == 0x6a &&
+                   offsetof(NDIS_BIND_PARAMETERS, PhysicalMediumType) == 0xac &&
+                   offsetof(NDIS_BIND_PARAMETERS, BoundIfIndex) == 0xc0 &&
+                   offsetof(NDIS_BIND_PARAMETERS, LowestIfIndex) == 0xd0,
+               "bind parameters");
+
+typedef struct {
+    NDIS_OBJECT_HEADER Header;
+    PUNICODE_STRING AdapterName;
+    PULONG MediumArray;
+    UINT MediumArraySize;
+    UINT *SelectedMediumIndex;
+    PUSHORT FrameTypeArray;
+    UINT FrameTypeArraySize;
+} NDIS_OPEN_PARAMETERS;
+_Static_assert(offsetof(NDIS_OPEN_PARAMETERS, MediumArraySize) == 0x18 &&
+                   offsetof(NDIS_OPEN_PARAMETERS, SelectedMediumIndex) == 0x20,
+               "open parameters");
+
+typedef struct {
+    NDIS_OBJECT_HEADER Header;
+    ULONG PortNumber;
+    struct {
+        ULONG NetEvent;
+        PVOID Buffer;
+        ULONG BufferLength;
+        ULONG_PTR NdisReserved[4];
+    } NetPnPEvent;
+} NET_PNP_EVENT_NOTIFICATION;
+_Static_assert(offsetof(NET_PNP_EVENT_NOTIFICATION, NetPnPEvent) == 0x08, "pnp event");
+
+NDIS_STATUS NTAPI NdisRegisterProtocolDriver(NDIS_HANDLE, NDIS_PROTOCOL_DRIVER_CHARACTERISTICS *,
+                                             NDIS_HANDLE *);
+VOID NTAPI NdisDeregisterProtocolDriver(NDIS_HANDLE);
+NDIS_STATUS NTAPI NdisOpenAdapterEx(NDIS_HANDLE, NDIS_HANDLE, NDIS_OPEN_PARAMETERS *, NDIS_HANDLE, NDIS_HANDLE *);
+VOID NTAPI NdisCompleteBindAdapterEx(NDIS_HANDLE, NDIS_STATUS, NDIS_STATUS);
+NDIS_STATUS NTAPI NdisCloseAdapterEx(NDIS_HANDLE);
+VOID NTAPI NdisCompleteUnbindAdapterEx(NDIS_HANDLE);
+NDIS_STATUS NTAPI NdisUnbindAdapter(NDIS_HANDLE);
+VOID NTAPI NdisSendNetBufferLists(NDIS_HANDLE, NET_BUFFER_LIST *, ULONG, ULONG);
+VOID NTAPI NdisReturnNetBufferLists(NDIS_HANDLE, NET_BUFFER_LIST *, ULONG);
+NDIS_STATUS NTAPI NdisOidRequest(NDIS_HANDLE, NDIS_OID_REQUEST *);
+
 #endif

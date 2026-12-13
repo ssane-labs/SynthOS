@@ -363,7 +363,7 @@ static void new_instance(char *out, size_t cap)
               (unsigned long long)((t << 13) ^ serial) & 0xffffffffffffull);
 }
 
-/* INetCfgClassSetup::Install(id, obo, setup flags, upgrade from, flags, answer file, sections, component) */
+/* INetCfgClassSetup::Install(id, obo, setup flags, upgrade from, answer file, sections, component) */
 static uint32_t m_install(const struct nobj *o, const uint64_t *a)
 {
     char id[128];
@@ -374,7 +374,7 @@ static uint32_t m_install(const struct nobj *o, const uint64_t *a)
         return NETCFG_E_NO_WRITE_LOCK;
     struct comp c;
     if (find_component(o->cls, id, &c)) /* already there: Windows hands back the one installed */
-        return a[8] ? new_component(&c, a[8]) : S_OK;
+        return a[7] ? new_component(&c, a[7]) : S_OK;
     struct w32_net_component nc;
     uint32_t err = w32_inf_find_component(id, &nc);
     if (err)
@@ -407,7 +407,7 @@ static uint32_t m_install(const struct nobj *o, const uint64_t *a)
             str_copy(cfg.starts[cfg.nstarts++], nc.services[i], sizeof(cfg.starts[0]));
     }
     klog("netcfg: %s installed (%s, %d services)", id, nc.inf, nc.nservices);
-    return a[8] ? new_component(&c, a[8]) : S_OK;
+    return a[7] ? new_component(&c, a[7]) : S_OK;
 }
 
 /* INetCfgClassSetup::DeInstall(component, obo, refs) */
@@ -692,7 +692,7 @@ static const void *const class_vt[] W32_VTABLE = {K_CLASS_0, K_CLASS_1, K_CLASS_
 
 UNK(K_SETUP)
 M(K_SETUP, 3, 3)
-M(K_SETUP, 4, 8)
+M(K_SETUP, 4, 7)
 M(K_SETUP, 5, 3)
 static const void *const setup_vt[] W32_VTABLE = {K_SETUP_0, K_SETUP_1, K_SETUP_2, K_SETUP_3, K_SETUP_4, K_SETUP_5};
 

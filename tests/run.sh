@@ -1753,7 +1753,7 @@ knet driver read 1 inits 1 restarts 1 link 1 filter 0xb pdo 1 opens 1
 grep "knet traffic" /tmp/knet.txt
 knet traffic arps 1 echoes 1 indicated 1 returned 1 reshaped 1
 grep "knet netcfg staged" /tmp/knet.txt
-knet netcfg staged 1 locked 1 init 1 install 0x0 apply 0x0
+knet netcfg staged 1 locked 1 init 1 install 0x0 apply 0x0 component 1
 grep "knet netcfg find" /tmp/knet.txt
 knet netcfg find 1 id 1 name 1 class 1 chars 0x40000 hkr compression cards 1
 grep "knet filter started" /tmp/knet.txt
@@ -1774,6 +1774,22 @@ grep "knet filter stopped" /tmp/knet.txt
 knet filter stopped 1 control gone 1 ping 1
 grep "knet netcfg removed" /tmp/knet.txt
 knet netcfg removed 1 apply 0x0 absent 1 service gone 1 unlocked 1 unstaged 1
+grep "knet protocol installed" /tmp/knet.txt
+knet protocol installed 1 staged 1 bound 1 vnet 1 cards 1 named 1 control 1
+grep "knet protocol ping" /tmp/knet.txt
+knet protocol ping answered 3 seen 1
+grep "knet protocol arp" /tmp/knet.txt
+knet protocol arp sent 1 completed 1 driver 1 answer 1
+grep "knet protocol mute" /tmp/knet.txt
+knet protocol mute set 1 status 0x0 back 0x0 answered 1 seen 0
+grep "knet protocol filter" /tmp/knet.txt
+knet protocol filter restored 0x9
+grep "knet protocol oid" /tmp/knet.txt
+knet protocol oid 1 status 0x0 bytes 6 mac 1
+grep "knet protocol unbind" /tmp/knet.txt
+knet protocol unbind 1 unbound 1 paused 1 vnet 0 others 1 ping 1
+grep "knet protocol removed" /tmp/knet.txt
+knet protocol removed 1 find 1 apply 0x0 control gone 1 ping 1 unstaged 1
 grep "knet address deleted" /tmp/knet.txt
 knet address deleted 0 up 0
 grep "knet removed" /tmp/knet.txt

@@ -2091,7 +2091,7 @@ static int run_dpc(struct kdpc *d)
 }
 
 static int ndis_returns_waiting; /* ndis.inc */
-static bool ndis_attach_due;     /* ndisflt.inc: a filter driver registered, or a card came */
+static bool ndis_attach_due;     /* ndisflt.inc: a filter or protocol driver registered, or a card came */
 static int ndis_modules_running; /* ndisflt.inc: filter modules in a card's data path */
 static void ndis_service(void);
 
@@ -4034,6 +4034,7 @@ struct ntk_export {
 #include "ntflt.inc"
 #include "ndis.inc"
 #include "ndisflt.inc"
+#include "ndisprot.inc"
 
 #define E(n)                                                                                                 \
     {                                                                                                        \
@@ -4355,6 +4356,7 @@ static const struct ntk_export ntk_exports[] = {
     A("IoDriverObjectType", &v_type_ptr),
     A("SeExports", &v_se_exports_ptr),
     NTMORE_EXPORTS, NTPROC_EXPORTS, NTSEH_EXPORTS, NTEXTRA_EXPORTS, NTFLT_EXPORTS, NDIS_EXPORTS, NDISFLT_EXPORTS,
+    NDISPROT_EXPORTS,
 };
 
 static void *pe_export_unused __attribute__((used)) =

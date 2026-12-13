@@ -35,3 +35,13 @@ NdisFOidRequestComplete
 NdisFIndicateStatus
 NdisAllocateCloneOidRequest
 NdisFreeCloneOidRequest
+NdisRegisterProtocolDriver
+NdisDeregisterProtocolDriver
+NdisOpenAdapterEx
+NdisCompleteBindAdapterEx
+NdisCloseAdapterEx
+NdisCompleteUnbindAdapterEx
+NdisUnbindAdapter
+NdisSendNetBufferLists
+NdisReturnNetBufferLists
+NdisOidRequest
