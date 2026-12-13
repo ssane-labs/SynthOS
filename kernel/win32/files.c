@@ -126,7 +126,7 @@ DWORD w32_kdev_error(int status)
     }
 }
 
-/* \\.\Name of a device a loaded kernel driver created */
+/* \\.\Name of a device a loaded kernel driver created, or \\?\ and a device interface it turned on */
 static HANDLE open_kdev(const char *name)
 {
     ntk_caller(w32_current_pid(), w32_thread_id(), !w32->win64);
@@ -152,7 +152,7 @@ HANDLE w32_create_file(const char *name, DWORD access, DWORD disposition)
 {
 #ifdef __x86_64__
     if (name && (name[0] == '\\' || name[0] == '/') && (name[1] == '\\' || name[1] == '/') &&
-        name[2] == '.' && (name[3] == '\\' || name[3] == '/') && ntk_device_exists(name))
+        (name[2] == '.' || name[2] == '?') && (name[3] == '\\' || name[3] == '/') && ntk_device_exists(name))
         return open_kdev(name);
 #endif
     if (is_device(name, "CONOUT$") || is_device(name, "CON"))

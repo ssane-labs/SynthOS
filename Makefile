@@ -453,14 +453,32 @@ endif
 $(BUILD)/rootfs/apps/dll64.exe: $(BUILD)/rootfs/apps/tls64.dll
 
 $(BUILD)/rootfs/apps/kdrv64.exe: $(BUILD)/rootfs/apps/synthtst.sys
+$(BUILD)/rootfs/apps/kdrvhw64.exe: $(BUILD)/rootfs/apps/synthhw.sys
+$(BUILD)/rootfs/apps/kpnp64.exe: $(BUILD)/rootfs/apps/synthpnp.sys
+$(BUILD)/rootfs/apps/kmdf64.exe: $(BUILD)/rootfs/apps/synthkmdf.sys
+$(BUILD)/rootfs/apps/ksys64.exe: $(BUILD)/rootfs/apps/synthsys.sys
 
-# a Windows kernel driver for the driver host (kernel/ntk)
-$(BUILD)/rootfs/apps/synthtst.sys: programs/win64/drv/synthtst.c
+# Windows kernel drivers for the driver host (kernel/ntk)
+$(BUILD)/rootfs/apps/synthtst.sys $(BUILD)/rootfs/apps/synthhw.sys $(BUILD)/rootfs/apps/synthpnp.sys $(BUILD)/rootfs/apps/synthsys.sys: $(BUILD)/rootfs/apps/%.sys: programs/win64/drv/%.c
 	@mkdir -p $(@D)
 ifneq ($(W64CC),)
 	@echo "  W64CC   $< (driver)"
 	@$(W64CC) -I/usr/share/mingw-w64/include/ddk -O2 -s -nostdlib -shared -Wl,--subsystem,native \
 		-Wl,--entry,DriverEntry -o $@ $< -lntoskrnl -lhal
+	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
+else
+	@echo "  COPY    programs/win64/prebuilt/$(@F)"
+	@cp programs/win64/prebuilt/$(@F) $@
+endif
+
+# a KMDF driver: FxDriverEntry binds it to the framework through WDFLDR.SYS before its DriverEntry runs
+$(BUILD)/rootfs/apps/synthkmdf.sys: programs/win64/drv/synthkmdf.c programs/win64/drv/kmdfmini.h programs/win64/drv/wdfldr.def
+	@mkdir -p $(@D)
+ifneq ($(W64CC),)
+	@echo "  W64CC   $< (KMDF driver)"
+	@$(W64CC:gcc=dlltool) -d programs/win64/drv/wdfldr.def -l $(BUILD)/libwdfldr.a
+	@$(W64CC) -I/usr/share/mingw-w64/include/ddk -O2 -s -nostdlib -shared -Wl,--subsystem,native \
+		-Wl,--entry,FxDriverEntry -o $@ $< $(BUILD)/libwdfldr.a -lntoskrnl -lhal
 	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
 else
 	@echo "  COPY    programs/win64/prebuilt/$(@F)"

@@ -2,6 +2,7 @@
 #include <synth/hal.h>
 #include <synth/heap.h>
 #include <synth/log.h>
+#include <synth/ntk.h>
 #include <synth/string.h>
 #include <synth/time.h>
 #include <synth/vfs.h>
@@ -353,6 +354,16 @@ static DWORD WINAPI NtQuerySystemInformation(int cls, void *out, ULONG len, ULON
     case 64: /* SystemExtendedHandleInformation */
         need = pe64 ? 16 : 8;
         break;
+#ifdef __x86_64__
+    case 11: /* SystemModuleInformation: the kernel, then the drivers loaded */
+        need = ntk_modules(NULL, 0, pe64);
+        if (ret)
+            *ret = need;
+        if (!buf || len < need)
+            return STATUS_INFO_LENGTH_MISMATCH;
+        ntk_modules(buf, len, pe64);
+        return 0;
+#endif
     default:
         if (ret)
             *ret = 0;

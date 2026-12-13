@@ -513,6 +513,20 @@ int vmm_map_frames(uintptr_t vaddr, const uint32_t *pfns, size_t n)
     return 0;
 }
 
+/* physical memory a Windows driver hands a program (a device's registers, \Device\PhysicalMemory, an MDL's
+   pages): user pages the space does not own, so tearing the space down leaves the frames alone */
+int vmm_map_user_phys(uintptr_t vaddr, uint64_t phys, uint32_t uncached)
+{
+    if (!enabled || (vaddr & 4095) || (phys & 4095))
+        return -1;
+    uint64_t *e = pte(vaddr, true);
+    if (!e)
+        return -1;
+    *e = (phys & P_ADDR) | P_PRESENT | P_WRITE | P_USER | (uncached ? P_PWT | P_PCD : 0);
+    flush_range(vaddr, 4096);
+    return 0;
+}
+
 uint32_t vmm_long_mode_root(void)
 {
     return vmm_phys(current_space->pml4);
@@ -535,6 +549,19 @@ static uint64_t *high_pte(uint64_t va, bool create)
             return NULL;
     }
     return &t[(va >> 12) & 511];
+}
+
+/* the physical address behind any address of the current space, a program's above 4 GiB included; 0 where no
+   page is present */
+uint64_t vmm_phys_any(uint64_t v)
+{
+    if (enabled && v >> 32 && !(v >> 47)) {
+        uint64_t *e = high_pte(v, false);
+        return e && (*e & P_PRESENT) ? (*e & P_ADDR) | (v & 4095) : 0;
+    }
+    if (enabled && user_low(v) && !(pte_value(v & ~4095ull) & P_PRESENT))
+        return 0;
+    return vmm_phys((const void *)(uintptr_t)v);
 }
 
 static bool (*high_hook)(uint64_t address);

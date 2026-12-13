@@ -609,6 +609,23 @@ static bool start_service(struct service *s)
     return true;
 }
 
+/* for inf.c: a kernel driver just installed for a device starts at once, as Plug and Play starts it on Windows; one
+   already running is given the new device */
+void w32_driver_for_device(const char *name)
+{
+    struct service *s = find(name, true); /* an INF may have just made it */
+    if (!s || !(config_dword(s->name, "Type", 0x10) & 0x0b))
+        return;
+#ifdef __x86_64__
+    if (s->status[1] == STOPPED) {
+        if (config_dword(s->name, "Start", 3) != 4)
+            start_driver(s);
+    } else if (s->driver) {
+        ntk_pnp_add(s->name);
+    }
+#endif
+}
+
 static BOOL WINAPI StartServiceW(HANDLE h, DWORD argc, const WCHAR **argv)
 {
     UNUSED(argc);

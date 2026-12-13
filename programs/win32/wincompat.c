@@ -1,10 +1,11 @@
 /* wincompat: the system pieces older and packed Windows tools look for: a real export directory in the built-in DLLs,
    the process snapshot, timer queues, activation contexts, the connection tables, ODBC, the service manager,
-   multibyte string functions and GDI+. */
+   multibyte string functions, GDI+, the device tree, driver packages and kernel drivers. */
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
 #include <tlhelp32.h>
+#include <setupapi.h>
 
 static FARPROC proc(const char *dll, const char *name)
 {
@@ -172,6 +173,264 @@ static void gdiplus(void)
     printf("gdiplus ok=%d inside=%08lx outside=%08lx\n", ok, inside, outside);
 }
 
+/* what device managers and vendor installers read: the PCI devices through setupapi and cfgmgr32 */
+typedef struct {
+    DWORD cbSize;
+    GUID ClassGuid;
+    DWORD DevInst;
+    ULONG_PTR Reserved;
+} devinfo_data;
+
+typedef struct {
+    DWORD cbSize;
+    GUID InterfaceClassGuid;
+    DWORD Flags;
+    ULONG_PTR Reserved;
+} iface_data;
+
+static const GUID display_class = {0x4d36e968, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
+static const GUID display_iface = {0x5b45201d, 0xf2f2, 0x4f3b, {0x85, 0xbb, 0x30, 0xff, 0x1f, 0x95, 0x35, 0x99}};
+
+static void devices(void)
+{
+    HANDLE(WINAPI * get)(const GUID *, const char *, HWND, DWORD) = (void *)proc("setupapi.dll", "SetupDiGetClassDevsA");
+    BOOL(WINAPI * en)(HANDLE, DWORD, devinfo_data *) = (void *)proc("setupapi.dll", "SetupDiEnumDeviceInfo");
+    BOOL(WINAPI * prop)(HANDLE, devinfo_data *, DWORD, DWORD *, BYTE *, DWORD, DWORD *) =
+        (void *)proc("setupapi.dll", "SetupDiGetDeviceRegistryPropertyA");
+    BOOL(WINAPI * inst)(HANDLE, devinfo_data *, char *, DWORD, DWORD *) =
+        (void *)proc("setupapi.dll", "SetupDiGetDeviceInstanceIdA");
+    BOOL(WINAPI * eni)(HANDLE, devinfo_data *, const GUID *, DWORD, iface_data *) =
+        (void *)proc("setupapi.dll", "SetupDiEnumDeviceInterfaces");
+    BOOL(WINAPI * detail)(HANDLE, iface_data *, void *, DWORD, DWORD *, devinfo_data *) =
+        (void *)proc("setupapi.dll", "SetupDiGetDeviceInterfaceDetailA");
+    BOOL(WINAPI * destroy)(HANDLE) = (void *)proc("setupapi.dll", "SetupDiDestroyDeviceInfoList");
+    DWORD(WINAPI * locate)(DWORD *, const char *, ULONG) = (void *)proc("cfgmgr32.dll", "CM_Locate_DevNodeA");
+    DWORD(WINAPI * child)(DWORD *, DWORD, ULONG) = (void *)proc("cfgmgr32.dll", "CM_Get_Child");
+    DWORD(WINAPI * id)(DWORD, char *, ULONG, ULONG) = (void *)proc("cfgmgr32.dll", "CM_Get_Device_IDA");
+    DWORD(WINAPI * status)(ULONG *, ULONG *, DWORD, ULONG) = (void *)proc("cfgmgr32.dll", "CM_Get_DevNode_Status");
+    DWORD(WINAPI * isize)(ULONG *, const GUID *, const char *, ULONG) =
+        (void *)proc("cfgmgr32.dll", "CM_Get_Device_Interface_List_SizeA");
+    if (!get || !en || !prop || !inst || !eni || !detail || !destroy || !locate || !child || !id || !status || !isize) {
+        printf("devices missing functions\n");
+        return;
+    }
+    HANDLE all = get(NULL, NULL, NULL, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    devinfo_data d = {sizeof(d)};
+    int count = 0;
+    while (en(all, count, &d))
+        count++;
+    destroy(all);
+
+    HANDLE disp = get(&display_class, NULL, NULL, DIGCF_PRESENT);
+    char hw[256] = "", cls[64] = "", iid[200] = "", path[300] = "";
+    d.cbSize = sizeof(d);
+    if (en(disp, 0, &d)) {
+        prop(disp, &d, SPDRP_HARDWAREID, NULL, (BYTE *)hw, sizeof(hw), NULL);
+        prop(disp, &d, SPDRP_CLASS, NULL, (BYTE *)cls, sizeof(cls), NULL);
+        inst(disp, &d, iid, sizeof(iid), NULL);
+    }
+    destroy(disp);
+
+    HANDLE ifs = get(&display_iface, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    iface_data f = {sizeof(f)};
+    if (eni(ifs, NULL, &display_iface, 0, &f)) {
+        struct {
+            DWORD cbSize;
+            char path[300];
+        } det = {sizeof(DWORD) + sizeof(char)};
+        if (detail(ifs, &f, &det, sizeof(det), NULL, NULL))
+            strcpy(path, det.path);
+    }
+    destroy(ifs);
+
+    DWORD root = 0, first = 0;
+    ULONG st = 0, problem = 0, len = 0;
+    char rootid[64] = "";
+    int cm = !locate(&root, NULL, 0) && !id(root, rootid, sizeof(rootid), 0) && !child(&first, root, 0) &&
+             !status(&st, &problem, first, 0) && !isize(&len, &display_iface, NULL, 0);
+    printf("devices count>0=%d display=%s class=%s instance=%.21s iface=%.24s cm=%d root=%s started=%d listed=%d\n",
+           count > 0, hw, cls, iid, path, cm, rootid, (st & 8) != 0, len > 1);
+}
+
+/* a driver package the way vendor installers put one in: the INF read through setupapi, staged as oemN.inf and
+   installed on the display adapter with newdev's UpdateDriverForPlugAndPlayDevices */
+static const char test_inf[] =
+    "; a test driver package\r\n"
+    "[Version]\r\nSignature=\"$WINDOWS NT$\"\r\nClass=Display\r\nClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}\r\n"
+    "Provider=%Maker%\r\nDriverVer=06/01/2026,1.2.3.4\r\n\r\n"
+    "[Manufacturer]\r\n%Maker%=Models,NTamd64,NTamd64.10.0...99999\r\n\r\n"
+    "[Models.NTamd64]\r\n%Desc% = Inst, PCI\\VEN_1234&DEV_1111\r\n\r\n"
+    "[Models.NTamd64.10.0...99999]\r\n%Desc% = Wrong, PCI\\VEN_1234&DEV_1111\r\n\r\n"
+    "[DestinationDirs]\r\nDefaultDestDir = 12\r\n\r\n"
+    "[Inst.NT]\r\nCopyFiles = Inst.Copy\r\nAddReg = Inst.Reg\r\n\r\n"
+    "[Inst.Copy]\r\nsynthtst.sys\r\n\r\n"
+    "[Inst.Reg]\r\nHKR,,TestValue,0x00010001,42\r\nHKR,,TestText,,\"hello, \\\r\n  world\"\r\n\r\n"
+    "[Inst.NT.Services]\r\nAddService = synthtst, 0x00000002, Svc\r\n\r\n"
+    "[Svc]\r\nServiceType = 1\r\nStartType = 3\r\nErrorControl = 1\r\nServiceBinary = %12%\\synthtst.sys\r\n"
+    "DisplayName = %Desc%\r\n\r\n"
+    "[SourceDisksNames]\r\n1 = %Disk%,,,\r\n\r\n[SourceDisksFiles]\r\nsynthtst.sys = 1\r\n\r\n"
+    "[Strings]\r\nMaker = \"SynthOS Labs\"\r\nDesc = \"SynthOS Test Display\" ; the name shown\r\nDisk = \"Disk 1\"\r\n";
+
+static void write_file(const char *path, const void *data, DWORD n)
+{
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD done;
+    WriteFile(h, data, n, &done, NULL);
+    CloseHandle(h);
+}
+
+static void inf_install(void)
+{
+    HANDLE(WINAPI * open)(const char *, const char *, DWORD, UINT *) = (void *)proc("setupapi.dll", "SetupOpenInfFileA");
+    void(WINAPI * close)(HANDLE) = (void *)proc("setupapi.dll", "SetupCloseInfFile");
+    BOOL(WINAPI * first)(HANDLE, const char *, const char *, INFCONTEXT *) =
+        (void *)proc("setupapi.dll", "SetupFindFirstLineA");
+    BOOL(WINAPI * str)(INFCONTEXT *, DWORD, char *, DWORD, DWORD *) = (void *)proc("setupapi.dll", "SetupGetStringFieldA");
+    BOOL(WINAPI * num)(INFCONTEXT *, DWORD, INT *) = (void *)proc("setupapi.dll", "SetupGetIntField");
+    LONG(WINAPI * count)(HANDLE, const char *) = (void *)proc("setupapi.dll", "SetupGetLineCountA");
+    BOOL(WINAPI * stage)(const char *, const char *, DWORD, DWORD, char *, DWORD, DWORD *, char **) =
+        (void *)proc("setupapi.dll", "SetupCopyOEMInfA");
+    BOOL(WINAPI * unstage)(const char *, DWORD, void *) = (void *)proc("setupapi.dll", "SetupUninstallOEMInfA");
+    BOOL(WINAPI * update)(HWND, const char *, const char *, DWORD, BOOL *) =
+        (void *)proc("newdev.dll", "UpdateDriverForPlugAndPlayDevicesA");
+    HANDLE(WINAPI * get)(const GUID *, const char *, HWND, DWORD) = (void *)proc("setupapi.dll", "SetupDiGetClassDevsA");
+    BOOL(WINAPI * en)(HANDLE, DWORD, devinfo_data *) = (void *)proc("setupapi.dll", "SetupDiEnumDeviceInfo");
+    BOOL(WINAPI * prop)(HANDLE, devinfo_data *, DWORD, DWORD *, BYTE *, DWORD, DWORD *) =
+        (void *)proc("setupapi.dll", "SetupDiGetDeviceRegistryPropertyA");
+    BOOL(WINAPI * destroy)(HANDLE) = (void *)proc("setupapi.dll", "SetupDiDestroyDeviceInfoList");
+    if (!open || !close || !first || !str || !num || !count || !stage || !unstage || !update || !get || !en || !prop ||
+        !destroy) {
+        printf("inf missing functions\n");
+        return;
+    }
+    CreateDirectoryA("C:\\drvtest", NULL);
+    write_file("C:\\drvtest\\synthtst.inf", test_inf, sizeof(test_inf) - 1);
+    write_file("C:\\drvtest\\synthtst.sys", "MZ driver", 9);
+
+    char cls[64] = "", desc[64] = "", text[64] = "";
+    INT value = 0;
+    INFCONTEXT c;
+    HANDLE inf = open("C:\\drvtest\\synthtst.inf", NULL, 0x2, NULL);
+    if (inf != INVALID_HANDLE_VALUE) {
+        if (first(inf, "Version", "Class", &c))
+            str(&c, 1, cls, sizeof(cls), NULL);
+        if (first(inf, "Models.NTamd64", NULL, &c))
+            str(&c, 0, desc, sizeof(desc), NULL);
+        if (first(inf, "Inst.Reg", "", &c) || first(inf, "Inst.Reg", NULL, &c))
+            num(&c, 5, &value);
+        BOOL(WINAPI * next)(INFCONTEXT *, INFCONTEXT *) = (void *)proc("setupapi.dll", "SetupFindNextLine");
+        if (next && next(&c, &c))
+            str(&c, 5, text, sizeof(text), NULL);
+    }
+    LONG lines = inf != INVALID_HANDLE_VALUE ? count(inf, "Strings") : -2;
+    if (inf != INVALID_HANDLE_VALUE)
+        close(inf);
+
+    char oem[MAX_PATH] = "", *part = NULL;
+    BOOL staged = stage("C:\\drvtest\\synthtst.inf", NULL, SPOST_PATH, 0, oem, sizeof(oem), NULL, &part);
+    BOOL reboot = TRUE;
+    BOOL installed = update(NULL, "PCI\\VEN_1234&DEV_1111", "C:\\drvtest\\synthtst.inf", 0, &reboot);
+    DWORD installed_err = GetLastError();
+    BOOL none = update(NULL, "PCI\\VEN_FFFF&DEV_0001", "C:\\drvtest\\synthtst.inf", 0, NULL);
+    DWORD none_err = GetLastError();
+
+    char devdesc[64] = "", service[32] = "";
+    HANDLE disp = get(&display_class, NULL, NULL, DIGCF_PRESENT);
+    devinfo_data d = {sizeof(d)};
+    if (en(disp, 0, &d)) {
+        prop(disp, &d, SPDRP_DEVICEDESC, NULL, (BYTE *)devdesc, sizeof(devdesc), NULL);
+        prop(disp, &d, SPDRP_SERVICE, NULL, (BYTE *)service, sizeof(service), NULL);
+    }
+    destroy(disp);
+
+    DWORD type = 0, reg = 0, n = sizeof(type);
+    char image[MAX_PATH] = "";
+    HKEY k;
+    if (!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\synthtst", 0, KEY_READ, &k)) {
+        RegQueryValueExA(k, "Type", NULL, NULL, (BYTE *)&type, &n);
+        n = sizeof(image);
+        RegQueryValueExA(k, "ImagePath", NULL, NULL, (BYTE *)image, &n);
+        RegCloseKey(k);
+    }
+    if (!RegOpenKeyExA(HKEY_LOCAL_MACHINE,
+                       "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000", 0,
+                       KEY_READ, &k)) {
+        n = sizeof(reg);
+        RegQueryValueExA(k, "TestValue", NULL, NULL, (BYTE *)&reg, &n);
+        RegCloseKey(k);
+    }
+    BOOL file = GetFileAttributesA("C:\\Windows\\System32\\drivers\\synthtst.sys") != INVALID_FILE_ATTRIBUTES;
+    printf("inf class=%s desc=%s int=%d text=%s strings=%ld oem=%d/%.3s part=%d update=%d/%lu reboot=%d "
+           "devdesc=%s service=%s file=%d type=%lu value=%lu image=%s none=%d/%lx\n",
+           cls, desc, value, text, lines, staged, oem + (strlen(oem) > 15 ? 15 : 0), part != NULL, installed,
+           installed_err, reboot, devdesc, service, file, type, reg, image, none, none_err);
+
+    /* leave the system as it was */
+    unstage(oem, 0, NULL);
+    RegDeleteKeyA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\synthtst");
+    RegDeleteKeyA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000");
+    char key[200] = "SYSTEM\\CurrentControlSet\\Enum\\";
+    if (en && (disp = get(&display_class, NULL, NULL, DIGCF_PRESENT)) && en(disp, 0, &d)) {
+        BOOL(WINAPI * inst)(HANDLE, devinfo_data *, char *, DWORD, DWORD *) =
+            (void *)proc("setupapi.dll", "SetupDiGetDeviceInstanceIdA");
+        inst(disp, &d, key + strlen(key), sizeof(key) - strlen(key), NULL);
+        RegDeleteKeyA(HKEY_LOCAL_MACHINE, key);
+        destroy(disp);
+    }
+    DeleteFileA("C:\\Windows\\System32\\drivers\\synthtst.sys");
+}
+
+/* a 64-bit kernel driver (synthhw.sys) started and used by this 32-bit program, the way 32-bit hardware tools and
+   driver installers do on 64-bit Windows: through the service manager, DeviceIoControl and NtLoadDriver */
+#define HW_IOCTL(f) CTL_CODE(FILE_DEVICE_UNKNOWN, f, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+static void driver(void)
+{
+    SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+    SC_HANDLE svc = CreateServiceA(scm, "SynthHw", "Synth hardware test driver", SERVICE_ALL_ACCESS,
+                                   SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
+                                   "C:\\apps\\synthhw.sys", NULL, NULL, NULL, NULL, NULL);
+    if (!svc)
+        svc = OpenServiceA(scm, "SynthHw", SERVICE_ALL_ACCESS);
+    BOOL started = svc && StartServiceA(svc, 0, NULL);
+    DWORD start_err = started ? 0 : GetLastError();
+    HANDLE dev = CreateFileA("\\\\.\\SynthHw", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE global = CreateFileA("\\\\.\\Global\\SynthHw", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    Sleep(200);
+    DWORD r[4] = {0}, w[4] = {0}, got = 0;
+    BOOL t = DeviceIoControl(dev, HW_IOCTL(0x810), NULL, 0, r, sizeof(r), &got, NULL);
+    BOOL k = DeviceIoControl(dev, HW_IOCTL(0x812), NULL, 0, w, sizeof(w), &got, NULL);
+    if (global != INVALID_HANDLE_VALUE)
+        CloseHandle(global);
+    CloseHandle(dev);
+    SERVICE_STATUS st = {0};
+    BOOL stopped = svc && ControlService(svc, SERVICE_CONTROL_STOP, &st);
+    typedef struct {
+        USHORT length, max;
+        WCHAR *buffer;
+    } ustr;
+    typedef LONG(NTAPI * nt_driver)(ustr *);
+    nt_driver load = (nt_driver)(void *)proc("ntdll.dll", "NtLoadDriver");
+    nt_driver unload = (nt_driver)(void *)proc("ntdll.dll", "NtUnloadDriver");
+    WCHAR reg[] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\SynthHw";
+    ustr us = {(USHORT)(lstrlenW(reg) * 2), (USHORT)sizeof(reg), reg};
+    LONG ls = load ? load(&us) : -1;
+    HANDLE again = CreateFileA("\\\\.\\SynthHw", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    BOOL reopened = again != INVALID_HANDLE_VALUE;
+    if (reopened)
+        CloseHandle(again);
+    LONG us_ = unload ? unload(&us) : -1;
+    printf("driver start=%d/%lu open=%d global=%d thread=%d/%d/%lu work=%d/%lu stop=%d/%lu ntload=%lx/%d/%lx\n",
+           started, start_err, dev != INVALID_HANDLE_VALUE, global != INVALID_HANDLE_VALUE, t, r[0] >= 3, r[1], k,
+           w[2], stopped, st.dwCurrentState, (unsigned long)ls, reopened, (unsigned long)us_);
+    if (svc) {
+        DeleteService(svc);
+        CloseServiceHandle(svc);
+    }
+    if (scm)
+        CloseServiceHandle(scm);
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "all";
@@ -180,9 +439,11 @@ int main(int argc, char **argv)
         void (*fn)(void);
     } parts[] = {{"exports", exports}, {"processes", processes}, {"timerqueue", timer_queue}, {"actctx", actctx},
                  {"tables", tables},   {"odbc", odbc},           {"scm", services},           {"mbs", mbs},
-                 {"gdiplus", gdiplus}};
+                 {"gdiplus", gdiplus}, {"devices", devices}, {"inf", inf_install}};
     for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
         if (!strcmp(what, "all") || !strcmp(what, parts[i].name))
             parts[i].fn();
+    if (!strcmp(what, "driver")) /* only when named: it needs the 64-bit kernel */
+        driver();
     return 0;
 }

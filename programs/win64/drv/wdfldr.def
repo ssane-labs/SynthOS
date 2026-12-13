@@ -1,0 +1,7 @@
+LIBRARY WDFLDR.SYS
+EXPORTS
+WdfVersionBind
+WdfVersionUnbind
+WdfVersionBindClass
+WdfVersionUnbindClass
+WdfLdrQueryInterface

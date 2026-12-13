@@ -437,6 +437,7 @@ void w32_vm_set_committed(uint32_t start, uint32_t size, bool on);
 uint32_t w32_vm_map_shared(uint8_t *const *pages, uint32_t count, uint32_t at);
 uint32_t w32_view_length(const void *base);
 bool w32_vm_unmap_shared(uint32_t base);
+uint32_t w32_vm_map_phys(const uint64_t *frames, uint32_t count, uint32_t uncached);
 void w32_vm_cleanup(void);
 NORETURN void w32_leave_forever(void);
 
@@ -710,6 +711,11 @@ struct reg_key;
 void w32_reg_key_ref(struct reg_key *k);
 void w32_reg_key_unref(struct reg_key *k);
 void w32_registry_flush(void);
+/* devtree.c: the PCI devices programs see through setupapi and cfgmgr32 */
+int w32_dev_count(void);
+bool w32_dev_property(int i, uint32_t spdrp, char *text, size_t cap);
+bool w32_dev_instance(int i, char *out, size_t cap);
+bool w32_dev_interface(int i, const void *guid, bool on);
 bool w32_reg_read(const char *path, const char *name, char *out, size_t cap);
 bool w32_reg_get(const char *path, const char *name, uint32_t *type, void *data, uint32_t *size);
 bool w32_reg_key(const char *path, bool create);
@@ -753,6 +759,7 @@ void w32_input_boost(void);
 uint32_t w32_thread_id(void);
 DWORD w32_kdev_error(int status);
 uint32_t w32_nt_load_driver(const char *registry_path, bool load);
+void w32_driver_for_device(const char *service);
     /* an NTSTATUS */ /* the Win32 error for a kernel driver's NTSTATUS */
 bool w32_readable(const void *p, size_t size);
 void w32_idle(int ms);
