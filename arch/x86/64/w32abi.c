@@ -9,11 +9,12 @@
 #include <synth/vfs.h>
 #include <synth/vmm.h>
 #include <synth/winshell.h>
+#include <synth/x32k_net.h>
 
-/* The Windows subsystem is x32 code: 4-byte pointers, size_t and long. The kernel functions it calls that write a
-   pointer or a size_t through a pointer, read an array of pointers or take a signed long are reached through these
-   (arch/x86/64/x32.syms renames its references), and the kernel reaches its functions that take an argv or write a
-   pointer through these. */
+/* The Windows subsystem is x32 code: 4-byte pointers, size_t and long. The kernel functions it calls that
+   write a pointer or a size_t through a pointer, read an array of pointers or take a signed long are reached
+   through these (arch/x86/64/x32.syms renames its references), and the kernel reaches its functions that take
+   an argv or write a pointer through these. */
 
 int x32k_vfs_open(const char *path, unsigned flags, uint32_t *out)
 {
@@ -55,7 +56,8 @@ bool x32k_str_parse_long(const char *s, int32_t *out)
     return ok;
 }
 
-int x32k_inflate_into(const void *in, uint32_t in_len, void *out, uint32_t out_cap, uint32_t *out_len, uint32_t *used)
+int x32k_inflate_into(const void *in, uint32_t in_len, void *out, uint32_t out_cap, uint32_t *out_len,
+                      uint32_t *used)
 {
     size_t n = out_len ? *out_len : 0, u = used ? *used : 0;
     int r = inflate_into(in, in_len, out, out_cap, out_len ? &n : NULL, used ? &u : NULL);
@@ -115,7 +117,8 @@ int w32_start(struct shell *sh, const char *path, int argc, char **argv, const c
 int x32_w32_link_start(struct shell *sh, const char *path, int argc, const uint32_t *argv, const char *cwd,
                        uint32_t *out);
 
-int w32_link_start(struct shell *sh, const char *path, int argc, char **argv, const char *cwd, struct w32_link **out)
+int w32_link_start(struct shell *sh, const char *path, int argc, char **argv, const char *cwd,
+                   struct w32_link **out)
 {
     uint32_t v[argc + 1], l = 0;
     narrow_argv(v, argc, argv);
@@ -141,18 +144,22 @@ bool winshell_split(const char *cmdline, char *program, size_t cap, const char *
 }
 /* one network interface in a layout x32 code reads the same (struct net_iface starts with a kernel pointer)
  */
-struct x32k_net_info {
-    uint32_t ip, mask, gateway, dns;
-    uint8_t mac[6];
-    uint8_t wireless, up, dhcp, configured;
-    uint64_t rx_bytes, tx_bytes;
-    char name[16];
-};
+/* the index-th interface that is still there: a removed card's slot is skipped, as Windows forgets the
+ * adapter */
+static struct net_iface *live_iface(int index)
+{
+    for (int i = 0; index >= 0 && i < net_interface_count(); i++) {
+        struct net_iface *f = net_interface(i);
+        if (f && f->dev && !net_dev_gone(f->dev) && index-- == 0)
+            return f;
+    }
+    return NULL;
+}
 
 bool x32k_net_info(int index, struct x32k_net_info *out)
 {
-    struct net_iface *f = index < net_interface_count() ? net_interface(index) : NULL;
-    if (!f || !f->dev)
+    struct net_iface *f = live_iface(index);
+    if (!f)
         return false;
     memset(out, 0, sizeof(*out));
     out->ip = f->ip, out->mask = f->mask, out->gateway = f->gateway, out->dns = f->dns;
@@ -163,6 +170,24 @@ bool x32k_net_info(int index, struct x32k_net_info *out)
     out->configured = f->configured;
     out->rx_bytes = f->rx_bytes, out->tx_bytes = f->tx_bytes;
     str_copy(out->name, f->dev->name, sizeof(out->name));
+    if (f->dev->description)
+        str_copy(out->desc, f->dev->description, sizeof(out->desc));
     return true;
+}
+/* AddIPAddress, DeleteIPAddress: a static address on the interface, 0 to take it off */
+bool x32k_net_set(int index, uint32_t ip, uint32_t mask)
+{
+    struct net_iface *f = live_iface(index);
+    if (!f)
+        return false;
+    if (ip)
+        f->dhcp = false;
+    return net_configure(f, ip, ip ? mask : 0, ip ? f->gateway : 0, f->dns) == 0;
+}
+
+int x32k_net_ping(uint32_t ip, uint32_t seq, uint32_t size, uint32_t timeout_ms, uint32_t *rtt_ms,
+                  uint8_t *ttl)
+{
+    return net_ping(ip, (uint16_t)seq, size, (int)timeout_ms, rtt_ms, ttl);
 }
 #endif

@@ -19,6 +19,7 @@
 #include <synth/hal.h>
 #include <synth/heap.h>
 #include <synth/log.h>
+#include <synth/net.h>
 #include <synth/ntk.h>
 #include <synth/string.h>
 #include <synth/time.h>
@@ -2089,12 +2090,17 @@ static int run_dpc(struct kdpc *d)
     return 0;
 }
 
+static int ndis_returns_waiting; /* ndis.inc */
+static void ndis_service(void);
+
 void ntk_service(void)
 {
     static bool busy;
-    if ((!timers_set && !threads_live && !dpcs_queued) || busy || running || hal_in_interrupt())
+    if ((!timers_set && !threads_live && !dpcs_queued && !ndis_returns_waiting) || busy || running ||
+        hal_in_interrupt())
         return;
     busy = true;
+    ndis_service();
     run_dpcs();
     uint64_t now = hal_ticks_ms();
     for (int i = 0; i < MAX_TIMERS; i++) {
@@ -3226,6 +3232,7 @@ static struct pnp_dev {
     struct pci_device pci;
     uint8_t line;
     bool started;
+    bool root; /* a root-enumerated device (ROOT\\...): no bus, no resources */
 } pnp[MAX_PNP];
 static struct drv_obj *bus_driver; /* the PCI bus driver: the owner of the physical device objects */
 
@@ -3235,6 +3242,11 @@ static struct pnp_dev *pnp_of(const struct dev_obj *pdo)
         if (pnp[i].pdo == pdo)
             return &pnp[i];
     return NULL;
+}
+
+static void pdo_name(const struct pnp_dev *p, char *out, size_t cap)
+{
+    ksnprintf(out, cap, p->root ? "\\Device\\NTPNP_ROOT%04d" : "\\Device\\NTPNP_PCI%04d", p->index);
 }
 
 static int pdo_line(const void *pdo)
@@ -3514,14 +3526,14 @@ static MS uint32_t bus_get(void *ctx, uint32_t type, void *buf, uint32_t offset,
 {
     struct pnp_dev *p = pnp_of(ctx);
     (void)type;
-    return p ? HalGetBusDataByOffset(4, p->pci.bus, (uint32_t)p->pci.fn << 5 | p->pci.dev, buf, offset, len) : 0;
+    return p && !p->root ? HalGetBusDataByOffset(4, p->pci.bus, (uint32_t)p->pci.fn << 5 | p->pci.dev, buf, offset, len) : 0;
 }
 
 static MS uint32_t bus_set(void *ctx, uint32_t type, const void *buf, uint32_t offset, uint32_t len)
 {
     struct pnp_dev *p = pnp_of(ctx);
     (void)type;
-    return p ? HalSetBusDataByOffset(4, p->pci.bus, (uint32_t)p->pci.fn << 5 | p->pci.dev, buf, offset, len) : 0;
+    return p && !p->root ? HalSetBusDataByOffset(4, p->pci.bus, (uint32_t)p->pci.fn << 5 | p->pci.dev, buf, offset, len) : 0;
 }
 
 /* GUID_BUS_INTERFACE_STANDARD {496b8280-6f25-11d0-beaf-08002be2092f} */
@@ -3534,7 +3546,8 @@ static NTSTATUS bus_interface(struct dev_obj *pdo, const struct stack_loc *s)
     const uint8_t *guid = (const uint8_t *)(uintptr_t)s->params[0];
     uint16_t size = (uint16_t)s->params[1];
     uint8_t *out = (uint8_t *)(uintptr_t)s->params[2];
-    if (!guid || !out || memcmp(guid, guid_bus_standard, 16))
+    struct pnp_dev *p = pnp_of(pdo);
+    if (!guid || !out || memcmp(guid, guid_bus_standard, 16) || !p || p->root)
         return STATUS_NOT_SUPPORTED;
     if (size < 64)
         return STATUS_INVALID_PARAMETER;
@@ -3555,7 +3568,7 @@ static MS NTSTATUS pdo_pnp(struct dev_obj *d, struct irp *irp)
     NTSTATUS st = irp->status;
     switch (s->minor) {
     case IRP_MN_START_DEVICE: /* as Windows' PCI driver does: decoding and bus mastering on, so DMA reaches memory */
-        if (p) {
+        if (p && !p->root) {
             uint32_t cmd = pci_read(&p->pci, 4);
             pci_write(&p->pci, 4, (cmd & 0xffff) | 0x7);
         }
@@ -3568,7 +3581,7 @@ static MS NTSTATUS pdo_pnp(struct dev_obj *d, struct irp *irp)
         uint8_t *caps = (uint8_t *)(uintptr_t)s->params[0];
         if (caps && p) {
             *(uint32_t *)(caps + 4) |= 1u << 6;                                 /* UniqueID */
-            *(uint32_t *)(caps + 8) = (uint32_t)p->pci.dev << 16 | p->pci.fn; /* Address */
+            *(uint32_t *)(caps + 8) = p->root ? 0xffffffffu : (uint32_t)p->pci.dev << 16 | p->pci.fn; /* Address */
             *(uint32_t *)(caps + 0x0c) = 0xffffffffu;                           /* UINumber */
             for (int i = 0; i < 7; i++)                                         /* DeviceState: D0 when working */
                 *(uint32_t *)(caps + 0x10 + 4 * i) = i == 1 ? 1 : 4;
@@ -3746,7 +3759,9 @@ static MS NTSTATUS IoCreateDevice(struct drv_obj *drv, uint32_t ext_size, const 
                                   struct dev_obj **out);
 static MS void IoDeleteDevice(struct dev_obj *d);
 
-/* each device installed for the service that has no driver yet: a physical device object, AddDevice, then start */
+/* each device installed for the service that has no driver yet: a physical device object, AddDevice, then start.
+   A PCI device brings its bus address, memory, ports and line; a root-enumerated one (a virtual adapter, a
+   software device) has none of them and starts with no resources. */
 void ntk_pnp_add(const char *service)
 {
     struct drv_obj *obj = driver_named(service);
@@ -3766,27 +3781,35 @@ void ntk_pnp_add(const char *service)
         for (int k = 0; k < MAX_PNP && !p && !known; k++)
             if (!pnp[k].pdo)
                 p = &pnp[k];
-        if (!p || !w32_dev_property(i, SPDRP_BUSNUMBER, text, sizeof(text)))
+        if (!p)
             continue;
-        int bus = parse_uint(text);
-        if (!w32_dev_property(i, SPDRP_ADDRESS, text, sizeof(text)))
-            continue;
-        int address = parse_uint(text);
+        bool root = !w32_dev_property(i, SPDRP_BUSNUMBER, text, sizeof(text));
+        int bus = root ? 0 : parse_uint(text), address = 0;
+        if (!root) {
+            if (!w32_dev_property(i, SPDRP_ADDRESS, text, sizeof(text)))
+                continue;
+            address = parse_uint(text);
+        }
+        *p = (struct pnp_dev){.driver = obj, .index = i, .root = root};
         char name[48];
-        ksnprintf(name, sizeof(name), "\\Device\\NTPNP_PCI%04d", i);
+        pdo_name(p, name, sizeof(name));
         struct ustr *uname = widen(name);
         struct dev_obj *pdo = NULL;
         NTSTATUS st = uname ? IoCreateDevice(bus_driver, 0, uname, 0x22, 0x100 /* FILE_AUTOGENERATED_DEVICE_NAME */,
                                              0, &pdo)
                             : STATUS_INSUFFICIENT_RESOURCES;
         kfree(uname);
-        if (st < 0)
+        if (st < 0) {
+            memset(p, 0, sizeof(*p));
             continue;
+        }
         pdo->flags &= ~0x80u;
-        *p = (struct pnp_dev){.pdo = pdo, .driver = obj, .index = i};
-        p->pci = (struct pci_device){.bus = (uint8_t)bus, .dev = (uint8_t)(address >> 16), .fn = (uint8_t)address};
-        uint8_t line = (uint8_t)pci_read(&p->pci, 0x3c);
-        p->line = line > 0 && line < 16 ? line : 0;
+        p->pdo = pdo;
+        if (!root) {
+            p->pci = (struct pci_device){.bus = (uint8_t)bus, .dev = (uint8_t)(address >> 16), .fn = (uint8_t)address};
+            uint8_t line = (uint8_t)pci_read(&p->pci, 0x3c);
+            p->line = line > 0 && line < 16 ? line : 0;
+        }
         st = DRIVER_CALL(add(obj, pdo));
         if (st < 0 || !pdo->attached) {
             klog("ntk: %s: AddDevice for %s returned %x", service, name, (uint32_t)st);
@@ -3794,13 +3817,16 @@ void ntk_pnp_add(const char *service)
             memset(p, 0, sizeof(*p));
             continue;
         }
-        uint8_t *raw = resource_list(p, false), *translated = resource_list(p, true);
+        uint8_t *raw = root ? NULL : resource_list(p, false), *translated = root ? NULL : resource_list(p, true);
         st = pnp_request(pdo, IRP_MN_START_DEVICE, (uint64_t)(uintptr_t)raw, (uint64_t)(uintptr_t)translated);
         kfree(raw);
         kfree(translated);
         p->started = st >= 0;
-        klog("ntk: %s: device %02x:%02x.%x started: %x", service, p->pci.bus, p->pci.dev, p->pci.fn,
-             (uint32_t)st);
+        if (root)
+            klog("ntk: %s: root device %s started: %x", service, name, (uint32_t)st);
+        else
+            klog("ntk: %s: device %02x:%02x.%x started: %x", service, p->pci.bus, p->pci.dev, p->pci.fn,
+                 (uint32_t)st);
         if (!p->started) {
             pnp_request(pdo, IRP_MN_REMOVE_DEVICE, 0, 0);
             IoDeleteDevice(pdo);
@@ -3809,18 +3835,32 @@ void ntk_pnp_add(const char *service)
     }
 }
 
+static void pnp_remove_one(struct pnp_dev *p)
+{
+    char name[48];
+    pdo_name(p, name, sizeof(name));
+    NTSTATUS st = pnp_request(p->pdo, IRP_MN_REMOVE_DEVICE, 0, 0);
+    klog("ntk: device %s removed: %x", name, (uint32_t)st);
+    IoDeleteDevice(p->pdo);
+    memset(p, 0, sizeof(*p));
+}
+
 /* a driver going away: its devices are removed first, the function driver taking its own device off each */
 static void pnp_remove(struct drv_obj *obj)
 {
-    for (int i = 0; i < MAX_PNP; i++) {
-        struct pnp_dev *p = &pnp[i];
-        if (!p->pdo || p->driver != obj)
-            continue;
-        NTSTATUS st = pnp_request(p->pdo, IRP_MN_REMOVE_DEVICE, 0, 0);
-        klog("ntk: device %02x:%02x.%x removed: %x", p->pci.bus, p->pci.dev, p->pci.fn, (uint32_t)st);
-        IoDeleteDevice(p->pdo);
-        memset(p, 0, sizeof(*p));
-    }
+    for (int i = 0; i < MAX_PNP; i++)
+        if (pnp[i].pdo && pnp[i].driver == obj)
+            pnp_remove_one(&pnp[i]);
+}
+
+/* a device uninstalled (SetupDiRemoveDevice, DIF_REMOVE): its stack is torn down, the driver stays loaded */
+void ntk_pnp_remove_index(int index)
+{
+    if (!world_init())
+        return;
+    for (int i = 0; i < MAX_PNP; i++)
+        if (pnp[i].pdo && pnp[i].index == index)
+            pnp_remove_one(&pnp[i]);
 }
 
 /* DEVICE_REGISTRY_PROPERTY to the property devtree.c keeps: text, a list, or a number */
@@ -3833,9 +3873,11 @@ static MS NTSTATUS IoGetDeviceProperty(struct dev_obj *dev, uint32_t prop, uint3
         return (NTSTATUS)0xc0000010u; /* STATUS_INVALID_DEVICE_REQUEST */
     uint8_t out[512];
     uint32_t need = 0;
-    if (prop == 0xd) { /* LegacyBusType */
-        uint32_t v = 5;
+    if (prop == 0xd) { /* LegacyBusType: Internal for a root device */
+        uint32_t v = p->root ? 0 : 5;
         memcpy(out, &v, need = 4);
+    } else if (prop == 0xc && p->root) {
+        return (NTSTATUS)0xc0000034u; /* STATUS_OBJECT_NAME_NOT_FOUND: a root device has no bus */
     } else if (prop == 0xc) { /* BusTypeGuid: GUID_BUS_TYPE_PCI */
         static const uint8_t pci_guid[16] = {0xb0, 0xdf, 0xeb, 0xc8, 0x10, 0xb5, 0xd0, 0x11,
                                              0x80, 0xe5, 0x00, 0xa0, 0xc9, 0x25, 0x42, 0xe3};
@@ -3938,7 +3980,7 @@ static MS NTSTATUS IoSetDeviceInterfaceState(const struct ustr *link, uint8_t en
         if (!enable)
             return IoDeleteSymbolicLink(link);
         char target[48];
-        ksnprintf(target, sizeof(target), "\\Device\\NTPNP_PCI%04d", pnp[i].index);
+        pdo_name(&pnp[i], target, sizeof(target));
         struct ustr *t = widen(target);
         NTSTATUS st = t ? IoCreateSymbolicLink(link, t) : STATUS_INSUFFICIENT_RESOURCES;
         kfree(t);
@@ -3986,6 +4028,7 @@ struct ntk_export {
 #include "ntseh.inc"
 #include "ntextra.inc"
 #include "ntflt.inc"
+#include "ndis.inc"
 
 #define E(n)                                                                                                 \
     {                                                                                                        \
@@ -4306,7 +4349,7 @@ static const struct ntk_export ntk_exports[] = {
     A("IoDeviceObjectType", &v_type_ptr),
     A("IoDriverObjectType", &v_type_ptr),
     A("SeExports", &v_se_exports_ptr),
-    NTMORE_EXPORTS, NTPROC_EXPORTS, NTSEH_EXPORTS, NTEXTRA_EXPORTS, NTFLT_EXPORTS,
+    NTMORE_EXPORTS, NTPROC_EXPORTS, NTSEH_EXPORTS, NTEXTRA_EXPORTS, NTFLT_EXPORTS, NDIS_EXPORTS,
 };
 
 static void *pe_export_unused __attribute__((used)) =
@@ -4359,7 +4402,7 @@ static bool known_dll(const char *dll)
            !str_casecmp(dll, "ntdll.dll") || !str_ncasecmp(dll, "ext-ms-win-", 11) ||
            !str_ncasecmp(dll, "api-ms-win-", 11) || !str_casecmp(dll, "wdfldr.sys") ||
            !str_casecmp(dll, "wpprecorder.sys") ||
-           !str_casecmp(dll, "fltmgr.sys");
+           !str_casecmp(dll, "fltmgr.sys") || !str_casecmp(dll, "ndis.sys");
 }
 
 int ntk_load(const char *service, const char *path)

@@ -187,14 +187,7 @@ static uint32_t cpu_mhz(void)
     return mhz;
 }
 
-struct x32k_net_info {
-    uint32_t ip, mask, gateway, dns;
-    uint8_t mac[6];
-    uint8_t wireless, up, dhcp, configured;
-    uint64_t rx_bytes, tx_bytes;
-    char name[16];
-};
-bool x32k_net_info(int index, struct x32k_net_info *out);
+#include <synth/x32k_net.h>
 
 /* ---- the classes: each fills up to max instances and says how many */
 
@@ -454,7 +447,7 @@ static int network(struct inst **out, int max, bool config)
         if (!in)
             break;
         char t[64], guid[48];
-        const char *desc = net.wireless ? "SynthOS Wi-Fi adapter" : "SynthOS Ethernet adapter";
+        const char *desc = net.desc[0] ? net.desc : net.wireless ? "SynthOS Wi-Fi adapter" : "SynthOS Ethernet adapter";
         ksnprintf(guid, sizeof(guid), "{5A1E0000-0000-4000-8000-0000000000%02X}", i + 1);
         add_str(in, config ? "Description" : "Name", desc);
         add_str(in, config ? "Caption" : "Description", desc);

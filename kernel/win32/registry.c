@@ -448,14 +448,7 @@ static void seed_processors(struct reg_key *m)
 }
 
 #if defined(SYNTH_X32)
-struct x32k_net_info {
-    uint32_t ip, mask, gateway, dns;
-    uint8_t mac[6];
-    uint8_t wireless, up, dhcp, configured;
-    uint64_t rx_bytes, tx_bytes;
-    char name[16];
-};
-bool x32k_net_info(int index, struct x32k_net_info *out);
+#include <synth/x32k_net.h>
 
 /* an address as REG_SZ, or as a one-item REG_MULTI_SZ */
 static void set_ip(struct reg_key *k, const char *name, uint32_t type, uint32_t ip)

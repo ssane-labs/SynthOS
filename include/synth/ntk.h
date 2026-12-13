@@ -7,6 +7,7 @@
 int ntk_load(const char *service, const char *path); /* path in the SynthOS file system */
 int ntk_unload(const char *service);
 void ntk_pnp_add(const char *service); /* the devices installed for a loaded driver: AddDevice, START_DEVICE */
+void ntk_pnp_remove_index(int index); /* a software device (devtree.c) removed: its driver lets go of it */
 bool ntk_loaded(const char *service);
 bool ntk_device_exists(
     const char *name); /* \\.\Name, \DosDevices\Name or Name; also \\.\PhysicalDriveN, \\.\C: */

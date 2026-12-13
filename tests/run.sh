@@ -1738,6 +1738,24 @@ grep "kflt counters" /tmp/kflt.txt
 kflt counters 1 size 1 creates 1 writes 7 renames 1 deletes 1 blocked 1 stream 5 renamedto 1 cleanups 1 asked 1 denied 1 connects 2 pids 1
 grep "kflt unload" /tmp/kflt.txt
 kflt unload 1 hr 0 again 1
+knet64 > /tmp/knet.txt; grep "knet device" /tmp/knet.txt
+knet device created 1 hwid 1 registered 1 copied 1
+grep "knet install" /tmp/knet.txt
+knet install 1 err 0 reboot 0
+grep "knet adapter" /tmp/knet.txt
+knet adapter found "SynthOS Virtual Ethernet Adapter"
+grep "knet address 0" /tmp/knet.txt
+knet address 0 up 1
+grep "knet ping" /tmp/knet.txt
+knet ping answered 3 matched 3
+grep "knet driver" /tmp/knet.txt
+knet driver read 1 inits 1 restarts 1 link 1 filter 0xb pdo 1 opens 1
+grep "knet traffic" /tmp/knet.txt
+knet traffic arps 1 echoes 1 indicated 1 returned 1 reshaped 1
+grep "knet address deleted" /tmp/knet.txt
+knet address deleted 0 up 0
+grep "knet removed" /tmp/knet.txt
+knet removed 1 adapter gone 1 control gone 1
 wincompat driver
 driver start=1/0 open=1 global=1 thread=1/1/3 work=1/37 stop=1/1 ntload=0/1/0
 EOF
@@ -2114,12 +2132,12 @@ left-0-0
 EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
         "$work/cases" | sed -e 's|^1  /tmp/auto.txt$|  /tmp/auto.txt|' > "$work/cases.native" &&
         mv "$work/cases.native" "$work/cases"
 elif [ "$NO_WIN64" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
         "$work/cases" > "$work/cases.native" && mv "$work/cases.native" "$work/cases"
 fi
 

@@ -63,13 +63,17 @@ static uint32_t WINAPI CM_Connect_MachineW(const uint16_t *name, uint32_t *machi
 
 STUB(SetupDiOpenDevRegKey, 6, 0xffffffffu, ERROR_NOT_FOUND)
 STUB(SetupDiOpenDeviceInterfaceW, 4, 0, ERROR_NO_SUCH_DEVINST)
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* the 64-bit kernel's are in devtree.c */
 STUB(SetupDiCallClassInstaller, 3, 0, ERROR_NO_SUCH_DEVINST)
 STUB(SetupDiRemoveDevice, 2, 0, ERROR_NO_SUCH_DEVINST)
+#endif
 STUB(SetupDiSetClassInstallParamsW, 4, 0, ERROR_NO_SUCH_DEVINST)
 
 static const struct w32_export setupapi_exports[] = {
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG)
     W32_FN(SetupDiCallClassInstaller),
     W32_FN(SetupDiRemoveDevice),
+#endif
     W32_FN(SetupDiSetClassInstallParamsW),
     W32_AS("SetupDiSetClassInstallParamsA", SetupDiSetClassInstallParamsW),
     W32_FN(SetupDiOpenDevRegKey),
