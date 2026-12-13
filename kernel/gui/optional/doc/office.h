@@ -523,33 +523,186 @@ static int xlsx_read(struct doc *d, const uint8_t *zip, size_t size)
     return found ? 0 : E_INVAL;
 }
 
-/* ---- PPTX: a page per slide, text boxes where they are, pictures ---- */
+/* ---- PPTX: a page per slide in the order of the presentation, its background, filled shapes, text boxes where
+   they are and pictures; theme colours come from the slide master's theme and colour map ---- */
 
 #define EMU 12700 /* per point */
 
-static void rel_target(const uint8_t *zip, size_t size, int slide, const char *id, char *out, int cap)
+/* "../media/image1.png" next to "ppt/slides/slide3.xml" is "ppt/media/image1.png"; "/ppt/..." is from the root */
+static void part_resolve(const char *part, const char *target, char *out, int cap)
 {
-    char path[64];
-    size_t len;
+    if (target[0] == '/') {
+        str_copy(out, target + 1, (size_t)cap);
+        return;
+    }
+    char dir[128];
+    str_copy(dir, part, sizeof(dir));
+    char *slash = strrchr(dir, '/');
+    *(slash ? slash : dir) = 0;
+    while (!strncmp(target, "../", 3)) {
+        target += 3;
+        slash = strrchr(dir, '/');
+        *(slash ? slash : dir) = 0;
+    }
+    if (!strncmp(target, "./", 2))
+        target += 2;
+    ksnprintf(out, (size_t)cap, dir[0] ? "%s/%s" : "%s%s", dir, target);
+}
+
+/* the target of relationship id (or, with id NULL, of the first relationship whose type ends in kind) of a part */
+static void part_rel(const uint8_t *zip, size_t size, const char *part, const char *id, const char *kind, char *out,
+                     int cap)
+{
     out[0] = 0;
-    ksnprintf(path, sizeof(path), "ppt/slides/_rels/slide%d.xml.rels", slide);
-    char *xml = zip_read(zip, size, path, &len);
+    char rels[160];
+    const char *slash = strrchr(part, '/');
+    int dlen = slash ? (int)(slash - part) : 0;
+    ksnprintf(rels, sizeof(rels), "%.*s%s_rels/%s.rels", dlen, part, dlen ? "/" : "", slash ? slash + 1 : part);
+    size_t len;
+    char *xml = zip_read(zip, size, rels, &len);
     if (!xml)
         return;
     const char *s = xml, *end = xml + len, *text;
     int tlen;
     struct xtag t;
-    char rid[32], target[128];
-    while (xml_next(&s, end, &t, &text, &tlen))
-        if (tag_is(&t, "Relationship") && xml_attr(&t, "Id", rid, sizeof(rid)) && !strcmp(rid, id) &&
-            xml_attr(&t, "Target", target, sizeof(target))) {
-            const char *tg = target;
-            while (!strncmp(tg, "../", 3))
-                tg += 3;
-            ksnprintf(out, (size_t)cap, "ppt/%s", tg);
+    char v[128], target[128];
+    while (xml_next(&s, end, &t, &text, &tlen)) {
+        if (!tag_is(&t, "Relationship") || !xml_attr(&t, "Target", target, sizeof(target)))
+            continue;
+        bool match = id ? xml_attr(&t, "Id", v, sizeof(v)) && !strcmp(v, id)
+                        : xml_attr(&t, "Type", v, sizeof(v)) && strlen(v) >= strlen(kind) &&
+                              !strcmp(v + strlen(v) - strlen(kind), kind);
+        if (match) {
+            part_resolve(part, target, out, cap);
             break;
         }
+    }
     kfree(xml);
+}
+
+/* the theme: scheme colours by name (dk1 lt1 dk2 lt2 accent1-6 hlink folHlink), mapped through the master's clrMap */
+#define THEME_COLORS 12
+static const char *const pptx_theme_names[THEME_COLORS] = {"dk1",     "lt1",     "dk2",     "lt2",   "accent1",  "accent2",
+                                                      "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"};
+struct pptx_theme {
+    uint32_t c[THEME_COLORS];
+    char map[THEME_COLORS][10]; /* clrMap: bg1 tx1 bg2 tx2 to a scheme name */
+};
+
+static int pptx_theme_index(const char *name)
+{
+    for (int i = 0; i < THEME_COLORS; i++)
+        if (!strcmp(name, pptx_theme_names[i]))
+            return i;
+    return -1;
+}
+
+static uint32_t pptx_theme_color(const struct pptx_theme *th, const char *name)
+{
+    static const char *const mapped[4] = {"bg1", "tx1", "bg2", "tx2"};
+    for (int i = 0; i < 4; i++)
+        if (!strcmp(name, mapped[i]))
+            name = th->map[i];
+    if (!strcmp(name, "phClr"))
+        name = th->map[1];
+    int k = pptx_theme_index(name);
+    return k >= 0 ? th->c[k] : 0xff000000;
+}
+
+static void pptx_theme_load(struct pptx_theme *th, const uint8_t *zip, size_t size, const char *master)
+{
+    static const uint32_t office[THEME_COLORS] = {0xff000000, 0xffffffff, 0xff44546a, 0xffe7e6e6, 0xff4472c4,
+                                                  0xffed7d31, 0xffa5a5a5, 0xffffc000, 0xff5b9bd5, 0xff70ad47,
+                                                  0xff0563c1, 0xff954f72};
+    memcpy(th->c, office, sizeof(office));
+    str_copy(th->map[0], "lt1", 10);
+    str_copy(th->map[1], "dk1", 10);
+    str_copy(th->map[2], "lt2", 10);
+    str_copy(th->map[3], "dk2", 10);
+    size_t len;
+    char *xml = master[0] ? zip_read(zip, size, master, &len) : NULL;
+    if (xml) {
+        const char *s = xml, *end = xml + len, *text;
+        int tlen;
+        struct xtag t;
+        static const char *const keys[4] = {"bg1", "tx1", "bg2", "tx2"};
+        while (xml_next(&s, end, &t, &text, &tlen))
+            if (tag_is(&t, "p:clrMap")) {
+                for (int i = 0; i < 4; i++) {
+                    char v[10];
+                    if (xml_attr(&t, keys[i], v, sizeof(v)) && pptx_theme_index(v) >= 0)
+                        str_copy(th->map[i], v, 10);
+                }
+                break;
+            }
+        kfree(xml);
+    }
+    char theme[128];
+    part_rel(zip, size, master, NULL, "/theme", theme, sizeof(theme));
+    xml = theme[0] ? zip_read(zip, size, theme, &len) : NULL;
+    if (!xml)
+        return;
+    const char *s = xml, *end = xml + len, *text;
+    int tlen, cur = -1;
+    struct xtag t;
+    char v[16];
+    while (xml_next(&s, end, &t, &text, &tlen)) {
+        if (tag_is(&t, "a:clrScheme") && t.close)
+            break;
+        if (t.name[0] == 'a' && t.name[1] == ':' && !t.close && !t.empty) {
+            char name[16];
+            ksnprintf(name, sizeof(name), "%.*s", MIN(t.nlen - 2, 15), t.name + 2);
+            int k = pptx_theme_index(name);
+            if (k >= 0)
+                cur = k;
+        } else if (cur >= 0 && tag_is(&t, "a:srgbClr") && xml_attr(&t, "val", v, sizeof(v))) {
+            th->c[cur] = hex_color(v);
+            cur = -1;
+        } else if (cur >= 0 && tag_is(&t, "a:sysClr") && xml_attr(&t, "lastClr", v, sizeof(v))) {
+            th->c[cur] = hex_color(v);
+            cur = -1;
+        }
+    }
+    kfree(xml);
+}
+
+/* lumMod/lumOff (in 1/1000 %) as PowerPoint applies them to a scheme colour, on the lightness of HSL */
+static uint32_t color_lum(uint32_t c, long mod, long off)
+{
+    int r = (int)(c >> 16 & 255), g = (int)(c >> 8 & 255), b = (int)(c & 255);
+    int mx = MAX(r, MAX(g, b)), mn = MIN(r, MIN(g, b));
+    long l = (mx + mn) * 100000L / 510; /* 0..100000 */
+    long nl = CLAMP(l * mod / 100000 + off, 0L, 100000L);
+    if (mx == mn) {
+        int v = (int)(nl * 255 / 100000);
+        return 0xff000000u | (uint32_t)v * 0x010101u;
+    }
+    /* keep hue and saturation: scale the colour around grey of the new lightness */
+    long s = l <= 50000 ? (mx - mn) * 100000L / (mx + mn) : (mx - mn) * 100000L / (510 - mx - mn);
+    long c2 = (nl <= 50000 ? nl * 2 : (100000 - nl) * 2) * s / 100000; /* new chroma, 0..100000 */
+    long oc = mx - mn, mid = (mx + mn) / 2;
+    int ch[3] = {r, g, b};
+    uint32_t out = 0xff000000u;
+    for (int i = 0; i < 3; i++) {
+        long v = nl * 255 / 100000 + (oc ? (ch[i] - mid) * c2 * 255 / 100000 / oc : 0);
+        out |= (uint32_t)CLAMP(v, 0L, 255L) << (16 - 8 * i);
+    }
+    return out;
+}
+
+/* a colour element: srgbClr, schemeClr, sysClr or prstClr; NULL-free, 0 when it is none of them */
+static uint32_t pptx_color(const struct xtag *t, const struct pptx_theme *th)
+{
+    char v[16];
+    if (tag_is(t, "a:srgbClr") && xml_attr(t, "val", v, sizeof(v)))
+        return hex_color(v);
+    if (tag_is(t, "a:schemeClr") && xml_attr(t, "val", v, sizeof(v)))
+        return pptx_theme_color(th, v);
+    if (tag_is(t, "a:sysClr") && xml_attr(t, "lastClr", v, sizeof(v)))
+        return hex_color(v);
+    if (tag_is(t, "a:prstClr") && xml_attr(t, "val", v, sizeof(v)))
+        return !strcmp(v, "white") ? 0xffffffff : 0xff000000;
+    return 0;
 }
 
 static void pptx_picture(struct doc *d, const uint8_t *zip, size_t size, const char *path, int32_t x, int32_t y,
@@ -574,67 +727,194 @@ static void pptx_picture(struct doc *d, const uint8_t *zip, size_t size, const c
     kfree(data);
 }
 
+/* the background of a slide, its layout or its master (the first that has one): a colour, or a picture */
+static bool pptx_background(struct doc *d, const uint8_t *zip, size_t size, const char *part,
+                            const struct pptx_theme *th, int32_t sw, int32_t sh)
+{
+    size_t len;
+    char *xml = zip_read(zip, size, part, &len);
+    if (!xml)
+        return false;
+    const char *s = xml, *end = xml + len, *text;
+    int tlen;
+    struct xtag t;
+    bool in_bg = false, done = false;
+    char v[64];
+    while (!done && xml_next(&s, end, &t, &text, &tlen)) {
+        if (tag_is(&t, "p:bg")) {
+            if (t.close)
+                break;
+            in_bg = true;
+        } else if (!in_bg) {
+            if (tag_is(&t, "p:spTree"))
+                break;
+        } else if (tag_is(&t, "a:blip") && xml_attr(&t, "r:embed", v, sizeof(v))) {
+            char media[128];
+            part_rel(zip, size, part, v, NULL, media, sizeof(media));
+            if (media[0]) {
+                int before = d->count;
+                pptx_picture(d, zip, size, media, 0, 0, sw, sh);
+                done = d->count > before;
+            }
+        } else {
+            uint32_t c = pptx_color(&t, th);
+            if (c) {
+                if (!t.empty) { /* lumMod/lumOff follow inside */
+                    long mod = 100000, off = 0;
+                    struct xtag m;
+                    while (xml_next(&s, end, &m, &text, &tlen) && !(m.close && m.nlen == t.nlen &&
+                                                                    !memcmp(m.name, t.name, (size_t)t.nlen))) {
+                        if (tag_is(&m, "a:lumMod"))
+                            mod = xml_attr_num(&m, "val", 100000);
+                        else if (tag_is(&m, "a:lumOff"))
+                            off = xml_attr_num(&m, "val", 0);
+                    }
+                    c = color_lum(c, mod, off);
+                }
+                doc_shape(d, IT_RECT, 0, 0, sw, sh, c);
+                done = true;
+            }
+        }
+    }
+    kfree(xml);
+    return done;
+}
+
 static int pptx_read(struct doc *d, const uint8_t *zip, size_t size)
 {
     size_t len;
     int32_t sw = 960 * PT, sh = 540 * PT;
+    /* the slides in the presentation's order: its sldIdLst names them by relationship */
+    enum { MAX_SLIDES = 500 };
+    char (*slides)[64] = kzalloc(sizeof(char[64]) * MAX_SLIDES);
+    if (!slides)
+        return E_NOMEM;
+    int nslides = 0;
     char *pres = zip_read(zip, size, "ppt/presentation.xml", &len);
     if (pres) {
         const char *s = pres, *end = pres + len, *text;
         int tlen;
         struct xtag t;
+        char rid[32];
         while (xml_next(&s, end, &t, &text, &tlen))
             if (tag_is(&t, "p:sldSz")) {
                 sw = (int32_t)(xml_attr_num(&t, "cx", 12192000) * PT / EMU);
                 sh = (int32_t)(xml_attr_num(&t, "cy", 6858000) * PT / EMU);
-                break;
+            } else if (tag_is(&t, "p:sldId") && nslides < MAX_SLIDES && xml_attr(&t, "r:id", rid, sizeof(rid))) {
+                part_rel(zip, size, "ppt/presentation.xml", rid, NULL, slides[nslides], 64);
+                if (slides[nslides][0])
+                    nslides++;
             }
         kfree(pres);
     }
+    if (!nslides) /* no list: slide1.xml, slide2.xml... as they are numbered */
+        for (int n = 1, miss = 0; n <= MAX_SLIDES && miss < 20 && nslides < MAX_SLIDES; n++) {
+            ksnprintf(slides[nslides], 64, "ppt/slides/slide%d.xml", n);
+            struct zip_find f = {slides[nslides], {0}, false};
+            zip_each(zip, size, zip_find_fn, &f);
+            if (f.ok)
+                nslides++;
+            else
+                miss++;
+        }
     struct para *p = kzalloc(sizeof(*p));
-    if (!p)
+    struct pptx_theme *th = kzalloc(sizeof(*th));
+    if (!p || !th) {
+        kfree(p);
+        kfree(th);
+        kfree(slides);
         return E_NOMEM;
+    }
     d->kind = "PowerPoint presentation";
     int found = 0;
-    for (int n = 1; n <= 500; n++) {
-        char path[48];
-        ksnprintf(path, sizeof(path), "ppt/slides/slide%d.xml", n);
-        char *xml = zip_read(zip, size, path, &len);
-        if (!xml) {
-            if (n > found + 20)
-                break;
+    char master_loaded[128] = "?";
+    for (int n = 0; n < nslides; n++) {
+        const char *part = slides[n];
+        char *xml = zip_read(zip, size, part, &len);
+        if (!xml)
             continue;
-        }
         found++;
         doc_new_page(d, sw, sh);
+        char layout[128], master[128];
+        part_rel(zip, size, part, NULL, "/slideLayout", layout, sizeof(layout));
+        master[0] = 0;
+        if (layout[0])
+            part_rel(zip, size, layout, NULL, "/slideMaster", master, sizeof(master));
+        if (strcmp(master, master_loaded)) {
+            pptx_theme_load(th, zip, size, master);
+            str_copy(master_loaded, master, sizeof(master_loaded));
+        }
+        if (!pptx_background(d, zip, size, part, th, sw, sh) &&
+            !(layout[0] && pptx_background(d, zip, size, layout, th, sw, sh)) && master[0])
+            pptx_background(d, zip, size, master, th, sw, sh);
+        uint32_t text_default = pptx_theme_color(th, "tx1");
         const char *s = xml, *end = xml + len, *text;
         int tlen, size_pt = 18 * PT, style = ST_NORMAL, auto_y = sh / 10;
         int32_t bx = 0, by = 0, bw = 0, bh = 0;
         bool in_t = false, in_shape = false, title = false, in_pic = false, bold = false;
-        uint32_t color = 0xff000000;
+        bool in_sppr = false, in_ln = false, in_rpr = false, in_style = false, no_fill = false, filled = false;
+        bool in_grad = false;
+        uint32_t color = text_default, shape_text = text_default, fill = 0, *target = NULL;
+        char media[128];
         struct xtag t;
         char v[64];
         while (xml_next(&s, end, &t, &text, &tlen)) {
             if (in_t && tlen)
                 para_add(p, text, tlen, style, size_pt, color, true);
-            if ((tag_is(&t, "p:sp") || tag_is(&t, "p:pic")) && !t.close) {
+            if ((tag_is(&t, "p:sp") || tag_is(&t, "p:pic") || tag_is(&t, "p:cxnSp")) && !t.close) {
                 in_shape = true;
-                in_pic = t.name[2] == 'p';
+                in_pic = tag_is(&t, "p:pic");
                 bx = by = bw = bh = 0;
-                title = false;
+                title = no_fill = filled = false;
+                fill = 0;
+                media[0] = 0;
+                shape_text = text_default;
                 d->fx = sw / 12;
                 d->fy = auto_y;
                 d->fw = sw * 10 / 12;
                 d->fh = INT32_MAX / 2;
                 d->align = 0;
                 d->indent = 0;
-            } else if ((tag_is(&t, "p:sp") || tag_is(&t, "p:pic")) && t.close) {
-                in_shape = false;
+            } else if ((tag_is(&t, "p:sp") || tag_is(&t, "p:pic") || tag_is(&t, "p:cxnSp")) && t.close) {
+                if (in_pic && media[0] && bw > 0)
+                    pptx_picture(d, zip, size, media, bx, by, bw, bh);
+                in_shape = in_pic = false;
                 auto_y = MAX(auto_y, d->fy + 8 * PT);
+            } else if (in_shape && tag_is(&t, "p:spPr")) {
+                in_sppr = !t.close && !t.empty;
+                if (t.close && fill && !no_fill && bw > 0 && bh > 0) {
+                    doc_shape(d, IT_RECT, bx, by, bw, bh, fill);
+                    filled = true;
+                }
+            } else if (in_shape && tag_is(&t, "p:style")) {
+                in_style = !t.close && !t.empty;
+            } else if (in_style && tag_is(&t, "a:fillRef") && !t.close) {
+                target = xml_attr_num(&t, "idx", 0) > 0 && !no_fill && !filled ? &fill : NULL;
+                if (target)
+                    fill = 0;
+            } else if (in_style && tag_is(&t, "a:fillRef") && t.close) {
+                if (target == &fill && fill && bw > 0 && bh > 0 && !in_pic) {
+                    doc_shape(d, IT_RECT, bx, by, bw, bh, fill);
+                    filled = true;
+                }
+                target = NULL;
+            } else if (in_style && tag_is(&t, "a:fontRef")) {
+                target = t.close || t.empty ? NULL : &shape_text;
+            } else if (in_style && (tag_is(&t, "a:lnRef") || tag_is(&t, "a:effectRef"))) {
+                target = NULL;
+            } else if (in_sppr && tag_is(&t, "a:ln")) {
+                in_ln = !t.close && !t.empty;
+            } else if (in_sppr && !in_ln && tag_is(&t, "a:noFill")) {
+                no_fill = true;
+            } else if (in_sppr && !in_ln && tag_is(&t, "a:solidFill")) {
+                target = t.close ? NULL : &fill;
+            } else if (in_sppr && !in_ln && tag_is(&t, "a:gradFill")) {
+                in_grad = !t.close && !t.empty;
+                target = in_grad && !fill ? &fill : NULL;
             } else if (in_shape && tag_is(&t, "a:off")) {
                 bx = (int32_t)(xml_attr_num(&t, "x", 0) * PT / EMU);
                 by = (int32_t)(xml_attr_num(&t, "y", 0) * PT / EMU);
-            } else if (in_shape && tag_is(&t, "a:ext")) {
+            } else if (in_shape && tag_is(&t, "a:ext") && xml_attr(&t, "cx", v, sizeof(v)) && (in_sppr || !bw)) {
                 bw = (int32_t)(xml_attr_num(&t, "cx", 0) * PT / EMU);
                 bh = (int32_t)(xml_attr_num(&t, "cy", 0) * PT / EMU);
                 if (bw > 0) {
@@ -649,10 +929,7 @@ static int pptx_read(struct doc *d, const uint8_t *zip, size_t size)
                     d->align = 1;
                 }
             } else if (in_pic && tag_is(&t, "a:blip") && xml_attr(&t, "r:embed", v, sizeof(v))) {
-                char media[128];
-                rel_target(zip, size, n, v, media, sizeof(media));
-                if (media[0] && bw > 0)
-                    pptx_picture(d, zip, size, media, bx, by, bw, bh);
+                part_rel(zip, size, part, v, NULL, media, sizeof(media));
             } else if (tag_is(&t, "a:p") && !t.close) {
                 p->len = p->count = 0;
             } else if (tag_is(&t, "a:pPr") && xml_attr(&t, "algn", v, sizeof(v))) {
@@ -663,25 +940,43 @@ static int pptx_read(struct doc *d, const uint8_t *zip, size_t size)
                 size_pt = (title ? 36 : 20) * PT;
                 bold = title;
                 style = bold ? ST_BOLD : ST_NORMAL;
-                color = 0xff000000;
+                color = shape_text;
             } else if (tag_is(&t, "a:rPr") || tag_is(&t, "a:endParaRPr")) {
-                long sz = xml_attr_num(&t, "sz", 0);
-                if (sz > 0 && tag_is(&t, "a:rPr"))
-                    size_pt = (int)(sz * PT / 100);
-                if (xml_attr(&t, "b", v, sizeof(v)))
-                    bold = v[0] == '1';
-                style = bold ? ST_BOLD : ST_NORMAL;
-            } else if (tag_is(&t, "a:srgbClr") && xml_attr(&t, "val", v, sizeof(v)) && in_shape) {
-                color = hex_color(v);
+                in_rpr = !t.close && !t.empty;
+                if (!t.close) {
+                    long sz = xml_attr_num(&t, "sz", 0);
+                    if (sz > 0 && tag_is(&t, "a:rPr"))
+                        size_pt = (int)(sz * PT / 100);
+                    if (xml_attr(&t, "b", v, sizeof(v)))
+                        bold = v[0] == '1';
+                    style = bold ? ST_BOLD : ST_NORMAL;
+                }
+            } else if (in_rpr && tag_is(&t, "a:solidFill")) {
+                target = t.close ? NULL : tag_is(&t, "a:solidFill") && in_rpr ? &color : NULL;
+            } else if (in_rpr && (tag_is(&t, "a:ln") || tag_is(&t, "a:highlight"))) {
+                target = NULL;
             } else if (tag_is(&t, "a:t")) {
                 in_t = !t.close && !t.empty;
             } else if (tag_is(&t, "a:br")) {
                 para_add(p, " ", 1, style, size_pt, color, false);
+            } else if (target && !t.close) {
+                uint32_t c = pptx_color(&t, th);
+                if (c) {
+                    *target = c;
+                    if (in_grad) /* the first stop of a gradient stands for it */
+                        target = NULL;
+                } else if (tag_is(&t, "a:lumMod")) {
+                    *target = color_lum(*target, xml_attr_num(&t, "val", 100000), 0);
+                } else if (tag_is(&t, "a:lumOff")) {
+                    *target = color_lum(*target, 100000, xml_attr_num(&t, "val", 0));
+                }
             }
         }
         kfree(xml);
     }
     kfree(p);
+    kfree(th);
+    kfree(slides);
     return found ? 0 : E_INVAL;
 }
 

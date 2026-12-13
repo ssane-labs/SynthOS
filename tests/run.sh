@@ -30,6 +30,7 @@ python3 -c "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1],'w',zipfile.ZIP_DE
 python3 -I tests/msix.py "$work" &&
     for f in tool.msix uwp.msix tool.msixbundle; do mcopy -i "$work/fat.img" "$work/$f" ::/$f; done
 mcopy -i "$work/fat.img" tests/fonts/InterSubset.otf ::/inter.otf
+python3 -I tests/pptx.py "$work/order.pptx" && mcopy -i "$work/fat.img" "$work/order.pptx" ::/order.pptx
 # exFAT and NTFS partitions on a third drive (tests/foreignfs.py), read by the 64-bit kernel
 foreign=""
 [ "$KERNEL64" = 1 ] && python3 -I tests/foreignfs.py "$work/foreign.img" &&
@@ -117,6 +118,10 @@ doctext /system/samples/Welcome.pdf | head -n 1
 Welcome to SynthOS
 doctext -i /system/samples/Presentation.pptx
 PowerPoint presentation, 4 pages, 0 pictures
+doctext /mnt/hdb/order.pptx | head -n 1
+Banana page
+doctext -i /mnt/hdb/order.pptx
+PowerPoint presentation, 2 pages, 1 pictures
 doctext /system/samples/Budget.xlsx | grep Memory
 Memory 16 GB 79 2 158
 doctext /system/samples/Welcome.docx | grep Obscura

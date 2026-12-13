@@ -568,6 +568,12 @@ static void convert_rows(void *ctx, int from, int to)
                         m = clamp((Y - 22554 * cb - 46802 * cr + 32768) >> 16);
                         yy = clamp((Y + 116130 * cb + 32768) >> 16);
                     }
+                    if (!j->adobe) { /* Adobe's writers store CMYK inverted; others store it as it is */
+                        cc = 255 - cc;
+                        m = 255 - m;
+                        yy = 255 - yy;
+                        k = 255 - k;
+                    }
                     o[x] = 0xff000000u | (uint32_t)(cc * k / 255) << 16 | (uint32_t)(m * k / 255) << 8 |
                            (uint32_t)(yy * k / 255);
                 }

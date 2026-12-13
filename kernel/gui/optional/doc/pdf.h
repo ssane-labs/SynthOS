@@ -301,6 +301,174 @@ static void unpredict(uint8_t *data, size_t *len, int columns, int colors, int b
 }
 
 /* decoded stream data (kmalloc'd); jpeg is set for DCTDecode, whose data comes back as it is */
+/* ASCII85, ASCIIHex, RunLength and LZW: older generators and ReportLab wrap streams in them; each returns a new
+   buffer (kmalloc'd) and its length, or NULL */
+static uint8_t *a85_decode(const uint8_t *s, size_t n, size_t *out_len)
+{
+    uint8_t *out = kmalloc(n / 5 * 4 + n % 5 + 8 + n * 4 / 5 + 4);
+    if (!out)
+        return NULL;
+    size_t o = 0;
+    uint32_t acc = 0;
+    int k = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t c = s[i];
+        if (c == '~')
+            break;
+        if (c == 'z' && k == 0) {
+            memset(out + o, 0, 4);
+            o += 4;
+            continue;
+        }
+        if (c < '!' || c > 'u')
+            continue;
+        acc = acc * 85 + (uint32_t)(c - '!');
+        if (++k == 5) {
+            out[o++] = (uint8_t)(acc >> 24);
+            out[o++] = (uint8_t)(acc >> 16);
+            out[o++] = (uint8_t)(acc >> 8);
+            out[o++] = (uint8_t)acc;
+            acc = 0;
+            k = 0;
+        }
+    }
+    if (k > 1) {
+        for (int i = k; i < 5; i++)
+            acc = acc * 85 + 84;
+        for (int i = 0; i < k - 1; i++)
+            out[o++] = (uint8_t)(acc >> (24 - 8 * i));
+    }
+    *out_len = o;
+    return out;
+}
+
+static uint8_t *ahx_decode(const uint8_t *s, size_t n, size_t *out_len)
+{
+    uint8_t *out = kmalloc(n / 2 + 2);
+    if (!out)
+        return NULL;
+    size_t o = 0;
+    int hi = -1;
+    for (size_t i = 0; i < n && s[i] != '>'; i++) {
+        int v = s[i] >= '0' && s[i] <= '9' ? s[i] - '0' : (s[i] | 32) >= 'a' && (s[i] | 32) <= 'f' ? (s[i] | 32) - 'a' + 10 : -1;
+        if (v < 0)
+            continue;
+        if (hi < 0) {
+            hi = v;
+        } else {
+            out[o++] = (uint8_t)(hi << 4 | v);
+            hi = -1;
+        }
+    }
+    if (hi >= 0)
+        out[o++] = (uint8_t)(hi << 4);
+    *out_len = o;
+    return out;
+}
+
+static uint8_t *rl_decode(const uint8_t *s, size_t n, size_t *out_len)
+{
+    size_t cap = n * 4 + 64, o = 0;
+    uint8_t *out = kmalloc(cap);
+    for (size_t i = 0; out && i < n && s[i] != 128;) {
+        int len = s[i++];
+        size_t k = len < 128 ? (size_t)len + 1 : (size_t)(257 - len);
+        if (o + k > cap) {
+            uint8_t *g = krealloc(out, cap = (o + k) * 2);
+            if (!g) {
+                kfree(out);
+                return NULL;
+            }
+            out = g;
+        }
+        if (len < 128) {
+            k = MIN(k, n - i);
+            memcpy(out + o, s + i, k);
+            i += k;
+        } else if (i < n) {
+            memset(out + o, s[i++], k);
+        }
+        o += k;
+    }
+    *out_len = o;
+    return out;
+}
+
+static uint8_t *lzw_decode(const uint8_t *s, size_t n, bool early, size_t *out_len)
+{
+    enum { MAXC = 4096 };
+    uint16_t *prefix = kmalloc(MAXC * sizeof(uint16_t));
+    uint8_t *suffix = kmalloc(MAXC), *stack = kmalloc(MAXC);
+    size_t cap = n * 3 + 256, o = 0;
+    uint8_t *out = kmalloc(cap);
+    if (!prefix || !suffix || !stack || !out) {
+        kfree(prefix);
+        kfree(suffix);
+        kfree(stack);
+        kfree(out);
+        return NULL;
+    }
+    int next = 258, width = 9, prev = -1;
+    uint32_t bits = 0;
+    int nbits = 0;
+    for (size_t i = 0;;) {
+        while (nbits < width && i < n) {
+            bits = bits << 8 | s[i++];
+            nbits += 8;
+        }
+        if (nbits < width)
+            break;
+        int code = (int)(bits >> (nbits - width)) & ((1 << width) - 1);
+        nbits -= width;
+        if (code == 257)
+            break;
+        if (code == 256) {
+            next = 258;
+            width = 9;
+            prev = -1;
+            continue;
+        }
+        int sp = 0, c = code;
+        if (code >= next) { /* the code being defined: prev's string and its own first byte */
+            if (prev < 0)
+                break;
+            c = prev;
+            sp = 1;
+        }
+        while (c >= 258 && sp < MAXC - 1) {
+            stack[sp++] = suffix[c];
+            c = prefix[c];
+        }
+        if (c > 255)
+            break;
+        stack[sp++] = (uint8_t)c;
+        uint8_t first = (uint8_t)c;
+        if (code >= next)
+            stack[0] = first;
+        if (o + (size_t)sp > cap) {
+            uint8_t *g = krealloc(out, cap = (o + (size_t)sp) * 2);
+            if (!g)
+                break;
+            out = g;
+        }
+        while (sp)
+            out[o++] = stack[--sp];
+        if (prev >= 0 && next < MAXC) {
+            prefix[next] = (uint16_t)prev;
+            suffix[next] = first;
+            next++;
+        }
+        prev = code;
+        if (next + (early ? 1 : 0) >= (1 << width) && width < 12)
+            width++;
+    }
+    kfree(prefix);
+    kfree(suffix);
+    kfree(stack);
+    *out_len = o;
+    return out;
+}
+
 static uint8_t *stream_decode(struct pdf *pdf, const uint8_t *dict, const uint8_t *end, size_t *len, bool *jpeg)
 {
     size_t raw_len;
@@ -353,6 +521,21 @@ static uint8_t *stream_decode(struct pdf *pdf, const uint8_t *dict, const uint8_
             if (jpeg)
                 *jpeg = true;
             break;
+        } else if (!strcmp(filters[i], "ASCII85Decode") || !strcmp(filters[i], "A85") ||
+                   !strcmp(filters[i], "ASCIIHexDecode") || !strcmp(filters[i], "AHx") ||
+                   !strcmp(filters[i], "RunLengthDecode") || !strcmp(filters[i], "RL") ||
+                   !strcmp(filters[i], "LZWDecode") || !strcmp(filters[i], "LZW")) {
+            size_t out_len = 0;
+            uint8_t *out = filters[i][0] == 'A' && filters[i][5] != 'H' && filters[i][1] != 'H'
+                               ? a85_decode(data, n, &out_len)
+                           : filters[i][0] == 'A' ? ahx_decode(data, n, &out_len)
+                           : filters[i][0] == 'R' ? rl_decode(data, n, &out_len)
+                                                  : lzw_decode(data, n, true, &out_len);
+            kfree(data);
+            if (!out)
+                return NULL;
+            data = out;
+            n = out_len;
         } else {
             kfree(data);
             return NULL;
@@ -979,6 +1162,40 @@ static void show(struct runner *r, const uint8_t *v, const uint8_t *e)
     mat_mul(m, r->t.tm, r->t.tm);
 }
 
+/* An image fills the unit square under the current matrix with its first row at the top (y = 1). Generators that
+   flip the page (Chrome, Skia, Google Slides, many converters) store the rows the other way up, and rotated pages
+   turn them by 90 degrees; the page model draws pictures upright, so the pixels are turned here to match. */
+static void image_orient(struct picture *pic, const fx *m)
+{
+    int w = pic->w, h = pic->h;
+    fx ax = m[0] < 0 ? -m[0] : m[0], ay = m[1] < 0 ? -m[1] : m[1], bx = m[2] < 0 ? -m[2] : m[2], by = m[3] < 0 ? -m[3] : m[3];
+    bool transpose = ay + bx > ax + by;
+    bool flip_x = transpose ? m[2] > 0 : m[0] < 0; /* the dest column runs against the source */
+    bool flip_y = transpose ? m[1] > 0 : m[3] < 0;
+    if (!transpose && !flip_x && !flip_y)
+        return;
+    uint32_t *out = kmalloc((size_t)w * (size_t)h * 4);
+    if (!out)
+        return;
+    int ow = transpose ? h : w, oh = transpose ? w : h;
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++) {
+            int dx, dy;
+            if (!transpose) {
+                dx = flip_x ? w - 1 - i : i;
+                dy = flip_y ? h - 1 - j : j;
+            } else {
+                dx = flip_x ? h - 1 - j : j;
+                dy = flip_y ? w - 1 - i : i;
+            }
+            out[(size_t)dy * (size_t)ow + (size_t)dx] = pic->px[(size_t)j * (size_t)w + (size_t)i];
+        }
+    kfree(pic->px);
+    pic->px = out;
+    pic->w = ow;
+    pic->h = oh;
+}
+
 static void image_place(struct runner *r, struct picture *pic)
 {
     struct doc *d = r->pdf->doc;
@@ -1004,6 +1221,8 @@ static void image_place(struct runner *r, struct picture *pic)
         picture_free(pic);
         return;
     }
+    if (pic->frames <= 1)
+        image_orient(pic, m);
     d->pics[d->pic_count] = *pic;
     *it = (struct item){.kind = IT_IMAGE, .x = to_x(r, x0), .y = to_y(r, y1),
                         .w = (int32_t)((x1 - x0) * PT / FX_ONE), .h = (int32_t)((y1 - y0) * PT / FX_ONE),
