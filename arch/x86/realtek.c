@@ -9,7 +9,8 @@
 #include "io.h"
 
 #define MAX_NICS 2
-#define RX8139_SIZE 8192
+/* 64 KB, the largest ring the chip takes: 8 KB held five frames, fewer than arrive between two looks */
+#define RX8139_SIZE 65536
 #define RING 256
 #define BUFFER 2048
 
@@ -151,7 +152,7 @@ static bool rtl8139_setup(struct rtl8139 *n)
     outw((uint16_t)(n->io + 0x3c), 0);
     outl((uint16_t)(n->io + 0x08), 0xffffffffu);
     outl((uint16_t)(n->io + 0x0c), 0xffffffffu);
-    outl((uint16_t)(n->io + 0x44), 0x0000008eu | 7u << 13 | 7u << 8);
+    outl((uint16_t)(n->io + 0x44), 0x0000008eu | 7u << 13 | 3u << 11 | 7u << 8);
     outl((uint16_t)(n->io + 0x40), 0x03000600u);
     outb((uint16_t)(n->io + 0x37), 0x0c);
     n->rx_offset = 0;
