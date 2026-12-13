@@ -141,6 +141,7 @@ static void gui_send(const char *text)
         gui_shell = shell_create();
     gui_agent.sh = gui_shell;
     gui_agent.smp = (struct sampler){0.7f, 0.9f, 1.1f, hal_ticks_ms() | 1};
+    gui_agent.step_ms = 50;
     agent_ask(&gui_agent, text);
     if (chat) {
         chat->stick = chat->asked = true;
