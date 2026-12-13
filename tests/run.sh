@@ -1718,6 +1718,8 @@ grep "ksys seh" /tmp/ksys.txt
 ksys seh 1 read 1 fault 1 filter 1 continue 1 finally 1 raise 1 probe 1 1 1 copy 1 1 unwind 1
 grep "ksys extra" /tmp/ksys.txt
 ksys extra 1 bitmap 1 avl 1 generic 1 strings 1 rundown 1 event 1 names 1 threads 1 copy 1 cpus 1 apc 1 csq 1
+grep "ksys extra2" /tmp/ksys.txt
+ksys extra2 registry 1 threads 1 queue 1 compress 1 protect 1
 grep "ksys stop" /tmp/ksys.txt
 ksys stop 1 state 1
 wincompat driver

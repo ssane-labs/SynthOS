@@ -746,6 +746,16 @@ uint32_t w32_ntk_free(uint32_t base, uint32_t size, uint32_t type)
     return VirtualFree((void *)(uintptr_t)base, size, type);
 }
 
+/* ZwProtectVirtualMemory in the current program: the old protection, 0 when the range is not committed */
+uint32_t w32_ntk_protect(uint32_t base, uint32_t size, uint32_t protect, uint32_t *old)
+{
+    DWORD previous = 0;
+    if (!VirtualProtect((void *)(uintptr_t)base, size, protect, &previous))
+        return 0;
+    *old = previous;
+    return 1;
+}
+
 /* base, allocation base, allocation protection, size, state, protection, type */
 uint32_t w32_ntk_query(uint32_t addr, uint32_t *out)
 {

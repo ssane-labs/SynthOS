@@ -27,6 +27,7 @@ uint32_t w32_ntk_copy(uint32_t pid, uint32_t remote, uint32_t local, uint32_t n,
 uint32_t w32_ntk_alloc(uint32_t base, uint32_t size, uint32_t type, uint32_t protect);
 uint32_t w32_ntk_free(uint32_t base, uint32_t size, uint32_t type);
 uint32_t w32_ntk_query(uint32_t addr, uint32_t *out);
+uint32_t w32_ntk_protect(uint32_t base, uint32_t size, uint32_t protect, uint32_t *old);
 
 struct iosb { /* IO_STATUS_BLOCK */
     int64_t status;

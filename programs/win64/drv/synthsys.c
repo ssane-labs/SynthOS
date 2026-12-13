@@ -5,7 +5,8 @@
    program's memory and memory in the calling program, and structured exceptions (__try / __except / __finally,
    written out in assembly since this compiler has no __try), and the helpers many vendor drivers import: bitmaps,
    AVL and generic tables, string matching, rundown protection, events by handle, objects by name, symbolic links,
-   thread lookups, MmCopyMemory, APCs and cancel-safe IRP queues. Each check is one value of an answer; ksys64.exe prints
+   thread lookups, MmCopyMemory, APCs, cancel-safe IRP queues, registry key queries,
+   thread handles, kernel queues, LZNT1 compression and memory protection. Each check is one value of an answer; ksys64.exe prints
    them. */
 #include <ntifs.h>
 
@@ -641,7 +642,7 @@ static void check_seh(PULONG r)
 
 /* ---- kernel helpers vendor drivers import */
 
-#define EXTRA_COUNT 12
+#define EXTRA_COUNT 17
 static PDRIVER_OBJECT self_driver;
 
 typedef NTSTATUS(NTAPI *copy_fn)(PVOID to, ULONG64 from, SIZE_T n, ULONG flags, PSIZE_T done);
@@ -942,6 +943,135 @@ static ULONG check_csq(void)
     return ok;
 }
 
+typedef NTSTATUS(NTAPI *protect_fn)(HANDLE p, PVOID *base, PSIZE_T size, ULONG protect, PULONG old);
+NTSYSAPI NTSTATUS NTAPI ZwQueryInformationThread(HANDLE t, THREADINFOCLASS cls, PVOID out, ULONG len, PULONG ret);
+
+typedef struct { /* not in these headers */
+    ULONG NameLength;
+    WCHAR Name[1];
+} KEY_NAME_INFO;
+
+typedef struct {
+    NTSTATUS ExitStatus;
+    PVOID TebBaseAddress;
+    CLIENT_ID ClientId;
+    KAFFINITY AffinityMask;
+    KPRIORITY Priority, BasePriority;
+} THREAD_BASIC_INFO;
+
+static ULONG check_registry(void)
+{
+    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\Software\\SynthSysTest"),
+                   value = RTL_CONSTANT_STRING(L"Answer");
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    HANDLE k;
+    ULONG disp = 0, got = 0, answer = 42;
+    UCHAR info[256];
+    if (!NT_SUCCESS(ZwCreateKey(&k, KEY_ALL_ACCESS, &oa, 0, NULL, 0, &disp)))
+        return 0;
+    PKEY_BASIC_INFORMATION basic = (PKEY_BASIC_INFORMATION)info;
+    ULONG ok = NT_SUCCESS(ZwQueryKey(k, KeyBasicInformation, info, sizeof(info), &got)) &&
+               basic->NameLength == 24 && basic->Name[0] == 'S' && basic->Name[11] == 't';
+    ok = ok && NT_SUCCESS(ZwSetValueKey(k, &value, 0, REG_DWORD, &answer, 4));
+    PKEY_FULL_INFORMATION full = (PKEY_FULL_INFORMATION)info;
+    ok = ok && NT_SUCCESS(ZwQueryKey(k, KeyFullInformation, info, sizeof(info), &got)) && full->SubKeys == 0 &&
+         full->Values == 1;
+    KEY_NAME_INFO *name = (KEY_NAME_INFO *)info;
+    UNICODE_STRING named, machine = RTL_CONSTANT_STRING(L"\\REGISTRY\\MACHINE\\");
+    ok = ok && NT_SUCCESS(ZwQueryKey(k, KeyNameInformation, info, sizeof(info), &got));
+    named.Buffer = name->Name, named.Length = named.MaximumLength = (USHORT)name->NameLength;
+    ok = ok && RtlPrefixUnicodeString(&machine, &named, TRUE) && NT_SUCCESS(ZwDeleteKey(k));
+    ZwClose(k);
+    return ok && !NT_SUCCESS(ZwOpenKey(&k, KEY_READ, &oa));
+}
+
+static ULONG check_thread_handles(void)
+{
+    THREAD_BASIC_INFO tbi;
+    ULONG got = 0;
+    ULONG ok = NT_SUCCESS(ZwQueryInformationThread(NtCurrentThread(), ThreadBasicInformation, &tbi, sizeof(tbi), &got)) &&
+               tbi.ClientId.UniqueThread == PsGetCurrentThreadId() && tbi.ClientId.UniqueProcess == PsGetCurrentProcessId();
+    CLIENT_ID cid = {NULL, PsGetCurrentThreadId()};
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE t = NULL, copy = NULL;
+    ok = ok && NT_SUCCESS(ZwOpenThread(&t, THREAD_ALL_ACCESS, &oa, &cid)) &&
+         NT_SUCCESS(ZwDuplicateObject(NtCurrentProcess(), t, NtCurrentProcess(), &copy, 0, 0, DUPLICATE_SAME_ACCESS)) &&
+         NT_SUCCESS(ZwQueryInformationThread(copy, ThreadBasicInformation, &tbi, sizeof(tbi), &got)) &&
+         tbi.ClientId.UniqueThread == PsGetCurrentThreadId();
+    if (copy)
+        ZwClose(copy);
+    if (t)
+        ZwClose(t);
+    return ok;
+}
+
+static ULONG check_queue(void)
+{
+    static KQUEUE q;
+    static LIST_ENTRY a, b;
+    LARGE_INTEGER now = {0};
+    KeInitializeQueue(&q, 0);
+    KeInsertQueue(&q, &a);
+    KeInsertQueue(&q, &b);
+    ULONG ok = KeReadStateQueue(&q) == 2 && KeRemoveQueue(&q, KernelMode, NULL) == &a &&
+               KeRemoveQueue(&q, KernelMode, &now) == &b;
+    return ok && KeRemoveQueue(&q, KernelMode, &now) == (PLIST_ENTRY)(ULONG_PTR)STATUS_TIMEOUT && !KeRundownQueue(&q);
+}
+
+static ULONG check_compression(void)
+{
+    static UCHAR text[10000], packed[12000], back[10000], noise[3000];
+    static const char words[] = "Windows drivers on SynthOS, ";
+    ULONG ws = 0, frag = 0, packed_size = 0, back_size = 0, seed = 12345;
+    for (ULONG i = 0; i < sizeof(text); i++)
+        text[i] = (UCHAR)words[i % (sizeof(words) - 1)];
+    for (ULONG i = 0; i < sizeof(noise); i++) {
+        seed = seed * 1103515245 + 12345;
+        noise[i] = (UCHAR)(seed >> 16);
+    }
+    PVOID work = NULL;
+    ULONG ok = NT_SUCCESS(RtlGetCompressionWorkSpaceSize(COMPRESSION_FORMAT_LZNT1, &ws, &frag)) &&
+               (work = ExAllocatePoolWithTag(NonPagedPool, ws, TAG)) != NULL;
+    ok = ok && NT_SUCCESS(RtlCompressBuffer(COMPRESSION_FORMAT_LZNT1, text, sizeof(text), packed, sizeof(packed), 4096,
+                                            &packed_size, work)) &&
+         packed_size < sizeof(text) / 4 &&
+         NT_SUCCESS(RtlDecompressBuffer(COMPRESSION_FORMAT_LZNT1, back, sizeof(back), packed, packed_size, &back_size)) &&
+         back_size == sizeof(text) && RtlCompareMemory(back, text, sizeof(text)) == sizeof(text);
+    ok = ok && NT_SUCCESS(RtlCompressBuffer(COMPRESSION_FORMAT_LZNT1, noise, sizeof(noise), packed, sizeof(packed),
+                                            4096, &packed_size, work)) &&
+         NT_SUCCESS(RtlDecompressBuffer(COMPRESSION_FORMAT_LZNT1, back, sizeof(back), packed, packed_size, &back_size)) &&
+         back_size == sizeof(noise) && RtlCompareMemory(back, noise, sizeof(noise)) == sizeof(noise);
+    if (work)
+        ExFreePoolWithTag(work, TAG);
+    return ok && RtlCompressBuffer(3 /* COMPRESSION_FORMAT_XPRESS */, text, 16, packed, 64, 4096, &packed_size, NULL) ==
+                     STATUS_UNSUPPORTED_COMPRESSION;
+}
+
+static ULONG check_protect(void)
+{
+    PVOID base = NULL;
+    SIZE_T size = 4096;
+    ULONG old = 0;
+    if (!NT_SUCCESS(ZwAllocateVirtualMemory(NtCurrentProcess(), &base, 0, &size, MEM_COMMIT | MEM_RESERVE,
+                                            PAGE_READWRITE)))
+        return 0;
+    PVOID at = base;
+    SIZE_T n = 16;
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"ZwProtectVirtualMemory"); /* not in the import library */
+    protect_fn ZwProtectVirtualMemory = (protect_fn)MmGetSystemRoutineAddress(&name);
+    ULONG ok = ZwProtectVirtualMemory && NT_SUCCESS(ZwProtectVirtualMemory(NtCurrentProcess(), &at, &n, PAGE_READONLY, &old)) &&
+               old == PAGE_READWRITE && at == base && n == 4096;
+    MEMORY_BASIC_INFORMATION mbi;
+    SIZE_T got = 0;
+    ok = ok && NT_SUCCESS(ZwQueryVirtualMemory(NtCurrentProcess(), base, 0 /* MemoryBasicInformation */, &mbi, sizeof(mbi), &got)) &&
+         mbi.Protect == PAGE_READONLY;
+    size = 0;
+    ZwFreeVirtualMemory(NtCurrentProcess(), &base, &size, MEM_RELEASE);
+    return ok;
+}
+
 static void check_extra(PULONG r)
 {
     r[0] = check_bitmap();
@@ -956,6 +1086,11 @@ static void check_extra(PULONG r)
     r[9] = check_cpus();
     r[10] = check_apc();
     r[11] = check_csq();
+    r[12] = check_registry();
+    r[13] = check_thread_handles();
+    r[14] = check_queue();
+    r[15] = check_compression();
+    r[16] = check_protect();
 }
 
 static NTSTATUS dispatch(PDEVICE_OBJECT dev, PIRP irp)

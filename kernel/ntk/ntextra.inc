@@ -1,5 +1,6 @@
 /* More of what vendor drivers import from ntoskrnl: bitmaps, generic and AVL tables, string helpers and
-   wildcard matching, rundown protection and guarded mutexes, cancel-safe IRP queues, events by handle, object lookup by name, thread
+   wildcard matching, rundown protection and guarded mutexes, cancel-safe IRP queues, registry key queries,
+   thread handles, memory protection, kernel queues, LZNT1 compression, events by handle, object lookup by name, thread
    queries, symbolic links, physical memory copies, and the data exports a few drivers read. Before this, each of
    these resolved to a stub that only logged its name and returned STATUS_NOT_IMPLEMENTED, which for a call
    returning nothing left the driver using a structure nobody had set up. */
@@ -1384,6 +1385,546 @@ static MS struct irp *IoCsqRemoveIrp(struct io_csq *csq, struct csq_ctx *ctx)
     return irp;
 }
 
+bool w32_reg_delete_key(const char *path);
+
+/* ---- registry keys: ZwQueryKey and ZwDeleteKey on the handles ZwOpenKey gives */
+
+static uint32_t reg_count(const char *path, bool values, uint32_t *longest)
+{
+    char name[128];
+    uint32_t n = 0;
+    for (; n < 4096 && w32_reg_nth(path, values, n, name, sizeof(name)); n++)
+        if (longest && strlen(name) * 2 > *longest)
+            *longest = (uint32_t)strlen(name) * 2;
+    return n;
+}
+
+static void put_wide(uint8_t *at, const char *s, uint32_t room)
+{
+    for (uint32_t i = 0; s[i] && (i + 1) * 2 <= room; i++) {
+        uint16_t c = (uint8_t)s[i];
+        memcpy(at + i * 2, &c, 2);
+    }
+}
+
+/* KeyBasicInformation (0), KeyNodeInformation (1), KeyFullInformation (2), KeyNameInformation (3) */
+static MS NTSTATUS ZwQueryKey(void *h, int cls, void *buf, uint32_t len, uint32_t *result)
+{
+    const char *path = key_path(h);
+    if (!path)
+        return STATUS_INVALID_HANDLE;
+    const char *leaf = strrchr(path, '\\');
+    leaf = leaf ? leaf + 1 : path;
+    char full[REG_PATH + 32];
+    if (!str_ncasecmp(path, "HKLM\\", 5))
+        ksnprintf(full, sizeof(full), "\\REGISTRY\\MACHINE\\%s", path + 5);
+    else if (!str_ncasecmp(path, "HKU\\", 4))
+        ksnprintf(full, sizeof(full), "\\REGISTRY\\USER\\%s", path + 4);
+    else
+        ksnprintf(full, sizeof(full), "\\REGISTRY\\%s", path);
+    uint8_t *b = buf;
+    uint32_t head, need;
+    const char *name = cls == 3 ? full : leaf;
+    uint32_t nlen = (uint32_t)strlen(name) * 2;
+    switch (cls) {
+    case 0: head = 16; break;
+    case 1: head = 24; break;
+    case 3: head = 4; break;
+    case 2: {
+        uint32_t sub_len = 0, val_len = 0;
+        uint32_t subs = reg_count(path, false, &sub_len), vals = reg_count(path, true, &val_len);
+        need = 44;
+        if (result)
+            *result = need;
+        if (len < need)
+            return STATUS_BUFFER_TOO_SMALL;
+        memset(b, 0, need);
+        uint32_t f[9] = {0, 44, 0, subs, sub_len, 0, vals, val_len, 4096}; /* title, class offset/length, ... */
+        memcpy(b + 8, f, sizeof(f));
+        return STATUS_SUCCESS;
+    }
+    default:
+        return STATUS_INVALID_PARAMETER;
+    }
+    need = head + nlen;
+    if (result)
+        *result = need;
+    if (len < head)
+        return STATUS_BUFFER_TOO_SMALL;
+    memset(b, 0, head);
+    if (cls == 1) {
+        uint32_t no_class = 0xffffffffu;
+        memcpy(b + 12, &no_class, 4);
+    }
+    memcpy(b + head - 4, &nlen, 4);
+    put_wide(b + head, name, len - head);
+    return len < need ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+}
+
+static MS NTSTATUS ZwDeleteKey(void *h)
+{
+    const char *path = key_path(h);
+    if (!path)
+        return STATUS_INVALID_HANDLE;
+    return w32_reg_delete_key(path) ? STATUS_SUCCESS : (NTSTATUS)0xc0000121u; /* STATUS_CANNOT_DELETE */
+}
+
+/* ---- threads by handle */
+
+static MS NTSTATUS ZwOpenThread(void **h, uint32_t access, const struct obj_attr *oa, const struct client_id *cid)
+{
+    (void)oa;
+    void *t;
+    if (!h || !cid)
+        return STATUS_INVALID_PARAMETER;
+    NTSTATUS st = PsLookupThreadByThreadId(cid->thread, &t);
+    return st ? st : ObOpenObjectByPointer(t, 0, NULL, access, NULL, 0, h);
+}
+
+/* NtCurrentThread(), a PsCreateSystemThread handle, or one from ZwOpenThread */
+static void *thread_object_of_handle(void *h)
+{
+    if ((intptr_t)h == -2)
+        return KeGetCurrentThread();
+    struct sys_thread *t = thread_of_handle(h);
+    if (t)
+        return t->obj;
+    void *o = object_of_handle(h);
+    return o && (thread_of_object(o) || o == fake_thread) ? o : NULL;
+}
+
+/* ThreadBasicInformation (0): exit status, TEB, client id, affinity, priorities */
+static MS NTSTATUS ZwQueryInformationThread(void *h, uint32_t cls, void *out, uint32_t len, uint32_t *ret)
+{
+    void *t = thread_object_of_handle(h);
+    if (!t)
+        return STATUS_INVALID_HANDLE;
+    if (cls != 0)
+        return STATUS_NOT_SUPPORTED;
+    if (ret)
+        *ret = 48;
+    if (len < 48)
+        return STATUS_INFO_LENGTH_MISMATCH;
+    uint8_t *b = out;
+    memset(b, 0, 48);
+    struct sys_thread *s = thread_of_object(t);
+    int32_t exit = s && s->state == 0 ? 0 : STATUS_PENDING;
+    uint64_t cid[2] = {PsGetThreadProcessId(t), PsGetThreadId(t)}, affinity = 1;
+    int32_t prio[2] = {8, 8};
+    memcpy(b, &exit, 4);
+    memcpy(b + 16, cid, 16);
+    memcpy(b + 32, &affinity, 8);
+    memcpy(b + 40, prio, 8);
+    return STATUS_SUCCESS;
+}
+
+/* ThreadHideFromDebugger, priorities, affinity and the rest: nothing for them to change here */
+static MS NTSTATUS ZwSetInformationThread(void *h, uint32_t cls, const void *in, uint32_t len)
+{
+    (void)cls, (void)in, (void)len;
+    return thread_object_of_handle(h) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+/* ---- handles */
+
+#define DUPLICATE_CLOSE_SOURCE 1
+
+static MS NTSTATUS ZwDuplicateObject(void *src_proc, void *src, void *dst_proc, void **dst, uint32_t access,
+                                     uint32_t attrs, uint32_t options)
+{
+    (void)src_proc, (void)dst_proc, (void)access, (void)attrs;
+    NTSTATUS st;
+    void *copy = NULL;
+    const char *key = key_path(src);
+    void *o = object_of_handle(src);
+    if (key) {
+        char path[REG_PATH];
+        str_copy(path, key, sizeof(path));
+        st = key_open(path, false, &copy);
+    } else if (o) {
+        st = ObOpenObjectByPointer(o, 0, NULL, 0, NULL, 0, &copy);
+    } else if (thread_of_handle(src) || (intptr_t)src == -1 || (intptr_t)src == -2) {
+        void *t = (intptr_t)src == -1 ? process_of_handle(src) : thread_object_of_handle(src);
+        st = t ? ObOpenObjectByPointer(t, 0, NULL, 0, NULL, 0, &copy) : STATUS_INVALID_HANDLE;
+    } else {
+        return STATUS_INVALID_HANDLE;
+    }
+    if (!st && dst)
+        *dst = copy;
+    else if (!st)
+        ZwClose(copy);
+    if (options & DUPLICATE_CLOSE_SOURCE)
+        ZwClose(src);
+    return st;
+}
+
+/* ObjectBasicInformation (0) and ObjectNameInformation (1) */
+static MS NTSTATUS ZwQueryObject(void *h, uint32_t cls, void *out, uint32_t len, uint32_t *ret)
+{
+    void *o = object_of_handle(h);
+    if (!o && !key_path(h) && !thread_of_handle(h) && (intptr_t)h != -1 && (intptr_t)h != -2)
+        return STATUS_INVALID_HANDLE;
+    if (cls == 0) {
+        if (ret)
+            *ret = 56;
+        if (len < 56)
+            return STATUS_INFO_LENGTH_MISMATCH;
+        memset(out, 0, 56);
+        uint32_t counts[3] = {0, 0x1f0fff, 1}; /* attributes, granted access, handle count */
+        memcpy(out, counts, sizeof(counts));
+        ((uint32_t *)out)[3] = 2; /* pointer count */
+        return STATUS_SUCCESS;
+    }
+    if (cls != 1)
+        return STATUS_NOT_SUPPORTED;
+    const char *key = key_path(h);
+    if (key) {
+        char full[REG_PATH + 32];
+        ksnprintf(full, sizeof(full), "\\REGISTRY\\%s",
+                  !str_ncasecmp(key, "HKLM\\", 5) ? key + 5 : key);
+        if (!str_ncasecmp(key, "HKLM\\", 5))
+            ksnprintf(full, sizeof(full), "\\REGISTRY\\MACHINE\\%s", key + 5);
+        size_t n = strlen(full);
+        uint32_t need = (uint32_t)(sizeof(struct ustr) + (n + 1) * 2);
+        if (ret)
+            *ret = need;
+        if (len < need)
+            return STATUS_INFO_LENGTH_MISMATCH;
+        struct ustr *u = out;
+        u->buf = (uint16_t *)((uint8_t *)out + sizeof(struct ustr));
+        for (size_t i = 0; i <= n; i++)
+            u->buf[i] = (uint8_t)full[i];
+        u->len = (uint16_t)(n * 2), u->max = (uint16_t)(n * 2 + 2);
+        return STATUS_SUCCESS;
+    }
+    return ObQueryNameString(o, out, len, ret);
+}
+
+/* ---- program memory */
+
+static MS NTSTATUS ZwProtectVirtualMemory(void *h, void **base, uint64_t *size, uint32_t protect, uint32_t *old)
+{
+    if ((intptr_t)h != -1 && process_of_handle(h) != fake_process)
+        return STATUS_NOT_SUPPORTED;
+    if (!base || !size || !old || (uint64_t)(uintptr_t)*base + *size > 0xffffffffull)
+        return STATUS_INVALID_PARAMETER;
+    uint32_t start = (uint32_t)(uintptr_t)*base & ~4095u;
+    uint32_t end = (uint32_t)(((uint64_t)(uintptr_t)*base + *size + 4095) & ~4095ull);
+    if (!w32_ntk_protect(start, end - start, protect, old))
+        return (NTSTATUS)0xc000002du; /* STATUS_NOT_COMMITTED */
+    *base = (void *)(uintptr_t)start;
+    *size = end - start;
+    return STATUS_SUCCESS;
+}
+
+static MS NTSTATUS ZwReadVirtualMemory(void *h, const void *from, void *to, uint64_t n, uint64_t *done)
+{
+    void *p = process_of_handle(h);
+    if (!p)
+        return STATUS_INVALID_HANDLE;
+    return MmCopyVirtualMemory(p, from, system_process, to, n, 0, done);
+}
+
+static MS NTSTATUS ZwWriteVirtualMemory(void *h, void *to, const void *from, uint64_t n, uint64_t *done)
+{
+    void *p = process_of_handle(h);
+    if (!p)
+        return STATUS_INVALID_HANDLE;
+    return MmCopyVirtualMemory(system_process, from, p, to, n, 0, done);
+}
+
+/* MmSecureVirtualMemory: the range stays as it is while the driver uses it; the handle only has to be non-NULL */
+static MS void *MmSecureVirtualMemory(void *addr, uint64_t size, uint32_t probe)
+{
+    (void)size, (void)probe;
+    return addr ? addr : (void *)1;
+}
+
+/* ---- kernel queues (KQUEUE): DISPATCHER_HEADER, EntryListHead at 0x18, CurrentCount 0x28, MaximumCount 0x2c,
+   ThreadListHead 0x30. A thread that waits on an empty queue lets the others run until an entry comes. */
+
+struct kqueue {
+    struct dispatcher_header header;
+    struct list_entry entries;
+    uint32_t current, maximum;
+    struct list_entry threads;
+};
+
+static MS void KeInitializeQueue(struct kqueue *q, uint32_t count)
+{
+    memset(q, 0, sizeof(*q));
+    q->header.type = 4; /* QueueObject */
+    q->header.size = sizeof(*q) / 4;
+    q->header.list[0] = q->header.list[1] = &q->header.list[0];
+    q->entries.f = q->entries.b = &q->entries;
+    q->threads.f = q->threads.b = &q->threads;
+    q->maximum = count ? count : v_processors;
+}
+
+static int32_t queue_insert(struct kqueue *q, struct list_entry *e, bool head)
+{
+    int32_t was = q->header.signal;
+    struct list_entry *at = head ? &q->entries : q->entries.b;
+    e->b = at, e->f = at->f;
+    at->f->b = e, at->f = e;
+    q->header.signal++;
+    return was;
+}
+
+static MS int32_t KeInsertQueue(struct kqueue *q, struct list_entry *e)
+{
+    return queue_insert(q, e, false);
+}
+
+static MS int32_t KeInsertHeadQueue(struct kqueue *q, struct list_entry *e)
+{
+    return queue_insert(q, e, true);
+}
+
+static MS int32_t KeReadStateQueue(struct kqueue *q)
+{
+    return q->header.signal;
+}
+
+/* the first entry, or STATUS_TIMEOUT cast to a pointer once the time (relative when negative) has passed */
+static MS struct list_entry *KeRemoveQueue(struct kqueue *q, int8_t mode, const int64_t *timeout)
+{
+    (void)mode;
+    uint64_t start = hal_ticks_ms(), wait = ~0ull;
+    if (timeout)
+        wait = *timeout < 0 ? (uint64_t)(-*timeout) / 10000 : 0;
+    while (q->entries.f == &q->entries) {
+        if (hal_ticks_ms() - start >= wait)
+            return (struct list_entry *)(uintptr_t)STATUS_TIMEOUT;
+        int64_t step = -10000; /* 1 ms */
+        KeDelayExecutionThread(0, 0, &step);
+    }
+    struct list_entry *e = q->entries.f;
+    e->f->b = &q->entries;
+    q->entries.f = e->f;
+    q->header.signal--;
+    return e;
+}
+
+/* the entries still queued, as a list without its head; the queue is empty after it */
+static MS struct list_entry *KeRundownQueue(struct kqueue *q)
+{
+    if (q->entries.f == &q->entries)
+        return NULL;
+    struct list_entry *first = q->entries.f, *last = q->entries.b;
+    first->b = last, last->f = first;
+    q->entries.f = q->entries.b = &q->entries;
+    q->header.signal = 0;
+    return first;
+}
+
+static MS struct list_entry *ExInterlockedInsertTailList(struct list_entry *head, struct list_entry *e, void *lock)
+{
+    (void)lock;
+    struct list_entry *was = head->b == head ? NULL : head->b;
+    e->f = head, e->b = head->b;
+    head->b->f = e, head->b = e;
+    return was;
+}
+
+/* ---- stacks, object types, tokens */
+
+static MS void *IoGetInitialStack(void)
+{
+    uint64_t low = 0, high = 0;
+    IoGetStackLimits(&low, &high);
+    return (void *)(uintptr_t)high;
+}
+
+static MS void *ObGetObjectType(void *o)
+{
+    return o ? v_object_type : NULL; /* the one type object IoFileObjectType and the others point to */
+}
+
+static uint8_t v_primary_token[0x480];
+
+static MS void *PsReferencePrimaryToken(void *process)
+{
+    (void)process;
+    return v_primary_token;
+}
+
+static MS void *PsReferenceImpersonationToken(void *thread, uint8_t *copy, uint8_t *effective, int *level)
+{
+    (void)thread;
+    if (copy)
+        *copy = 0;
+    if (effective)
+        *effective = 0;
+    if (level)
+        *level = 0;
+    return NULL; /* not impersonating */
+}
+
+/* ---- LZNT1 compression (RtlCompressBuffer / RtlDecompressBuffer with COMPRESSION_FORMAT_LZNT1) */
+
+#define COMPRESSION_FORMAT_LZNT1 2
+#define STATUS_BAD_COMPRESSION_BUFFER ((NTSTATUS)0xc0000242u)
+
+static unsigned lznt_offset_bits(uint32_t pos)
+{
+    unsigned bits = 4;
+    while ((1u << bits) < pos)
+        bits++;
+    return bits;
+}
+
+static NTSTATUS lznt_format(uint16_t format)
+{
+    if ((format & 0xff) == 0 || (format & 0xff) == 1)
+        return STATUS_INVALID_PARAMETER;
+    return (format & 0xff) == COMPRESSION_FORMAT_LZNT1 ? STATUS_SUCCESS : STATUS_UNSUPPORTED_COMPRESSION;
+}
+
+static MS NTSTATUS RtlGetCompressionWorkSpaceSize(uint16_t format, uint32_t *ws, uint32_t *frag)
+{
+    NTSTATUS st = lznt_format(format);
+    if (st)
+        return st;
+    if (ws)
+        *ws = 0x1000;
+    if (frag)
+        *frag = 0x1000;
+    return STATUS_SUCCESS;
+}
+
+/* one chunk of up to 4096 bytes; the bytes written, or 0 when they do not fit or come out no smaller */
+static uint32_t lznt_chunk(const uint8_t *in, uint32_t n, uint8_t *out, uint32_t room)
+{
+    uint32_t pos = 0, o = 0;
+    while (pos < n) {
+        if (o >= room)
+            return 0;
+        uint32_t flag_at = o++;
+        uint8_t flags = 0;
+        for (int bit = 0; bit < 8 && pos < n; bit++) {
+            unsigned off_bits = lznt_offset_bits(pos), len_bits = 16 - off_bits;
+            uint32_t max_disp = pos ? MIN(pos, 1u << off_bits) : 0, max_len = MIN((1u << len_bits) + 2, n - pos);
+            uint32_t best = 0, best_disp = 0;
+            for (uint32_t d = 1; d <= max_disp && best < max_len; d++) {
+                uint32_t l = 0;
+                while (l < max_len && in[pos + l] == in[pos + l - d])
+                    l++;
+                if (l > best)
+                    best = l, best_disp = d;
+            }
+            if (best >= 3) {
+                if (o + 2 > room)
+                    return 0;
+                uint16_t tok = (uint16_t)(((best_disp - 1) << len_bits) | (best - 3));
+                memcpy(out + o, &tok, 2);
+                o += 2, pos += best;
+                flags |= (uint8_t)(1u << bit);
+            } else {
+                if (o + 1 > room)
+                    return 0;
+                out[o++] = in[pos++];
+            }
+        }
+        out[flag_at] = flags;
+    }
+    return o < n ? o : 0;
+}
+
+static MS NTSTATUS RtlCompressBuffer(uint16_t format, const uint8_t *in, uint32_t in_size, uint8_t *out,
+                                     uint32_t out_size, uint32_t chunk_size, uint32_t *final, void *ws)
+{
+    (void)chunk_size, (void)ws;
+    NTSTATUS st = lznt_format(format);
+    if (st)
+        return st;
+    uint32_t o = 0;
+    for (uint32_t at = 0; at < in_size; at += 4096) {
+        uint32_t n = MIN(4096u, in_size - at);
+        if (o + 2 > out_size)
+            return STATUS_BUFFER_TOO_SMALL;
+        uint32_t c = lznt_chunk(in + at, n, out + o + 2, MIN(out_size - o - 2, 4096u));
+        uint16_t head;
+        if (c) {
+            head = (uint16_t)(0xb000 | (c - 1));
+        } else { /* stored as it is */
+            if (o + 2 + n > out_size)
+                return STATUS_BUFFER_TOO_SMALL;
+            memcpy(out + o + 2, in + at, n);
+            c = n;
+            head = (uint16_t)(0x3000 | (n - 1));
+        }
+        memcpy(out + o, &head, 2);
+        o += 2 + c;
+    }
+    if (o + 2 <= out_size) /* the end mark, when there is room for it */
+        memset(out + o, 0, 2);
+    if (final)
+        *final = o;
+    return STATUS_SUCCESS;
+}
+
+static MS NTSTATUS RtlDecompressBuffer(uint16_t format, uint8_t *out, uint32_t out_size, const uint8_t *in,
+                                       uint32_t in_size, uint32_t *final)
+{
+    NTSTATUS st = lznt_format(format);
+    if (st)
+        return st;
+    uint32_t i = 0, o = 0;
+    while (i + 2 <= in_size) {
+        uint16_t head;
+        memcpy(&head, in + i, 2);
+        if (!head)
+            break;
+        uint32_t size = (head & 0xfffu) + 1;
+        i += 2;
+        if (i + size > in_size)
+            return STATUS_BAD_COMPRESSION_BUFFER;
+        const uint8_t *c = in + i, *end = c + size;
+        uint32_t chunk_start = o;
+        if (!(head & 0x8000)) {
+            uint32_t n = MIN(size, out_size - o);
+            memcpy(out + o, c, n);
+            o += n;
+        } else {
+            while (c < end && o < out_size) {
+                uint8_t flags = *c++;
+                for (int bit = 0; bit < 8 && c < end && o < out_size; bit++) {
+                    if (!(flags & (1u << bit))) {
+                        out[o++] = *c++;
+                        continue;
+                    }
+                    if (c + 2 > end)
+                        return STATUS_BAD_COMPRESSION_BUFFER;
+                    uint16_t tok;
+                    memcpy(&tok, c, 2);
+                    c += 2;
+                    uint32_t pos = o - chunk_start;
+                    unsigned len_bits = 16 - lznt_offset_bits(pos);
+                    uint32_t disp = (tok >> len_bits) + 1u, len = (tok & ((1u << len_bits) - 1)) + 3u;
+                    if (disp > pos)
+                        return STATUS_BAD_COMPRESSION_BUFFER;
+                    for (uint32_t k = 0; k < len && o < out_size; k++, o++)
+                        out[o] = out[o - disp];
+                }
+            }
+        }
+        i += size;
+        if (o >= out_size)
+            break;
+    }
+    if (final)
+        *final = o;
+    return STATUS_SUCCESS;
+}
+
+static MS NTSTATUS RtlDecompressBufferEx(uint16_t format, uint8_t *out, uint32_t out_size, const uint8_t *in,
+                                         uint32_t in_size, uint32_t *final, void *ws)
+{
+    (void)ws;
+    return RtlDecompressBuffer(format, out, out_size, in, in_size, final);
+}
+
 /* ---- data exports */
 
 static void *v_bad_pointer = (void *)0xfffffffffffffff0ull;
@@ -1446,4 +1987,14 @@ static void extra_init(void)
     A("RtlWalkFrameChain", status_ok), A("MmBadPointer", &v_bad_pointer),                                         \
     A("NlsMbCodePageTag", &v_nls_mb_code_page_tag), A("CmKeyObjectType", &v_key_type_ptr),                        \
     A("SeTokenObjectType", &v_token_type_ptr), A("HalDispatchTable", v_hal_dispatch), E(IoCsqInitialize),              \
-    E(IoCsqInitializeEx), E(IoCsqInsertIrp), E(IoCsqInsertIrpEx), E(IoCsqRemoveNextIrp), E(IoCsqRemoveIrp)
+    E(IoCsqInitializeEx), E(IoCsqInsertIrp), E(IoCsqInsertIrpEx), E(IoCsqRemoveNextIrp), E(IoCsqRemoveIrp),             \
+    E(ZwQueryKey), E(ZwDeleteKey), E(ZwOpenThread), E(ZwQueryInformationThread), E(ZwSetInformationThread),         \
+    A("NtQueryInformationThread", ZwQueryInformationThread), A("NtSetInformationThread", ZwSetInformationThread),   \
+    E(ZwDuplicateObject), E(ZwQueryObject), A("NtQueryObject", ZwQueryObject), E(ZwProtectVirtualMemory),           \
+    E(ZwReadVirtualMemory), E(ZwWriteVirtualMemory), E(MmSecureVirtualMemory),                                       \
+    A("MmUnsecureVirtualMemory", nothing), E(KeInitializeQueue), E(KeInsertQueue), E(KeInsertHeadQueue),           \
+    E(KeReadStateQueue), E(KeRemoveQueue), E(KeRundownQueue), E(ExInterlockedInsertTailList), E(IoGetInitialStack), \
+    E(ObGetObjectType), E(PsReferencePrimaryToken), A("PsDereferencePrimaryToken", nothing),                        \
+    E(PsReferenceImpersonationToken),                                                                               \
+    A("PsDereferenceImpersonationToken", nothing), E(RtlGetCompressionWorkSpaceSize), E(RtlCompressBuffer),          \
+    E(RtlDecompressBuffer), E(RtlDecompressBufferEx)
