@@ -457,6 +457,7 @@ $(BUILD)/rootfs/apps/kdrvhw64.exe: $(BUILD)/rootfs/apps/synthhw.sys
 $(BUILD)/rootfs/apps/kpnp64.exe: $(BUILD)/rootfs/apps/synthpnp.sys
 $(BUILD)/rootfs/apps/kmdf64.exe: $(BUILD)/rootfs/apps/synthkmdf.sys
 $(BUILD)/rootfs/apps/ksys64.exe: $(BUILD)/rootfs/apps/synthsys.sys
+$(BUILD)/rootfs/apps/kflt64.exe: $(BUILD)/rootfs/apps/synthflt.sys
 
 # Windows kernel drivers for the driver host (kernel/ntk)
 $(BUILD)/rootfs/apps/synthtst.sys $(BUILD)/rootfs/apps/synthhw.sys $(BUILD)/rootfs/apps/synthpnp.sys $(BUILD)/rootfs/apps/synthsys.sys: $(BUILD)/rootfs/apps/%.sys: programs/win64/drv/%.c
@@ -465,6 +466,20 @@ ifneq ($(W64CC),)
 	@echo "  W64CC   $< (driver)"
 	@$(W64CC) -I/usr/share/mingw-w64/include/ddk -O2 -s -nostdlib -shared -Wl,--subsystem,native \
 		-Wl,--entry,DriverEntry -o $@ $< -lntoskrnl -lhal
+	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
+else
+	@echo "  COPY    programs/win64/prebuilt/$(@F)"
+	@cp programs/win64/prebuilt/$(@F) $@
+endif
+
+# a file-system minifilter: imports FLTMGR.SYS, whose import library mingw lacks
+$(BUILD)/rootfs/apps/synthflt.sys: programs/win64/drv/synthflt.c programs/win64/drv/fltmgr.def
+	@mkdir -p $(@D)
+ifneq ($(W64CC),)
+	@echo "  W64CC   $< (minifilter)"
+	@$(W64CC:gcc=dlltool) -d programs/win64/drv/fltmgr.def -l $(BUILD)/libfltmgr.a
+	@$(W64CC) -I/usr/share/mingw-w64/include/ddk -O2 -s -nostdlib -shared -Wl,--subsystem,native \
+		-Wl,--entry,DriverEntry -o $@ $< $(BUILD)/libfltmgr.a -lntoskrnl -lhal
 	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
 else
 	@echo "  COPY    programs/win64/prebuilt/$(@F)"
@@ -500,7 +515,7 @@ $(BUILD)/rootfs/apps/%.exe: programs/win64/%.c
 	@mkdir -p $(@D)
 ifneq ($(W64CC),)
 	@echo "  W64CC   $<"
-	@$(W64CC) -O2 -s -o $@ $< -lgdi32 -lws2_32 -lwininet -lwinhttp -lurlmon -lwinmm -lcrypt32
+	@$(W64CC) -O2 -s -o $@ $< -lgdi32 -lws2_32 -lwininet -lwinhttp -lurlmon -lwinmm -lcrypt32 -lfltlib
 	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
 else
 	@echo "  COPY    programs/win64/prebuilt/$(@F)"

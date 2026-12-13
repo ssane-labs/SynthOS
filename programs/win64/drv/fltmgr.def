@@ -1,0 +1,20 @@
+LIBRARY FLTMGR.SYS
+EXPORTS
+FltRegisterFilter
+FltStartFiltering
+FltUnregisterFilter
+FltGetFileNameInformation
+FltGetDestinationFileNameInformation
+FltParseFileNameInformation
+FltReleaseFileNameInformation
+FltAllocateContext
+FltSetStreamContext
+FltGetStreamContext
+FltReleaseContext
+FltBuildDefaultSecurityDescriptor
+FltFreeSecurityDescriptor
+FltCreateCommunicationPort
+FltCloseCommunicationPort
+FltCloseClientPort
+FltSendMessage
+FltGetRequestorProcessId

@@ -220,6 +220,11 @@ HANDLE w32_create_file(const char *name, DWORD access, DWORD disposition)
         w32_set_error(vfs_is_dir(parent) ? ERROR_FILE_NOT_FOUND : ERROR_PATH_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
+#ifdef __x86_64__
+    struct w32_flt flt;
+    if (!w32_flt_open_pre(&flt, path, access, disposition, 0))
+        return INVALID_HANDLE_VALUE; /* a minifilter refused it */
+#endif
     if (dir)
         flags = VFS_READ;
     if (exists && (flags & VFS_WRITE))
@@ -229,6 +234,9 @@ HANDLE w32_create_file(const char *name, DWORD access, DWORD disposition)
     if (err && w32_logging_errors())
         klog("win32: open %s flags %x disposition %u: %d", path, flags, (unsigned)disposition, err);
     if (err) {
+#ifdef __x86_64__
+        w32_flt_open_post(&flt, err, NULL);
+#endif
         w32_set_error(w32_error_from_vfs(err));
         return INVALID_HANDLE_VALUE;
     }
@@ -237,6 +245,9 @@ HANDLE w32_create_file(const char *name, DWORD access, DWORD disposition)
     HANDLE h = w32_handle_new(WH_FILE);
     struct w32_object *o = w32_handle_get(h);
     if (!o) {
+#ifdef __x86_64__
+        w32_flt_open_post(&flt, E_NOMEM, NULL);
+#endif
         vfs_close(f);
         return INVALID_HANDLE_VALUE;
     }
@@ -244,6 +255,14 @@ HANDLE w32_create_file(const char *name, DWORD access, DWORD disposition)
     o->access = w32_file_access(access);
     o->append = append;
     o->path = kstrdup(path);
+#ifdef __x86_64__
+    if (!w32_flt_open_post(&flt, 0, o)) { /* an antivirus that cancels the open once it has looked */
+        DWORD e = w32_error();
+        w32_handle_close(h);
+        w32_set_error(e);
+        return INVALID_HANDLE_VALUE;
+    }
+#endif
     w32_set_error(exists && (disposition == CREATE_ALWAYS || disposition == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
     return h;
 }
@@ -444,7 +463,22 @@ static BOOL WINAPI ReadFile(HANDLE h, void *buf, DWORD n, DWORD *read, void *ove
     }
     if (ov && o && o->type == WH_FILE)
         vfs_seek(o->file, (long)w32_ov_offset(ov), VFS_SEEK_SET);
+#ifdef __x86_64__
+    struct w32_flt flt;
+    DWORD by_filter = 0;
+    if (!w32_flt_rw_pre(&flt, o, false, &buf, &n, &by_filter)) { /* a minifilter answered the read itself */
+        if (flt.op.status < 0)
+            return FALSE;
+        if (read)
+            *read = by_filter;
+        if (ov)
+            w32_io_complete(o, ov, 0, by_filter, true);
+        return TRUE;
+    }
+    long got = w32_flt_rw_post(&flt, w32_handle_read(h, buf, n));
+#else
     long got = w32_handle_read(h, buf, n);
+#endif
     if (got < 0) {
         w32_set_error(got == E_BADF ? ERROR_INVALID_HANDLE : w32_error_from_vfs((int)got));
         return FALSE;
@@ -482,7 +516,22 @@ static BOOL WINAPI WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written,
     }
     if (ov && o && o->type == WH_FILE && !o->append)
         vfs_seek(o->file, (long)w32_ov_offset(ov), VFS_SEEK_SET);
+#ifdef __x86_64__
+    struct w32_flt flt;
+    DWORD by_filter = 0;
+    if (!w32_flt_rw_pre(&flt, o, true, (void **)&buf, &n, &by_filter)) { /* a minifilter refused or did it */
+        if (flt.op.status < 0)
+            return FALSE;
+        if (written)
+            *written = by_filter;
+        if (ov)
+            w32_io_complete(o, ov, 0, by_filter, true);
+        return TRUE;
+    }
+    long put = w32_flt_rw_post(&flt, w32_handle_write(h, buf, n));
+#else
     long put = w32_handle_write(h, buf, n);
+#endif
     if (put < 0) {
         w32_set_error(put == E_BADF ? ERROR_INVALID_HANDLE : w32_error_from_vfs((int)put));
         return FALSE;
@@ -678,9 +727,19 @@ static BOOL delete_file(const char *name)
     int err = w32_path(name, path, sizeof(path));
     if (!err && vfs_is_dir(path))
         err = E_PERM;
-    if (!err)
-        w32_fcache_forget(path);
-    return fs_result(err ? err : vfs_unlink(path));
+    if (err)
+        return fs_result(err);
+#ifdef __x86_64__
+    struct w32_flt flt;
+    if (!w32_flt_change_pre(&flt, path, NULL, false))
+        return FALSE; /* a minifilter refused the delete */
+#endif
+    w32_fcache_forget(path);
+    err = vfs_unlink(path);
+#ifdef __x86_64__
+    w32_flt_change_post(&flt, err);
+#endif
+    return fs_result(err);
 }
 
 static BOOL WINAPI DeleteFileA(LPCSTR name)
@@ -715,18 +774,25 @@ static BOOL move_file(const char *from, const char *to, DWORD flags)
         err = w32_path(to, b, sizeof(b));
     if (err)
         return fs_result(err);
-    if (vfs_exists(b)) {
-        if (!(flags & 1)) {
-            w32_set_error(ERROR_ALREADY_EXISTS);
-            return FALSE;
-        }
-        vfs_unlink(b);
+    if (vfs_exists(b) && !(flags & 1)) {
+        w32_set_error(ERROR_ALREADY_EXISTS);
+        return FALSE;
     }
+#ifdef __x86_64__
+    struct w32_flt flt;
+    if (!w32_flt_change_pre(&flt, a, b, flags & 1))
+        return FALSE; /* a minifilter refused the rename */
+#endif
+    if (vfs_exists(b))
+        vfs_unlink(b);
     w32_fcache_forget(a);
     w32_fcache_forget(b);
     err = vfs_rename(a, b);
     if (err == E_XDEV && (err = vfs_copy(a, b)) == 0)
         err = vfs_unlink(a);
+#ifdef __x86_64__
+    w32_flt_change_post(&flt, err);
+#endif
     if (err && w32_logging_errors())
         klog("win32: move %s -> %s: %d", a, b, err);
     return fs_result(err);

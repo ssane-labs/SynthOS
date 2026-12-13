@@ -3985,6 +3985,7 @@ struct ntk_export {
 #include "ntproc.inc"
 #include "ntseh.inc"
 #include "ntextra.inc"
+#include "ntflt.inc"
 
 #define E(n)                                                                                                 \
     {                                                                                                        \
@@ -4305,7 +4306,7 @@ static const struct ntk_export ntk_exports[] = {
     A("IoDeviceObjectType", &v_type_ptr),
     A("IoDriverObjectType", &v_type_ptr),
     A("SeExports", &v_se_exports_ptr),
-    NTMORE_EXPORTS, NTPROC_EXPORTS, NTSEH_EXPORTS, NTEXTRA_EXPORTS,
+    NTMORE_EXPORTS, NTPROC_EXPORTS, NTSEH_EXPORTS, NTEXTRA_EXPORTS, NTFLT_EXPORTS,
 };
 
 static void *pe_export_unused __attribute__((used)) =
@@ -4357,7 +4358,8 @@ static bool known_dll(const char *dll)
     return !str_casecmp(dll, "ntoskrnl.exe") || !str_casecmp(dll, "hal.dll") ||
            !str_casecmp(dll, "ntdll.dll") || !str_ncasecmp(dll, "ext-ms-win-", 11) ||
            !str_ncasecmp(dll, "api-ms-win-", 11) || !str_casecmp(dll, "wdfldr.sys") ||
-           !str_casecmp(dll, "wpprecorder.sys");
+           !str_casecmp(dll, "wpprecorder.sys") ||
+           !str_casecmp(dll, "fltmgr.sys");
 }
 
 int ntk_load(const char *service, const char *path)
@@ -4480,12 +4482,17 @@ int ntk_unload(const char *service)
         struct driver *d = &drivers[i];
         if (!d->used || str_casecmp(d->name, service))
             continue;
-        if (!d->obj->unload)
-            return STATUS_INVALID_DEVICE_REQUEST; /* a driver with no unload routine stays */
         world_init();
+        NTSTATUS fs;
+        bool filter = flt_unload_driver(d->obj, &fs); /* a minifilter unloads through FilterUnload */
+        if (filter && fs < 0)
+            return fs;
+        if (!filter && !d->obj->unload)
+            return STATUS_INVALID_DEVICE_REQUEST; /* a driver with no unload routine stays */
         pnp_remove(d->obj);
         typedef void(MS * unload_fn)(struct drv_obj *);
-        DRIVER_CALL((((unload_fn)d->obj->unload)(d->obj), 0));
+        if (!filter)
+            DRIVER_CALL((((unload_fn)d->obj->unload)(d->obj), 0));
         while (d->obj->device)
             IoDeleteDevice(d->obj->device);
         timers_drop(d->image, d->size);

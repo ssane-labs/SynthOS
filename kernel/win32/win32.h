@@ -135,6 +135,7 @@ enum w32_object_type {
     WH_SNAPSHOT,
     WH_AFD,
     WH_KDEV, /* a device a kernel driver created (\\.\Name); value is the driver host's handle */
+    WH_FLTPORT, /* a minifilter's communication port (fltlib.dll); value is the driver host's handle */
 };
 
 enum w32_engine {
@@ -190,6 +191,7 @@ struct w32_object {
     uint32_t name_serial;
     struct w32_sync *sync;
     struct reg_key *key;
+    uint64_t flt_file; /* the file object the minifilters know this open by (filter.c) */
 };
 
 /* the state of an event, mutex or semaphore once a handle to it is in more than one process */
@@ -889,5 +891,24 @@ uint32_t WINAPI w32_secerr11();
 uint32_t WINAPI w32_secerr12();
 uint32_t WINAPI w32_secerr13();
 uint32_t WINAPI w32_secerr14();
+
+#if defined(SYNTH_X32) || defined(SYNTH_W32SIG)
+#include <synth/ntk.h>
+/* a file operation on its way through the minifilters (filter.c) */
+struct w32_flt {
+    struct ntk_fop op;
+    bool active;
+    char win[PATH_MAX_LEN], target[PATH_MAX_LEN];
+};
+bool w32_flt_open_pre(struct w32_flt *f, const char *vfs, DWORD access, DWORD disposition, DWORD flags);
+bool w32_flt_open_post(struct w32_flt *f, int err, struct w32_object *o);
+bool w32_flt_rw_pre(struct w32_flt *f, struct w32_object *o, bool write, void **buf, DWORD *n, DWORD *done);
+long w32_flt_rw_post(struct w32_flt *f, long got);
+bool w32_flt_change_pre(struct w32_flt *f, const char *vfs, const char *vfs_target, bool replace);
+void w32_flt_change_post(struct w32_flt *f, int err);
+void w32_flt_close(struct w32_object *o);
+void w32_fltport_poll(void);
+void w32_fltport_closed(HANDLE h);
+#endif
 
 #endif

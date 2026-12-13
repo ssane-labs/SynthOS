@@ -1722,6 +1722,22 @@ grep "ksys extra2" /tmp/ksys.txt
 ksys extra2 registry 1 threads 1 queue 1 compress 1 protect 1
 grep "ksys stop" /tmp/ksys.txt
 ksys stop 1 state 1
+kflt64 > /tmp/kflt.txt; grep "kflt load" /tmp/kflt.txt
+kflt load 1 hr 0
+grep "kflt connect" /tmp/kflt.txt
+kflt connect 1 refused 1 none 1
+grep "kflt blocked" /tmp/kflt.txt
+kflt blocked 1 err 5 absent 1
+grep "kflt write" /tmp/kflt.txt
+kflt write 1 readonly 1 err 5
+grep "kflt change" /tmp/kflt.txt
+kflt change keep 1 err 5 kept 1 moved 1 there 1 gone 1
+grep "kflt ask" /tmp/kflt.txt
+kflt ask 1 err 5 pending 1 heard 1 replied 1
+grep "kflt counters" /tmp/kflt.txt
+kflt counters 1 size 1 creates 1 writes 7 renames 1 deletes 1 blocked 1 stream 5 renamedto 1 cleanups 1 asked 1 denied 1 connects 2 pids 1
+grep "kflt unload" /tmp/kflt.txt
+kflt unload 1 hr 0 again 1
 wincompat driver
 driver start=1/0 open=1 global=1 thread=1/1/3 work=1/37 stop=1/1 ntload=0/1/0
 EOF
@@ -2098,12 +2114,12 @@ left-0-0
 EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
         "$work/cases" | sed -e 's|^1  /tmp/auto.txt$|  /tmp/auto.txt|' > "$work/cases.native" &&
         mv "$work/cases.native" "$work/cases"
 elif [ "$NO_WIN64" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
         "$work/cases" > "$work/cases.native" && mv "$work/cases.native" "$work/cases"
 fi
 

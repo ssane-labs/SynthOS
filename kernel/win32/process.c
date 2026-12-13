@@ -182,6 +182,12 @@ HANDLE w32_program_std_handle(int which)
 
 void w32_object_release(struct w32_object *o)
 {
+#ifdef __x86_64__
+    if (o->flt_file)
+        w32_flt_close(o); /* the minifilters' cleanup and close, before the file goes */
+    if (o->type == WH_FLTPORT)
+        ntk_port_close((int)o->value);
+#endif
     if (o->file)
         vfs_close(o->file);
     if (o->delete_on_close && o->path) {
@@ -227,6 +233,10 @@ bool w32_handle_close(HANDLE h)
         return true;
     if (o->type == WH_PIPE)
         w32_io_drop(h);
+#ifdef __x86_64__
+    if (o->type == WH_FLTPORT)
+        w32_fltport_closed(h);
+#endif
     w32_object_release(o);
     return true;
 }
@@ -251,6 +261,7 @@ bool w32_object_clone(struct w32_object *dst, struct w32_object *src)
     dst->delete_on_close = false;
     dst->path = src->path ? kstrdup(src->path) : NULL;
     dst->file = NULL;
+    dst->flt_file = 0;
     if (src->file) {
         if (!src->path || vfs_open(src->path, src->file->flags & ~(unsigned)(VFS_CREATE | VFS_TRUNC), &dst->file)) {
             kfree(dst->path);
