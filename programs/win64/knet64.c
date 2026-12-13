@@ -230,8 +230,8 @@ static void filter_test(IPAddr peer)
     if (SUCCEEDED(installed))
         installed = INetCfgClassSetup_Install(setup, L"synth_lwf", &obo, 0, 0, NULL, NULL, &comp);
     HRESULT applied = SUCCEEDED(installed) ? INetCfg_Apply(nc) : E_FAIL;
-    printf("knet netcfg staged %d locked %d init %d install 0x%lx apply 0x%lx\n",
-           oem && oem_name && !_strnicmp(oem_name + 1, "oem", 3), locked, init, installed, applied);
+    printf("knet netcfg staged %d locked %d init %d install 0x%lx apply 0x%lx component %d\n",
+           oem && oem_name && !_strnicmp(oem_name + 1, "oem", 3), locked, init, installed, applied, comp != NULL);
     BOOL started = installed == S_OK && applied == S_OK;
 
     /* what INetCfg tells about it now: the component found by id, its key with the INF's HKR values */

@@ -1753,7 +1753,7 @@ knet driver read 1 inits 1 restarts 1 link 1 filter 0xb pdo 1 opens 1
 grep "knet traffic" /tmp/knet.txt
 knet traffic arps 1 echoes 1 indicated 1 returned 1 reshaped 1
 grep "knet netcfg staged" /tmp/knet.txt
-knet netcfg staged 1 locked 1 init 1 install 0x0 apply 0x0
+knet netcfg staged 1 locked 1 init 1 install 0x0 apply 0x0 component 1
 grep "knet netcfg find" /tmp/knet.txt
 knet netcfg find 1 id 1 name 1 class 1 chars 0x40000 hkr compression cards 1
 grep "knet filter started" /tmp/knet.txt
