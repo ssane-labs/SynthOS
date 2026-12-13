@@ -1854,6 +1854,95 @@ static DWORD install_package(const char *inf, const char *hwid, bool need_device
     return need_device && !*installed ? ERROR_NO_SUCH_DEVINST : ERROR_SUCCESS;
 }
 
+/* ---- netcfgx.dll: network components, installed by id rather than for a device ---- */
+
+#ifndef ERROR_NOT_FOUND
+#define ERROR_NOT_FOUND 1168u
+#endif
+
+/* the staged INF (oemN.inf) with a model whose id is this one: the INF loaded, with what the model says */
+static struct inf *component_inf(const char *id, struct w32_net_component *c)
+{
+    int misses = 0;
+    for (int n = 0; n < 1000 && misses < 32; n++) {
+        char win[64];
+        ksnprintf(win, sizeof(win), "C:\\Windows\\INF\\oem%d.inf", n);
+        struct inf *f = inf_load(win);
+        if (!f) {
+            misses++;
+            continue;
+        }
+        misses = 0;
+        int m = find_section(f, "Manufacturer");
+        for (int i = 0; m >= 0 && i < f->sections[m].count; i++) {
+            const struct inf_line *ml = line_of(f, m, i);
+            char models[256];
+            int s = ml->count ? models_section(f, ml, models, sizeof(models)) : -1;
+            for (int j = 0; s >= 0 && j < f->sections[s].count; j++) {
+                const struct inf_line *l = line_of(f, s, j);
+                for (int k = 1; k < l->count; k++) {
+                    if (str_casecmp(l->fields[k], id))
+                        continue;
+                    memset(c, 0, sizeof(*c));
+                    str_copy(c->desc, l->key ? l->key : id, sizeof(c->desc));
+                    str_copy(c->inf, win + 15, sizeof(c->inf));
+                    const char *cls = keyed(f, "Version", "ClassGUID", 0);
+                    str_copy(c->cls, cls ? cls : "", sizeof(c->cls));
+                    char dd[256];
+                    if (decorated(f, l->fields[0], dd, sizeof(dd)) >= 0) {
+                        str_copy(c->section, dd, sizeof(c->section));
+                        const char *ch = keyed(f, dd, "Characteristics", 0);
+                        long v;
+                        if (ch && parse_int(ch, &v))
+                            c->characteristics = (uint32_t)v;
+                    }
+                    return f;
+                }
+            }
+        }
+        inf_free(f);
+    }
+    return NULL;
+}
+
+uint32_t w32_inf_find_component(const char *id, struct w32_net_component *c)
+{
+    struct inf *f = id && id[0] ? component_inf(id, c) : NULL;
+    if (!f)
+        return ERROR_NOT_FOUND;
+    inf_free(f);
+    return c->section[0] ? ERROR_SUCCESS : ERROR_SECTION_NOT_FOUND;
+}
+
+/* the model's install section carried out with HKR at the component's key, then its services added */
+uint32_t w32_inf_install_component(const char *id, const char *hkr, struct w32_net_component *c)
+{
+    struct install in = {.f = id && id[0] ? component_inf(id, c) : NULL};
+    if (!in.f)
+        return ERROR_NOT_FOUND;
+    if (!c->section[0]) {
+        inf_free(in.f);
+        return ERROR_SECTION_NOT_FOUND;
+    }
+    package_source(in.f, in.src, sizeof(in.src));
+    str_copy(in.hkr, hkr, sizeof(in.hkr));
+    run_section(&in, find_section(in.f, c->section), true, true);
+    char key[300];
+    ksnprintf(key, sizeof(key), "%s.Services", c->section);
+    in.hkr[0] = 0;
+    run_services(&in, key);
+    int s = find_section(in.f, key);
+    for (int i = 0; s >= 0 && i < in.f->sections[s].count && c->nservices < (int)ARRAY_SIZE(c->services); i++) {
+        const struct inf_line *l = line_of(in.f, s, i);
+        const char *name = field(l, 1);
+        if (l->key && !str_casecmp(l->key, "AddService") && name && name[0])
+            str_copy(c->services[c->nservices++], name, sizeof(c->services[0]));
+    }
+    DWORD err = in.error;
+    inf_free(in.f);
+    return err;
+}
+
 /* newdev.dll */
 static BOOL update_driver(const char *hwid, const char *inf, BOOL *reboot)
 {

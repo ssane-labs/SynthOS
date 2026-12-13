@@ -3,7 +3,10 @@
    INF. The adapter then shows up among the computer's network adapters; the program gives it an address,
    pings the computer the driver pretends is on the other end, reads the driver's counters from its control
    device, and removes the device again. In between it starts a lightweight filter (synthlwf.sys) the way
-   Npcap's or a firewall's is started, and checks what the filter sees, drops, sends and asks on the way. */
+   Npcap's installer does it: the filter's INF staged, then INetCfg's write lock, Install of the NetService by
+   its id and Apply. It checks what the filter sees, drops, sends and asks on the way, and what INetCfg reports
+   about it, then removes it with DeInstall. */
+#define COBJMACROS
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
@@ -13,6 +16,7 @@
 #include <winioctl.h>
 
 #include <icmpapi.h>
+#include <netcfgx.h>
 
 static const GUID guid_net = {0x4d36e972, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
 
@@ -31,6 +35,29 @@ static const char inf[] =
     "[SourceDisksNames]\r\n1 = %Disk%,,,\r\n\r\n[SourceDisksFiles]\r\nsynthvnet.sys = 1\r\n\r\n"
     "[Strings]\r\nMaker = \"SynthOS Labs\"\r\nDesc = \"SynthOS Virtual Ethernet Adapter\"\r\nDisk = \"Disk "
     "1\"\r\n";
+
+/* the filter's package, as Npcap's (npcap.inf) is laid out: a NetService whose id INetCfg installs */
+static const char lwf_inf[] =
+    "[Version]\r\nSignature=\"$WINDOWS NT$\"\r\nClass=NetService\r\n"
+    "ClassGUID={4D36E974-E325-11CE-BFC1-08002BE10318}\r\nProvider=%Maker%\r\nDriverVer=12/13/2026,1.0.0.0\r\n\r\n"
+    "[Manufacturer]\r\n%Maker%=Models,NTamd64\r\n\r\n"
+    "[Models.NTamd64]\r\n%Desc% = Inst, synth_lwf\r\n\r\n"
+    "[DestinationDirs]\r\nDefaultDestDir = 12\r\n\r\n"
+    "[Inst]\r\nCharacteristics = 0x40000\r\nCopyFiles = Inst.Copy\r\nAddReg = Inst.Reg\r\n\r\n"
+    "[Inst.Copy]\r\nsynthlwf.sys\r\n\r\n"
+    "[Inst.Reg]\r\nHKR, Ndis, FilterClass,, compression\r\nHKR, Ndis, Service,, \"SynthLwf\"\r\n"
+    "HKR, Ndis, FilterType, 0x00010001, 0x1\r\n\r\n"
+    "[Inst.Services]\r\nAddService = SynthLwf,, Svc\r\n\r\n"
+    "[Svc]\r\nDisplayName = %Desc%\r\nServiceType = 1\r\nStartType = 3\r\nErrorControl = 1\r\n"
+    "ServiceBinary = %12%\\synthlwf.sys\r\nLoadOrderGroup = NDIS\r\n\r\n"
+    "[SourceDisksNames]\r\n1 = %Disk%,,,\r\n\r\n[SourceDisksFiles]\r\nsynthlwf.sys = 1\r\n\r\n"
+    "[Strings]\r\nMaker = \"SynthOS Labs\"\r\nDesc = \"SynthOS LWF test filter\"\r\nDisk = \"Disk 1\"\r\n";
+
+static const GUID clsid_netcfg = {0x5b035261, 0x40f9, 0x11d1, {0xaa, 0xec, 0x00, 0x80, 0x5f, 0xc1, 0x27, 0x0e}};
+static const GUID iid_netcfg = {0xc0e8ae93, 0x306e, 0x11d1, {0xaa, 0xcf, 0x00, 0x80, 0x5f, 0xc1, 0x27, 0x0e}};
+static const GUID iid_lock = {0xc0e8ae9f, 0x306e, 0x11d1, {0xaa, 0xcf, 0x00, 0x80, 0x5f, 0xc1, 0x27, 0x0e}};
+static const GUID iid_setup = {0xc0e8ae9d, 0x306e, 0x11d1, {0xaa, 0xcf, 0x00, 0x80, 0x5f, 0xc1, 0x27, 0x0e}};
+static const GUID guid_service = {0x4d36e974, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
 
 static const BYTE own_mac[6] = {0x02, 0x53, 0x59, 0x4e, 0x00, 0x01};
 
@@ -162,7 +189,8 @@ static BOOL lwf_counters(LONG *c)
     return lwf(0x800, NULL, 0, c, L_COUNT * sizeof(LONG), &got) && got == L_COUNT * sizeof(LONG);
 }
 
-/* the filter started as a service, on every card, then put through its paces on the driver's adapter */
+/* the filter installed the way Npcap's installer does it, on every card, then put through its paces on the
+   driver's adapter, then removed the same way */
 static void filter_test(IPAddr peer)
 {
     char path[MAX_PATH];
@@ -170,14 +198,81 @@ static void filter_test(IPAddr peer)
     char *slash = strrchr(path, '\\');
     strcpy(slash ? slash + 1 : path, "synthlwf.sys");
     CopyFileA(path, "C:\\nettest\\synthlwf.sys", FALSE);
-    SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS);
-    SC_HANDLE svc = scm ? CreateServiceA(scm, "SynthLwf", "SynthOS LWF test filter", SERVICE_ALL_ACCESS,
-                                         SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
-                                         "C:\\nettest\\synthlwf.sys", "NDIS", NULL, NULL, NULL, NULL)
-                        : NULL;
-    if (!svc && scm)
-        svc = OpenServiceA(scm, "SynthLwf", SERVICE_ALL_ACCESS);
-    BOOL started = svc && StartServiceA(svc, 0, NULL);
+    HANDLE f = CreateFileA("C:\\nettest\\synthlwf.inf", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD done = 0;
+    WriteFile(f, lwf_inf, sizeof(lwf_inf) - 1, &done, NULL);
+    CloseHandle(f);
+    BOOL(WINAPI * copy_oem)
+    (PCSTR, PCSTR, DWORD, DWORD, PSTR, DWORD, PDWORD, PSTR *) = (void *)proc("setupapi.dll", "SetupCopyOEMInfA");
+    BOOL(WINAPI * uninstall_oem)(PCSTR, DWORD, PVOID) = (void *)proc("setupapi.dll", "SetupUninstallOEMInfA");
+    char staged[MAX_PATH] = "";
+    BOOL oem = copy_oem && copy_oem("C:\\nettest\\synthlwf.inf", "C:\\nettest\\", SPOST_PATH, 0, staged,
+                                    sizeof(staged), NULL, NULL);
+    char *oem_name = strrchr(staged, '\\');
+
+    HRESULT(WINAPI * co_init)(LPVOID, DWORD) = (void *)proc("ole32.dll", "CoInitializeEx");
+    HRESULT(WINAPI * co_create)
+    (REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID *) = (void *)proc("ole32.dll", "CoCreateInstance");
+    void(WINAPI * co_free)(LPVOID) = (void *)proc("ole32.dll", "CoTaskMemFree");
+    if (co_init)
+        co_init(NULL, COINIT_APARTMENTTHREADED);
+    INetCfg *nc = NULL;
+    INetCfgLock *lock = NULL;
+    INetCfgClassSetup *setup = NULL;
+    INetCfgComponent *comp = NULL;
+    LPWSTR holder = NULL;
+    HRESULT hr = co_create ? co_create(&clsid_netcfg, NULL, CLSCTX_INPROC_SERVER, &iid_netcfg, (void **)&nc) : E_FAIL;
+    BOOL locked = SUCCEEDED(hr) && SUCCEEDED(INetCfg_QueryInterface(nc, &iid_lock, (void **)&lock)) &&
+                  INetCfgLock_AcquireWriteLock(lock, 5000, L"knet64", &holder) == S_OK;
+    BOOL init = locked && INetCfg_Initialize(nc, NULL) == S_OK;
+    HRESULT installed = init ? INetCfg_QueryNetCfgClass(nc, &guid_service, &iid_setup, (void **)&setup) : E_FAIL;
+    OBO_TOKEN obo = {.Type = OBO_USER};
+    if (SUCCEEDED(installed))
+        installed = INetCfgClassSetup_Install(setup, L"synth_lwf", &obo, 0, 0, NULL, NULL, &comp);
+    HRESULT applied = SUCCEEDED(installed) ? INetCfg_Apply(nc) : E_FAIL;
+    printf("knet netcfg staged %d locked %d init %d install 0x%lx apply 0x%lx\n",
+           oem && oem_name && !_strnicmp(oem_name + 1, "oem", 3), locked, init, installed, applied);
+    BOOL started = installed == S_OK && applied == S_OK;
+
+    /* what INetCfg tells about it now: the component found by id, its key with the INF's HKR values */
+    INetCfgComponent *found = NULL;
+    LPWSTR id = NULL, name = NULL, bind = NULL;
+    DWORD chars = 0;
+    GUID cls = {0};
+    BOOL find = init && INetCfg_FindComponent(nc, L"synth_lwf", &found) == S_OK && found;
+    BOOL id_ok = find && INetCfgComponent_GetId(found, &id) == S_OK && id && !wcscmp(id, L"synth_lwf");
+    BOOL name_ok = find && INetCfgComponent_GetDisplayName(found, &name) == S_OK && name &&
+                   !wcscmp(name, L"SynthOS LWF test filter");
+    BOOL class_ok = find && INetCfgComponent_GetClassGuid(found, &cls) == S_OK && IsEqualGUID(&cls, &guid_service);
+    if (find)
+        INetCfgComponent_GetCharacteristics(found, &chars);
+    BOOL bound = find && INetCfgComponent_GetBindName(found, &bind) == S_OK && bind && bind[0] == L'{';
+    char key[200] = "", filter_class[32] = "";
+    if (bound) {
+        snprintf(key, sizeof(key),
+                 "SYSTEM\\CurrentControlSet\\Control\\Network\\{4D36E974-E325-11CE-BFC1-08002BE10318}\\%ls\\Ndis", bind);
+        DWORD size = sizeof(filter_class);
+        RegGetValueA(HKEY_LOCAL_MACHINE, key, "FilterClass", RRF_RT_REG_SZ, NULL, filter_class, &size);
+    }
+    int cards = 0;
+    IEnumNetCfgComponent *e = NULL;
+    if (init && INetCfg_EnumComponents(nc, &guid_net, &e) == S_OK && e) {
+        INetCfgComponent *one = NULL;
+        ULONG got = 0;
+        while (IEnumNetCfgComponent_Next(e, 1, &one, &got) == S_OK && got == 1) {
+            cards++;
+            INetCfgComponent_Release(one);
+        }
+        IEnumNetCfgComponent_Release(e);
+    }
+    printf("knet netcfg find %d id %d name %d class %d chars 0x%lx hkr %s cards %d\n", find, id_ok, name_ok,
+           class_ok, chars, filter_class, cards >= 2);
+    if (co_free) {
+        co_free(id);
+        co_free(name);
+        co_free(bind);
+    }
+
     LONG c[L_COUNT] = {0}, b[L_COUNT];
     for (int i = 0; i < 100 && !(lwf_counters(c) && c[L_VNET] && c[L_RESTARTS] >= c[L_ATTACHES]); i++)
         Sleep(20); /* NDIS attaches the modules once the driver has started */
@@ -226,20 +321,42 @@ static void filter_test(IPAddr peer)
     fprintf(stderr, "knet filter gateway %d sends %ld receives %ld\n", gw, c[L_SENDS] - b[L_SENDS],
             c[L_RECEIVES] - b[L_RECEIVES]);
 
-    SERVICE_STATUS st;
-    BOOL stopped = svc && ControlService(svc, SERVICE_CONTROL_STOP, &st);
+    /* removed the way Npcap's uninstaller does it: DeInstall stops and deletes the driver's service */
+    HRESULT removed = setup && found ? INetCfgClassSetup_DeInstall(setup, found, &obo, NULL) : E_FAIL;
+    HRESULT reapplied = SUCCEEDED(removed) ? INetCfg_Apply(nc) : E_FAIL;
     HANDLE h = CreateFileA("\\\\.\\SynthLwf", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
     BOOL control_gone = h == INVALID_HANDLE_VALUE;
     if (!control_gone)
         CloseHandle(h);
-    printf("knet filter stopped %d control gone %d ping %d\n", stopped, control_gone,
+    printf("knet filter stopped %d control gone %d ping %d\n", removed == S_OK, control_gone,
            ping(peer, 1, 2000, NULL));
-    if (svc) {
-        DeleteService(svc);
+    INetCfgComponent *after = NULL;
+    BOOL absent = init && INetCfg_FindComponent(nc, L"synth_lwf", &after) == S_FALSE && !after;
+    SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+    SC_HANDLE svc = scm ? OpenServiceA(scm, "SynthLwf", SERVICE_QUERY_STATUS) : NULL;
+    BOOL service_gone = scm && !svc;
+    if (svc)
         CloseServiceHandle(svc);
-    }
     if (scm)
         CloseServiceHandle(scm);
+    if (found)
+        INetCfgComponent_Release(found);
+    if (comp)
+        INetCfgComponent_Release(comp);
+    if (setup)
+        INetCfgClassSetup_Release(setup);
+    BOOL unlocked = FALSE;
+    if (init)
+        INetCfg_Uninitialize(nc);
+    if (lock) {
+        unlocked = INetCfgLock_ReleaseWriteLock(lock) == S_OK;
+        INetCfgLock_Release(lock);
+    }
+    if (nc)
+        INetCfg_Release(nc);
+    BOOL unstaged = oem_name && uninstall_oem && uninstall_oem(oem_name + 1, 0, NULL);
+    printf("knet netcfg removed %d apply 0x%lx absent %d service gone %d unlocked %d unstaged %d\n",
+           removed == S_OK, reapplied, absent, service_gone, unlocked, unstaged);
 }
 
 int main(void)

@@ -572,6 +572,7 @@ bool w32_handle_close(HANDLE h);
 int w32_path(const char *win, char *out, size_t cap);
 DWORD w32_drive_mask(void);
 bool w32_wmi_create(const void *clsid, uint64_t out, uint32_t *hr);
+bool w32_netcfg_create(const void *clsid, uint64_t out, uint32_t *hr); /* netcfgx.dll's CNetCfg */
 void w32_path_to_win(const char *vfs_path, char *out, size_t cap);
 
 int w32_acp(void);
@@ -730,6 +731,16 @@ int msiexec_main(struct shell *sh, int argc, char **argv);
 int w32_split_args(const char *line, char *buf, char **argv, int max);
 char **w32_crt_errlist(int *count);
 int w32_reg_subkeys(const char *path, void (*fn)(const char *name, void *ctx), void *ctx);
+/* netcfgx.dll: a network component (a NetService such as a filter driver, NetTrans, NetClient) installed from the
+   staged INF whose models name it; hkr is the component's own key, which HKR stands for */
+struct w32_net_component {
+    char desc[128], cls[40], inf[64], section[128];
+    char services[4][64]; /* what its .Services section added */
+    int nservices;
+    uint32_t characteristics;
+};
+uint32_t w32_inf_find_component(const char *id, struct w32_net_component *c);
+uint32_t w32_inf_install_component(const char *id, const char *hkr, struct w32_net_component *c);
 int w32_reg_values(const char *path, void (*fn)(const char *name, void *ctx), void *ctx);
 const char *w32_engine_environment(enum w32_engine e);
 bool w64_setup(void);

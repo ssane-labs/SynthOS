@@ -1752,6 +1752,10 @@ grep "knet driver" /tmp/knet.txt
 knet driver read 1 inits 1 restarts 1 link 1 filter 0xb pdo 1 opens 1
 grep "knet traffic" /tmp/knet.txt
 knet traffic arps 1 echoes 1 indicated 1 returned 1 reshaped 1
+grep "knet netcfg staged" /tmp/knet.txt
+knet netcfg staged 1 locked 1 init 1 install 0x0 apply 0x0
+grep "knet netcfg find" /tmp/knet.txt
+knet netcfg find 1 id 1 name 1 class 1 chars 0x40000 hkr compression cards 1
 grep "knet filter started" /tmp/knet.txt
 knet filter started 1 vnet 1 cards 1 restarted 1 named 1
 grep "knet filter ping" /tmp/knet.txt
@@ -1768,6 +1772,8 @@ grep "knet filter gateway" /tmp/knet.txt
 knet filter gateway 1 sends 2 receives 2
 grep "knet filter stopped" /tmp/knet.txt
 knet filter stopped 1 control gone 1 ping 1
+grep "knet netcfg removed" /tmp/knet.txt
+knet netcfg removed 1 apply 0x0 absent 1 service gone 1 unlocked 1 unstaged 1
 grep "knet address deleted" /tmp/knet.txt
 knet address deleted 0 up 0
 grep "knet removed" /tmp/knet.txt
