@@ -728,7 +728,9 @@ void net_poll(void)
 void net_wait(int ms)
 {
     input_yield();
+#ifdef __x86_64__
     ntk_service(); /* a Windows network driver's timers and DPCs bring its frames up */
+#endif
     if (!poll_frames() && ms > 0 && !loop_count)
         hal_sleep_ms((uint32_t)MIN(ms, 2));
 }
