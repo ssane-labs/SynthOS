@@ -4,7 +4,11 @@
 #include <synth/gui.h>
 #include <synth/hal.h>
 
+#ifdef __x86_64__
+#define MAX_SCREENS 8 /* as many monitors as the cards light */
+#else
 #define MAX_SCREENS 4
+#endif
 #define Z_DESKTOP 1
 #define Z_MENUBAR 1000
 #define Z_DOCK 1001
@@ -91,7 +95,17 @@ struct glass_look {
     bool (*shape_span)(int y, const void *ctx, int *x0, int *x1);
     int (*shape_sdf)(int x, int y, const void *ctx, int *nx, int *ny);
     int shape_key;
+#ifdef __x86_64__
+    /* Liquid Glass (lglass.h): which glass of the kit, and the state of a press: how far it went (0..1000),
+       the light it let in (GLOW, ×1000) where (in the frame) and how far it reaches, the white light under it
+       (LIGHT) */
+    uint8_t lg;
+    int16_t lg_press, lg_glow, lg_glow_x, lg_glow_y, lg_glow_r, lg_light;
+    uint32_t lg_color;
+#endif
 };
+
+struct lg_params;
 
 struct glass {
     struct rect frame;
@@ -111,6 +125,9 @@ struct glass {
     bool out_near;
     bool stale;
     int retries;
+#ifdef __x86_64__
+    struct lg_params *lg;
+#endif
     struct glass *next;
 };
 
@@ -130,6 +147,15 @@ bool glass_ready(struct canvas *c, struct glass *g, const struct glass_look *loo
 void glass_halo_edge(struct canvas *c, struct rect f, int radius, int alpha);
 void glass_lit_edge(struct canvas *c, struct rect r, int radius, enum glass_kind kind);
 void glass_control(struct canvas *c, struct rect r, int radius, enum glass_kind kind, uint32_t tint, int lift);
+#ifdef __x86_64__
+/* a control's glass with the state of its press (ui.c animates it): press 0..1000, the light of the press
+   (glow ×1000, at gx, gy in the rect), the white light under the pointer (light ×1000) */
+struct lg_press {
+    int press, glow, gx, gy, light;
+};
+void glass_control_lg(struct canvas *c, struct rect r, int radius, enum glass_kind kind, uint32_t tint,
+                      int lift, const struct lg_press *st);
+#endif
 int glass_margin(void);
 int gfx_corner_coverage(struct rect r, int radius, int x, int y);
 

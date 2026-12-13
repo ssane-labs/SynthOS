@@ -3,6 +3,7 @@
 #include <synth/string.h>
 
 #include "internal.h"
+#include "lglass.h"
 
 #define LENS_SCALE 2
 
@@ -41,6 +42,10 @@ void glass_unregister(struct glass *g)
     kfree(g->geo);
     g->geo = NULL;
     canvas_free(&g->out);
+#ifdef __x86_64__
+    lg_free(g->lg);
+    g->lg = NULL;
+#endif
 }
 
 void glass_invalidate(struct glass *g)
@@ -573,8 +578,283 @@ static void render_rows(void *ctx, int from, int to)
     }
 }
 
+#ifdef __x86_64__
+/* ---- Liquid Glass (lglass.h): the kit's shader, pixel by pixel from the tables lg_build made ---- */
+
+static inline int lg_mix(int a, int b, int t) /* t: LG_ONE */
+{
+    return a + ((b - a) * t >> 12);
+}
+
+static inline int lg_sat(int v)
+{
+    return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
+struct lg_job {
+    struct glass *g;
+    const struct glass_look *look;
+    const struct lg_params *p;
+    struct rect f;
+    uint32_t *dst;
+    int stride, radius, cx16, cy16;
+    const struct geo *geo;
+    bool sharp;
+};
+
+static void lg_rows(void *ctx, int from, int to)
+{
+    const struct lg_job *j = ctx;
+    const struct lg_params *p = j->p;
+    const struct glass_look *look = j->look;
+    struct glass *g = j->g;
+    struct rect f = j->f;
+    int n = p->n, mode = p->in.mode;
+    int cr = (int)(p->in.color >> 16 & 0xff), cg = (int)(p->in.color >> 8 & 0xff),
+        cb = (int)(p->in.color & 0xff);
+    int sr = (int)(p->in.surface >> 16 & 0xff), sg = (int)(p->in.surface >> 8 & 0xff),
+        sb = (int)(p->in.surface & 0xff);
+    int lr = (int)(p->line_color >> 16 & 0xff), lgc = (int)(p->line_color >> 8 & 0xff),
+        lb = (int)(p->line_color & 0xff);
+    int glow_r2 = MAX(look->lg_glow_r, 1) * MAX(look->lg_glow_r, 1);
+    int light_size = CLAMP(f.h * 9 / 10, 36, 180);
+    for (int y = f.y + from; y < f.y + to; y++) {
+        uint32_t *row = j->dst + (y - f.y) * j->stride - f.x;
+        int top_row = p->top[y - f.y], fall = p->fall[y - f.y];
+        for (int x = f.x; x < f.x + f.w; x++) {
+            const struct geo *e = &j->geo[(y - f.y) * f.w + (x - f.x)];
+            int d = e->d, nx = e->nx * 2, ny = e->ny * 2;
+            if (d <= -16) {
+                row[x] = 0;
+                continue;
+            }
+            int cov = d >= 16 ? 256 : (d + 16) * 8;
+            int i = CLAMP(d, 0, n - 1);
+            int r, gg, b;
+            if (mode == LG_TINTED) {
+                int t = LG_ONE - (p->edge[i] / 5);
+                r = lg_mix(sr, cr, t);
+                gg = lg_mix(sg, cg, t);
+                b = lg_mix(sb, cb, t);
+            } else {
+                int bend = p->bend[i], dx, dy;
+                if (p->radial_reach) { /* the card: towards the middle */
+                    int vx = j->cx16 - (x * 16 + 8), vy = j->cy16 - (y * 16 + 8);
+                    int len = (int)isqrt32((uint32_t)(vx * vx + vy * vy));
+                    dx = len ? (int)((int64_t)vx * bend / len) : 0;
+                    dy = len ? (int)((int64_t)vy * bend / len) : 0;
+                } else {
+                    dx = -nx * bend >> 8;
+                    dy = -ny * bend >> 8;
+                }
+                int sx = x * 256 + 128, sy = y * 256 + 128;
+                uint32_t pix;
+                if (p->split && bend) {
+                    int ex = dx * p->split >> 12, ey = dy * p->split >> 12;
+                    uint32_t pr = sample(g, sx + dx + ex, sy + dy + ey), pg = sample(g, sx + dx, sy + dy),
+                             pb = sample(g, sx + dx - ex, sy + dy - ey);
+                    pix = (pr & 0xff0000u) | (pg & 0xff00u) | (pb & 0xffu);
+                } else {
+                    pix = j->sharp ? sample(g, sx + dx, sy + dy) : 0;
+                }
+                if (p->frost_mix) {
+                    uint32_t fr = sample_from(&g->small, g->src, g->scale, sx + dx, sy + dy);
+                    pix = j->sharp && p->frost_mix < LG_ONE
+                              ? color_mix(pix | 0xff000000u, fr, p->frost_mix * 255 / LG_ONE)
+                              : fr;
+                }
+                r = (int)(pix >> 16 & 0xff);
+                gg = (int)(pix >> 8 & 0xff);
+                b = (int)(pix & 0xff);
+                if (p->sat != LG_ONE) { /* vibrancy: what shows through, more saturated */
+                    int l = (r * 871 + gg * 2929 + b * 296) >> 12;
+                    r = lg_sat(l + ((r - l) * p->sat >> 12));
+                    gg = lg_sat(l + ((gg - l) * p->sat >> 12));
+                    b = lg_sat(l + ((b - l) * p->sat >> 12));
+                }
+            }
+            /* top reflection */
+            int top = (top_row * p->topx[x - f.x] >> 12) + p->top_base;
+            if (top) {
+                int k = lg_dim[CLAMP(LG_ONE - top, 0, LG_ONE)],
+                    kb = lg_dim[CLAMP(LG_ONE - (top * 72 / 100), 0, LG_ONE)];
+                r = r * k >> 12;
+                gg = gg * k >> 12;
+                b = b * kb >> 12;
+            }
+            /* the frosted resting state: the tint colour over what shows through */
+            if (mode != LG_TINTED && p->frost) {
+                r = lg_mix(r, cr, p->frost);
+                gg = lg_mix(gg, cg, p->frost);
+                b = lg_mix(b, cb, p->frost);
+            }
+            int up = MAX(-ny, 0) * 16, down = MAX(ny, 0) * 16, left = MAX(-nx, 0) * 16,
+                right = MAX(nx, 0) * 16;
+            if (d < n - 1) {
+                /* inner shading: a band just inside the rim, a deeper one on the left, a ring */
+                int m =
+                    LG_ONE - (p->ib[i] * ((up + left * 6 / 10 + right * 3 / 10 + down * 15 / 100) >> 6) >> 6);
+                int k = lg_dim[CLAMP(m, 0, LG_ONE)];
+                m = LG_ONE - (p->db[i] * left >> 12);
+                k = k * lg_dim[CLAMP(m, 0, LG_ONE)] >> 12;
+                m = LG_ONE -
+                    (p->ring[i] * ((right * 9 / 10 + up / 2 + left * 4 / 10 + down * 3 / 10) >> 6) >> 6);
+                k = k * lg_dim[CLAMP(m, 0, LG_ONE)] >> 12;
+                r = r * k >> 12;
+                gg = gg * k >> 12;
+                b = b * k >> 12;
+                /* rim light and fresnel, white where it lands */
+                int studio = ((right * right >> 12) * fall >> 12) * 9 / 10 + (down * down >> 12) / 5 +
+                             (left * left >> 12) * 55 / 100;
+                int add = (p->rim[i] * studio >> 12) + (p->fres[i] * right >> 12);
+                if (add > 0) {
+                    r = lg_sat(r + (add * 255 >> 12));
+                    gg = lg_sat(gg + (add * 255 >> 12));
+                    b = lg_sat(b + (add * 255 >> 12));
+                }
+            }
+            /* the light of a press: brightens the glass near it evenly (GLOW), then white under it (LIGHT) */
+            if (look->lg_glow) {
+                int ox = x - f.x - look->lg_glow_x, oy = y - f.y - look->lg_glow_y;
+                int r2 = (ox * ox + oy * oy) * 256 / glow_r2;
+                if (r2 < 1024) {
+                    int gv = look->lg_glow * lg_glow_tab[r2] / LG_ONE; /* ×1000 */
+                    int idx = MIN(gv / 250, 15);
+                    if (idx > 0) {
+                        int l = MAX((r * 54 + gg * 183 + b * 19) >> 8, 1);
+                        int lift = lg_lift[idx][l];
+                        r = lg_sat(r * lift / l);
+                        gg = lg_sat(gg * lift / l);
+                        b = lg_sat(b * lift / l);
+                    }
+                }
+            }
+            if (look->lg_light) {
+                int ox = x - f.x - look->lg_glow_x, oy = y - f.y - look->lg_glow_y;
+                int dist = (int)isqrt32((uint32_t)(ox * ox + oy * oy));
+                int wv = look->lg_light * MAX(light_size - dist, 0) / light_size * LG_ONE / 1000;
+                if (wv > 0) {
+                    r = lg_mix(r, 255, MIN(wv, LG_ONE));
+                    gg = lg_mix(gg, 255, MIN(wv, LG_ONE));
+                    b = lg_mix(b, 255, MIN(wv, LG_ONE));
+                }
+            }
+            if (d < n - 1) {
+                /* caustic: warm light gathering inside the bottom edge */
+                int c = p->caus[i] * down >> 12;
+                if (c > 0) {
+                    r = lg_sat(r + (c * 255 >> 12));
+                    gg = lg_sat(gg + (c * 235 >> 12));
+                    b = lg_sat(b + (c * 219 >> 12));
+                }
+                if (p->line_alpha) {
+                    int t = p->line[i] * p->line_alpha >> 12;
+                    r = lg_mix(r, lr, t);
+                    gg = lg_mix(gg, lgc, t);
+                    b = lg_mix(b, lb, t);
+                }
+            }
+            row[x] = (uint32_t)(cov >= 256 ? 255 : cov * 255 / 256) << 24 | (uint32_t)r << 16 |
+                     (uint32_t)gg << 8 | (uint32_t)b;
+        }
+    }
+}
+
+static uint32_t average(const struct canvas *cv)
+{
+    unsigned r = 0, gg = 0, b = 0, n = 0;
+    for (int i = 0; i < cv->w * cv->h; i += 7, n++) {
+        uint32_t p = cv->px[i];
+        r += p >> 16 & 0xff;
+        gg += p >> 8 & 0xff;
+        b += p & 0xff;
+    }
+    n = MAX(n, 1u);
+    return (r / n) << 16 | (gg / n) << 8 | (b / n);
+}
+
+/* what the look and the settings make of the kit's glass */
+static void lg_input(const struct glass *g, const struct glass_look *look, struct rect f, int radius,
+                     struct lg_in *in)
+{
+    memset(in, 0, sizeof(*in));
+    in->mode = look->lg;
+    in->dark = style.dark;
+    in->w = (int16_t)f.w;
+    in->h = (int16_t)f.h;
+    in->radius = (int16_t)radius;
+    in->press = look->lg_press;
+    int k = glass_preview ? glass_preview->strength : gui_glass_strength(); /* 70: the kit's own */
+    int e = glass_preview ? glass_preview->edge : gui_glass_edge();         /* 50: the kit's own */
+    int fr = glass_preview ? glass_preview->frost : gui_glass_frost();      /* 50: the kit's own */
+    in->refraction = (int16_t)(k * 1000 / 70);
+    in->light = (int16_t)(1000 * e / 50);
+    in->dispersion = 1000;
+    in->saturation = 1000;
+    in->viewport = (int16_t)wm_compose_screen().w;
+    bool dark = style.dark;
+    int frost = look->lg == LG_CARD ? (dark ? 620 : 850) : 600;
+    uint32_t color = look->lg == LG_CARD && dark ? RGB(40, 40, 40) : dark ? 0 : 0xffffff;
+    switch (glass_preview ? glass_preview->effect : gui_glass_effect()) {
+    case GLASS_FX_CLEAR:
+        frost = frost * 45 / 100;
+        break;
+    case GLASS_FX_TINTED:
+        color = color_mix(color | 0xff000000u, style.accent | 0xff000000u, dark ? 80 : 64) & 0xffffff;
+        break;
+    case GLASS_FX_SMOKY:
+        color = dark ? RGB(8, 8, 10) : RGB(150, 150, 158);
+        frost = MIN(1000, frost + 100);
+        break;
+    case GLASS_FX_PRISM:
+        in->dispersion = 3000;
+        in->refraction = (int16_t)(in->refraction * 3 / 2);
+        break;
+    default:
+        break;
+    }
+    in->frost = (int16_t)CLAMP(frost * (fr + 50) / 100, 0, 1000);
+    in->color = look->lg_color ? look->lg_color & 0xffffff : color;
+    in->surface = g->small.px ? average(&g->small) : (dark ? RGB(30, 30, 30) : RGB(240, 240, 240));
+    if (look->lg == LG_TINTED)
+        in->color = look->lg_color & 0xffffff;
+}
+
+static bool lg_render(struct glass *g, const struct glass_look *look, struct rect f, uint32_t *dst,
+                      int stride)
+{
+    int radius = MIN(look->radius, MIN(f.w, f.h) / 2);
+    const struct geo *geo = geometry(g, f, radius);
+    if (!geo)
+        return false;
+    struct lg_in in;
+    lg_input(g, look, f, radius, &in);
+    g->lg = lg_build(&in, g->lg);
+    if (!g->lg || memcmp(&g->lg->in, &in, sizeof(in)))
+        return false;
+    struct lg_job j = {g,
+                       look,
+                       g->lg,
+                       f,
+                       dst,
+                       stride,
+                       radius,
+                       (f.x * 2 + f.w) * 8,
+                       (f.y * 2 + f.h) * 8,
+                       geo,
+                       g->sharp.px != NULL};
+    hal_parallel(lg_rows, &j, f.h, MAX(2, 8192 / MAX(f.w, 1)));
+    return true;
+}
+
+#endif
+
 static void render(struct glass *g, const struct glass_look *look, struct rect f, uint32_t *dst, int stride)
 {
+#ifdef __x86_64__
+    if (look->lg && !look->shape && lg_render(g, look, f, dst, stride))
+        return;
+#endif
     int radius = MIN(look->radius, MIN(f.w, f.h) / 2);
     unsigned tint_a = look->tint >> 24, sat = (unsigned)look->saturation;
     bool sdf = look->shape && look->shape_sdf && look->liquid;
@@ -939,6 +1219,28 @@ void glass_look_for(struct glass_look *look, enum glass_kind kind, int radius)
     apply_strength(look);
     if (kind != GLASS_WINDOW && kind != GLASS_OVERLAY && !look->solid)
         apply_effect(look, kind);
+#ifdef __x86_64__
+    /* Liquid Glass: the kit's own glass for each (lglass.h); the settings act on it in lg_input */
+    if (look->liquid && !look->solid) {
+        look->lg = kind == GLASS_MENU                            ? LG_SURFACE
+                   : kind == GLASS_PANEL                         ? LG_CARD
+                   : kind == GLASS_DOCK || kind == GLASS_CONTROL ? LG_CLEAR
+                                                                 : LG_OFF;
+        if (look->lg == LG_SURFACE) { /* a 10.25 px frost */
+            look->scale = 4;
+            look->blur = 3;
+        } else if (look->lg == LG_CARD) { /* a 3 px frost */
+            look->scale = 2;
+            look->blur = 2;
+        }
+        if (look->lg) {
+            look->outline = 0;
+            look->rim = 0;
+            look->edge_line = false;
+            look->pointer_light = 0;
+        }
+    }
+#endif
 }
 
 /* ---- the same glass on controls: buttons, switches, sliders, lists ---- */
@@ -1042,12 +1344,39 @@ void glass_canvas(struct canvas *c, struct rect r, const struct glass_look *look
 /* A control made of the system's glass: the look of the widgets and panels for the chosen glass level and effect
    (and its frost and edge settings), its lens bending what the window drew under it. tint, when not 0, colours the
    glass (the accent of a primary button or a switch that is on); lift brightens (hovered) or darkens (pressed). */
+#ifdef __x86_64__
 void glass_control(struct canvas *c, struct rect r, int radius, enum glass_kind kind, uint32_t tint, int lift)
+{
+    struct lg_press st = {lift < 0 ? 1000 : 0, 0, 0, 0, 0};
+    glass_control_lg(c, r, radius, kind, tint, lift, &st);
+}
+
+void glass_control_lg(struct canvas *c, struct rect r, int radius, enum glass_kind kind, uint32_t tint,
+                      int lift, const struct lg_press *st)
+#else
+void glass_control(struct canvas *c, struct rect r, int radius, enum glass_kind kind, uint32_t tint, int lift)
+#endif
 {
     if (r.w < 4 || r.h < 4 || rect_empty(rect_intersect(r, c->clip)))
         return;
     struct glass_look look;
     glass_look_for(&look, kind, radius);
+#ifdef __x86_64__
+    if (look.lg) {
+        if (tint) {
+            look.lg = LG_TINTED;
+            look.lg_color = tint | 0xff000000u;
+        }
+        look.lg_press = (int16_t)st->press;
+        look.lg_glow = (int16_t)st->glow;
+        look.lg_glow_x = (int16_t)st->gx;
+        look.lg_glow_y = (int16_t)st->gy;
+        look.lg_glow_r = (int16_t)MAX(r.h * 165 / 200, 4); /* GLOW.reach: 1.65 × the half height */
+        look.lg_light = (int16_t)st->light;
+        lift = 0;
+        tint = 0;
+    }
+#endif
     look.pointer_light = 0; /* the pointer is in screen places; the window's canvas is not */
     look.brightness += lift;
     if (tint) {
@@ -1079,4 +1408,9 @@ void glass_control(struct canvas *c, struct rect r, int radius, enum glass_kind 
         return;
     }
     glass_draw_alpha(c, g, &look, 255);
+#ifdef __x86_64__
+    /* no shadow sets a clear button apart from a pale page, so a hairline does */
+    if (look.lg == LG_CLEAR)
+        gfx_round_frame(c, r, radius, style.dark ? ALPHA(0xffffffu, 40) : ALPHA(0, 30));
+#endif
 }

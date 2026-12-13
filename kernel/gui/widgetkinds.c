@@ -550,15 +550,6 @@ static void big_time(struct canvas *c, const struct widget *w, struct rect box, 
     int dw = tw * scale / 1024, dh = th * scale / 1024;
     int x = align == ALIGN_LEFT ? box.x : align == ALIGN_RIGHT ? box.x + box.w - dw : box.x + (box.w - dw) / 2;
     struct rect dst = {x, box.y + (box.h - dh) / 2, dw, dh};
-    if (w->style == ST_CLEAR) {
-        struct canvas shadow;
-        if (canvas_alloc(&shadow, tw, th)) {
-            memset(shadow.px, 0, (size_t)tw * (size_t)th * 4);
-            gfx_text(&shadow, 2, 0, f, text, ALPHA(0, style.dark ? 150 : 80));
-            gfx_scale_smooth(c, (struct rect){dst.x + 1, dst.y + 3, dst.w, dst.h}, &shadow, 255);
-            canvas_free(&shadow);
-        }
-    }
     gfx_scale_smooth(c, dst, &tmp, 255);
     canvas_free(&tmp);
 }

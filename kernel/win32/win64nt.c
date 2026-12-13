@@ -1,3 +1,4 @@
+#include <synth/ntk.h>
 #include <synth/string.h>
 
 #include "win64.h"
@@ -123,6 +124,23 @@ static uint64_t h_device_io(uint64_t *a, const uint64_t *f, void *t)
     if (is_afd(a[0]) && (uint32_t)a[5] == 0x12024u) /* IOCTL_AFD_POLL */
         return w32_afd_poll((HANDLE)(uintptr_t)(uint32_t)a[0], a[4], a[3], a[6], (uint32_t)a[7], a[8],
                             (uint32_t)a[9]);
+    struct w32_object *o = w32_handle_get((HANDLE)(uintptr_t)(uint32_t)a[0]);
+    if (o && o->type == WH_KDEV) {
+        ntk_caller(w32_current_pid(), w32_thread_id(), false);
+        uint32_t got = 0;
+        int st = ntk_ioctl((int)o->value, (uint32_t)a[5], a[6], (uint32_t)a[7], a[8], (uint32_t)a[9], &got);
+        if (a[4]) {
+            uint64_t v[2] = {(uint64_t)(uint32_t)st, got};
+            memcpy(P(a[4]), v, 16);
+        }
+        if (a[1]) {
+            BOOL(WINAPI * set)
+            (HANDLE) = (BOOL(WINAPI *)(HANDLE))w32_builtin_lookup("kernel32.dll", "SetEvent");
+            if (set)
+                set((HANDLE)(uintptr_t)(uint32_t)a[1]);
+        }
+        return (uint32_t)st;
+    }
     return 0xc0000010u; /* STATUS_INVALID_DEVICE_REQUEST */
 }
 
@@ -269,6 +287,22 @@ static uint64_t h_ldr_module(uint64_t *a, const uint64_t *f, void *t)
     return w64_sx(r);
 }
 
+/* NtLoadDriver / NtUnloadDriver(UNICODE_STRING *): the 32-bit entry with the string in 32-bit layout */
+static uint64_t h_load_driver(uint64_t *a, const uint64_t *f, void *t)
+{
+    struct {
+        uint16_t length, max;
+        uint32_t buffer;
+    } us = {0, 0, 0};
+    if (a[0]) {
+        const uint8_t *s = P(a[0]);
+        us.length = (uint16_t)(s[0] | s[1] << 8);
+        us.max = (uint16_t)(s[2] | s[3] << 8);
+        us.buffer = U(P(rd64(s + 8)));
+    }
+    return w64_sx((uint32_t)T32(t, a[0] ? U(&us) : 0));
+}
+
 /* LdrGetProcedureAddress(module, ANSI_STRING *name, ordinal, void **out): the 64-bit entry, as GetProcAddress */
 static uint64_t h_ldr_proc(uint64_t *a, const uint64_t *f, void *t)
 {
@@ -327,6 +361,10 @@ static const struct w64_export nt_exports[] = {
     W64_FN("ZwCancelIoFileEx", h_cancel_io),
     W64_FN("ZwCreateNamedPipeFile", h_create_pipe),
     W64_FN("LdrLoadDll", h_ldr_module),
+    W64_FN("NtLoadDriver", h_load_driver),
+    W64_FN("ZwLoadDriver", h_load_driver),
+    W64_FN("NtUnloadDriver", h_load_driver),
+    W64_FN("ZwUnloadDriver", h_load_driver),
     W64_FN("LdrGetDllHandle", h_ldr_module),
     W64_FN("LdrGetProcedureAddress", h_ldr_proc),
     W64_OUT("NtDuplicateObject", 1u << 3),

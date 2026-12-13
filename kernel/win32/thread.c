@@ -8,6 +8,7 @@
 #include <synth/input.h>
 #include <synth/log.h>
 #include <synth/net.h>
+#include <synth/ntk.h>
 #include <synth/shell.h>
 #include <synth/string.h>
 #include <synth/vmm.h>
@@ -183,6 +184,9 @@ void w32_idle(int ms)
     if (input_poll() || ms <= 0)
         return;
     hal_sleep_ms((uint32_t)ms);
+#ifdef __x86_64__
+    ntk_service();
+#endif
 }
 
 static struct w32_thread *pick(struct w32_thread *cur, bool active_only)
@@ -546,6 +550,9 @@ void w32_block(void)
         net_poll();
     }
     w32_io_poll();
+#ifdef __x86_64__
+    ntk_service();
+#endif
     if (input_info_take())
         w32_dump_status();
     stats.blocks++;
@@ -1019,6 +1026,9 @@ void w32_sleep(uint32_t ms)
             w32_block();
         else
             hal_sleep_ms((uint32_t)MIN(end - hal_ticks_ms(), (uint64_t)10));
+#ifdef __x86_64__
+        ntk_service();
+#endif
         if (sh_interrupted())
             w32_exit(STATUS_CONTROL_C_EXIT);
     }

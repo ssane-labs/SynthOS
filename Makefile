@@ -452,6 +452,21 @@ endif
 
 $(BUILD)/rootfs/apps/dll64.exe: $(BUILD)/rootfs/apps/tls64.dll
 
+$(BUILD)/rootfs/apps/kdrv64.exe: $(BUILD)/rootfs/apps/synthtst.sys
+
+# a Windows kernel driver for the driver host (kernel/ntk)
+$(BUILD)/rootfs/apps/synthtst.sys: programs/win64/drv/synthtst.c
+	@mkdir -p $(@D)
+ifneq ($(W64CC),)
+	@echo "  W64CC   $< (driver)"
+	@$(W64CC) -I/usr/share/mingw-w64/include/ddk -O2 -s -nostdlib -shared -Wl,--subsystem,native \
+		-Wl,--entry,DriverEntry -o $@ $< -lntoskrnl -lhal
+	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
+else
+	@echo "  COPY    programs/win64/prebuilt/$(@F)"
+	@cp programs/win64/prebuilt/$(@F) $@
+endif
+
 $(BUILD)/rootfs/apps/tls64.dll: programs/win64/dll/tls64.c
 	@mkdir -p $(@D)
 ifneq ($(W64CC),)

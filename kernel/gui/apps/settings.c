@@ -1705,6 +1705,98 @@ static void display_choice(struct page *p, const char *label, const char *key, i
                    keep_pick, 20, 0);
 }
 
+#ifdef __x86_64__
+/* Arrangement: a display other than the main one is dragged by its picture and, let go, sits against the
+   nearest edge of another (setting displaypos), as in Windows */
+static int drag_screen = -1, drag_x, drag_y, grab_x, grab_y;
+
+static bool touching_free(struct rect at, const struct rect *rects, int n, int self)
+{
+    for (int k = 0; k < n; k++)
+        if (k != self && !rect_empty(rect_intersect(at, rects[k])))
+            return false;
+    return true;
+}
+
+static void arrange_drop(int n, int self, int want_x, int want_y)
+{
+    struct rect rects[MAX_SCREENS];
+    struct rect main = wm_screen_rect(0);
+    for (int i = 0; i < n && i < MAX_SCREENS; i++) {
+        rects[i] = wm_screen_rect(i);
+        rects[i].x -= main.x, rects[i].y -= main.y;
+    }
+    int w = rects[self].w, h = rects[self].h, best = -1;
+    long best_d = 0;
+    struct rect pick = rects[self];
+    for (int k = 0; k < n; k++) {
+        if (k == self)
+            continue;
+        struct rect o = rects[k];
+        int ys = CLAMP(want_y, o.y - h + 48, o.y + o.h - 48),
+            xs = CLAMP(want_x, o.x - w + 48, o.x + o.w - 48);
+        struct rect c[4] = {
+            {o.x + o.w, ys, w, h}, {o.x - w, ys, w, h}, {xs, o.y - h, w, h}, {xs, o.y + o.h, w, h}};
+        for (int j = 0; j < 4; j++) {
+            for (int snap = 0; snap < 2; snap++) { /* edges in line when near */
+                struct rect t = c[j];
+                if (snap && j < 2 && ABS(t.y - o.y) < 80)
+                    t.y = o.y;
+                if (snap && j >= 2 && ABS(t.x - o.x) < 80)
+                    t.x = o.x;
+                if (!touching_free(t, rects, n, self))
+                    continue;
+                long dx = t.x - want_x, dy = t.y - want_y, d = dx * dx + dy * dy - (snap ? 2000 : 0);
+                if (best < 0 || d < best_d)
+                    best = k, best_d = d, pick = t;
+            }
+        }
+    }
+    if (best < 0)
+        return;
+    rects[self] = pick;
+    char list[160] = "", one[32];
+    for (int i = 1; i < n; i++) {
+        ksnprintf(one, sizeof(one), "%s%d:%d:%d", list[0] ? "," : "", gui_display_hal(i) + 1, rects[i].x,
+                  rects[i].y);
+        str_append(list, one, sizeof(list));
+    }
+    gui_setting("displaypos", list);
+}
+
+static void arrange_drag(struct page *p, int n, struct rect bounds, int scale, int ox, int oy)
+{
+    struct gui_event *e = p->ui->e;
+    if (!e || n < 2)
+        return;
+    if (e->type == EV_MOUSE_DOWN && drag_screen < 0)
+        for (int i = 1; i < n; i++) {
+            struct rect a = wm_screen_rect(i);
+            struct rect r = {ox + (a.x - bounds.x) / scale + 2, oy + (a.y - bounds.y) / scale + 2,
+                             a.w / scale - 4, a.h / scale - 4};
+            if (rect_contains(r, e->x, e->y)) {
+                drag_screen = i, drag_x = r.x, drag_y = r.y, grab_x = e->x - r.x, grab_y = e->y - r.y;
+                e->handled = true;
+            }
+        }
+    else if (e->type == EV_MOUSE_MOVE && drag_screen >= 0) {
+        drag_x = e->x - grab_x, drag_y = e->y - grab_y;
+        if (p->ui->win)
+            wm_invalidate(p->ui->win);
+    } else if (e->type == EV_MOUSE_UP && drag_screen >= 0) {
+        int self = drag_screen;
+        drag_screen = -1;
+        if (self < n) {
+            struct rect main = wm_screen_rect(0);
+            arrange_drop(n, self, (drag_x - 2 - ox) * scale + bounds.x - main.x,
+                         (drag_y - 2 - oy) * scale + bounds.y - main.y);
+        }
+        if (p->ui->win)
+            wm_invalidate(p->ui->win);
+    }
+}
+#endif
+
 static void pane_displays(struct page *p)
 {
     int n = wm_screen_count();
@@ -1725,16 +1817,23 @@ static void pane_displays(struct page *p)
     end(p, NULL);
     section(p, NULL);
     struct rect g = custom(p, 176, "Arrangement");
-    if (!p->measure && p->ui->c) {
+    if (!p->measure) {
         struct rect bounds = wm_screen_rect(0);
         for (int i = 1; i < n; i++)
             bounds = rect_union(bounds, wm_screen_rect(i));
         int scale = MAX(1, MAX(bounds.w / (g.w - 80) + 1, bounds.h / 120 + 1));
         int ox = g.x + (g.w - bounds.w / scale) / 2, oy = g.y + 16 + (120 - bounds.h / scale) / 2;
-        for (int i = 0; i < n; i++) {
+#ifdef __x86_64__
+        arrange_drag(p, n, bounds, scale, ox, oy);
+#endif
+        for (int i = 0; i < n && p->ui->c; i++) {
             struct rect a = wm_screen_rect(i);
             struct rect r = {ox + (a.x - bounds.x) / scale + 2, oy + (a.y - bounds.y) / scale + 2, a.w / scale - 4,
                              a.h / scale - 4};
+#ifdef __x86_64__
+            if (i == drag_screen)
+                r.x = drag_x, r.y = drag_y;
+#endif
             const struct canvas *wp = desktop_wallpaper(i);
             struct canvas shot;
             if (wp && canvas_alloc(&shot, MAX(r.w, 1), MAX(r.h, 1))) {
@@ -1750,21 +1849,25 @@ static void pane_displays(struct page *p)
             ksnprintf(label, sizeof(label), "%d", i + 1);
             gfx_text_box(p->ui->c, r, &font_title, label, RGB(255, 255, 255), ALIGN_CENTER);
         }
-        gfx_text_box(p->ui->c, (struct rect){g.x, g.y + 148, g.w, 18}, &font_small,
-                     n > 1                                             ? "Display 1 is the main display with the Dock"
-                     : !strcmp(hal_screen_name(0), "UEFI framebuffer") ? "The firmware lights only this monitor"
-                                                                         : "One display in use", style.secondary,
-                     ALIGN_CENTER);
+        if (p->ui->c)
+            gfx_text_box(p->ui->c, (struct rect){g.x, g.y + 148, g.w, 18}, &font_small,
+                         n > 1 ? "Drag the displays to arrange them; display 1 has the Dock"
+                         : !strcmp(hal_screen_name(0), "UEFI framebuffer")
+                             ? "The firmware lights only this monitor"
+                             : "One display in use",
+                         style.secondary, ALIGN_CENTER);
     }
     if (hal_screen_count() > 1) {
         static const char *const labels[] = {"Right", "Left", "Above", "Below", "Off"};
         static const char *const values[] = {"right", "left", "above", "below", "off"};
-        kept_choice(p, "Second display", NULL, "arrange", labels, values, 5, 320);
+        kept_choice(p, hal_screen_count() > 2 ? "Other displays" : "Second display", NULL, "arrange", labels,
+                    values, 5, 320);
 #ifdef __x86_64__
-        static const char *const mains[] = {"Display 1", "Display 2", "Display 3", "Display 4"};
-        static const char *const main_values[] = {"1", "2", "3", "4"};
+        static const char *const mains[] = {"Display 1", "Display 2", "Display 3", "Display 4",
+                                            "Display 5", "Display 6", "Display 7", "Display 8"};
+        static const char *const main_values[] = {"1", "2", "3", "4", "5", "6", "7", "8"};
         kept_choice(p, "Main display", "Dock and menu bar", "maindisplay", mains, main_values,
-                    MIN(hal_screen_count(), 4), 320);
+                    MIN(hal_screen_count(), 8), 320);
 #endif
     }
 #ifdef __x86_64__

@@ -9,6 +9,7 @@
 #include <synth/arch_win32.h>
 #include <synth/fmt.h>
 #include <synth/log.h>
+#include <synth/ntk.h>
 #include <synth/string.h>
 
 #include "win64.h"
@@ -50,6 +51,7 @@ struct service {
     uint64_t handler,
         context; /* the program's handler, and whether it takes (control, type, data, context) */
     bool handler_ex, win64;
+    bool driver; /* a kernel driver running in the driver host */
 };
 
 static struct service services[MAX_SERVICES];
@@ -445,6 +447,114 @@ static void expand_path(const char *in, char *out, size_t cap)
     out[MIN(n, cap - 1)] = 0;
 }
 
+/* ImagePath of a driver: \\??\\C:\\..., \\SystemRoot\\..., System32\\drivers\\x.sys or %SystemRoot%\\... */
+static bool driver_path(const char *raw, char *path, size_t cap)
+{
+    char full[300];
+    if (!str_ncasecmp(raw, "\\??\\", 4))
+        raw += 4;
+    if (!str_ncasecmp(raw, "\\SystemRoot\\", 12))
+        ksnprintf(full, sizeof(full), "C:\\Windows\\%s", raw + 12);
+    else if (raw[0] && raw[1] == ':')
+        expand_path(raw, full, sizeof(full));
+    else if (raw[0] == '%')
+        expand_path(raw, full, sizeof(full));
+    else
+        ksnprintf(full, sizeof(full), "C:\\Windows\\%s", raw[0] == '\\' ? raw + 1 : raw);
+    return w32_path(full, path, cap) == 0;
+}
+
+#ifdef __x86_64__
+/* loads the driver of a service: an NTSTATUS */
+static int load_driver(struct service *s)
+{
+    char key[128], raw[260], path[300];
+    key_of(s->name, key, sizeof(key));
+    if (!w32_reg_read(key, "ImagePath", raw, sizeof(raw)))
+        ksnprintf(raw, sizeof(raw), "System32\\drivers\\%s.sys", s->name);
+    if (!driver_path(raw, path, sizeof(path)))
+        return (int)0xc000003au; /* STATUS_OBJECT_PATH_NOT_FOUND */
+    int st = ntk_load(s->name, path);
+    if (st < 0) {
+        klog("services: driver %s (%s) did not start: %x", s->name, path, (unsigned)st);
+        return st;
+    }
+    s->driver = true;
+    s->pid = 0;
+    s->status[0] = config_dword(s->name, "Type", 1);
+    s->status[1] = RUNNING;
+    s->status[2] = 1; /* SERVICE_ACCEPT_STOP */
+    s->status[3] = 0;
+    s->dispatched = true;
+    klog("services: started driver %s", s->name);
+    return 0;
+}
+
+static int unload_driver(struct service *s)
+{
+    int st = ntk_unload(s->name);
+    if (st < 0)
+        return st;
+    s->driver = false;
+    s->dispatched = false;
+    s->status[1] = STOPPED;
+    s->status[2] = 0;
+    return 0;
+}
+
+/* NtLoadDriver / NtUnloadDriver: \Registry\Machine\System\CurrentControlSet\Services\Name */
+uint32_t w32_nt_load_driver(const char *registry_path, bool load)
+{
+    const char *name = registry_path ? strrchr(registry_path, '\\') : NULL;
+    name = name ? name + 1 : registry_path;
+    struct service *s = name && *name ? find(name, true) : NULL;
+    if (!s)
+        return 0xc0000034u; /* STATUS_OBJECT_NAME_NOT_FOUND */
+    if (load) {
+        if (s->status[1] != STOPPED)
+            return 0xc000010eu; /* STATUS_IMAGE_ALREADY_LOADED */
+        return (uint32_t)load_driver(s);
+    }
+    if (!s->driver || s->status[1] != RUNNING)
+        return 0xc00000e5u; /* STATUS_INTERNAL_ERROR, as an unload of a driver not loaded */
+    return (uint32_t)unload_driver(s);
+}
+#endif
+
+static bool start_driver(struct service *s)
+{
+#ifdef __x86_64__
+    int st = load_driver(s);
+    if (st < 0) {
+        switch ((uint32_t)st) {
+        case 0xc00000bbu: /* not supported: a WDF or display miniport driver */
+            w32_set_error(ERR_NOT_SUPPORTED);
+            break;
+        case 0xc0000034u:
+        case 0xc000003au: /* also the path ImagePath names */
+        case 0xc000000fu:
+            w32_set_error(ERROR_FILE_NOT_FOUND);
+            break;
+        case 0xc000007bu: /* bad image format */
+            w32_set_error(193);
+            break;
+        case 0xc0000428u: /* invalid image hash: unsigned */
+            w32_set_error(577);
+            break;
+        default:
+            w32_set_error(w32_kdev_error(st));
+        }
+        return false;
+    }
+    return true;
+#else
+    UNUSED(s);
+    UNUSED(driver_path);
+    w32_set_error(ERR_NOT_SUPPORTED);
+    return false;
+#endif
+}
+
 static bool start_service(struct service *s)
 {
     if (s->status[1] != STOPPED) {
@@ -459,10 +569,8 @@ static bool start_service(struct service *s)
         w32_set_error(ERR_SERVICE_DISABLED);
         return false;
     }
-    if (config_dword(s->name, "Type", 0x10) & 0x0b) { /* kernel and file-system drivers */
-        w32_set_error(ERR_NOT_SUPPORTED);
-        return false;
-    }
+    if (config_dword(s->name, "Type", 0x10) & 0x0b) /* kernel and file-system drivers */
+        return start_driver(s);
     char key[128], raw[260], path[300];
     key_of(s->name, key, sizeof(key));
     if (!w32_reg_read(key, "ImagePath", raw, sizeof(raw))) {
@@ -514,6 +622,23 @@ static BOOL WINAPI ControlService(HANDLE h, DWORD control, uint32_t *status)
     struct service *s = service_of(h);
     if (!s)
         return FALSE;
+#ifdef __x86_64__
+    if (s->driver && s->status[1] == RUNNING && control == 1) {
+        int st = unload_driver(s);
+        if (st < 0) {
+            w32_set_error(st == (int)0xc0000010u ? 1052 : w32_kdev_error(st)); /* 1052: control not valid */
+            return FALSE;
+        }
+        if (status)
+            put_status(s, status, false);
+        return TRUE;
+    }
+    if (s->driver && s->status[1] == RUNNING && control == 4) {
+        if (status)
+            put_status(s, status, false);
+        return TRUE;
+    }
+#endif
     if (s->status[1] == STOPPED || !s->dispatched) {
         if (status)
             put_status(s, status, false);

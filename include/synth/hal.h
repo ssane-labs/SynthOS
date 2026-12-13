@@ -224,6 +224,10 @@ void hal_delay_ms(uint32_t ms);
 /* runs fn; a CPU fault in it returns the vector, an app stuck in its own code for seconds returns HAL_GUARD_HUNG */
 #define HAL_GUARD_HUNG 256
 int hal_guard(void (*fn)(void *ctx), void *ctx);
+#ifdef __x86_64__
+extern bool (*guard_hang_ask)(
+    void); /* "not responding": true closes the stuck app, false waits (the desktop sets it) */
+#endif
 int hal_cpu_count(void);
 /* runs fn over [0, count) split into ranges of at least grain items on every processor; fn must only touch memory
    all address spaces share and call nothing that locks, sleeps or allocates */

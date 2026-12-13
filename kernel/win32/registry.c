@@ -1978,6 +1978,63 @@ bool w32_reg_read(const char *path, const char *name, char *out, size_t cap)
     return true;
 }
 
+/* a value as stored (the driver host's ZwQueryValueKey): its type, and as much data as *size allows; *size
+   becomes the whole size. False when the key or value is absent */
+bool w32_reg_get(const char *path, const char *name, uint32_t *type, void *data, uint32_t *size)
+{
+    const char *rest;
+    HKEY base = root_named(path, &rest);
+    LONG err;
+    struct reg_key *k = base ? open_path(base, rest, false, NULL, &err) : NULL;
+    struct reg_value *v = k ? find_value(k, name ? name : "") : NULL;
+    if (!v)
+        return false;
+    if (type)
+        *type = v->type;
+    if (data)
+        memcpy(data, v->data, MIN(v->size, *size));
+    *size = v->size;
+    return true;
+}
+
+/* whether a key is there; with create, it is made when not */
+bool w32_reg_key(const char *path, bool create)
+{
+    const char *rest;
+    HKEY base = root_named(path, &rest);
+    LONG err;
+    bool made = false;
+    struct reg_key *k = base ? open_path(base, rest, create, &made, &err) : NULL;
+    if (made)
+        w32_registry_flush();
+    return k != NULL;
+}
+
+/* the name of a key's nth subkey (or value), false past the last */
+bool w32_reg_nth(const char *path, bool values, uint32_t n, char *out, size_t cap)
+{
+    const char *rest;
+    HKEY base = root_named(path, &rest);
+    LONG err;
+    struct reg_key *k = base ? open_path(base, rest, false, NULL, &err) : NULL;
+    if (!k)
+        return false;
+    if (values) {
+        for (struct reg_value *v = k->values; v; v = v->next)
+            if (!n--) {
+                ksnprintf(out, cap, "%s", v->name);
+                return true;
+            }
+    } else {
+        for (struct reg_key *c = k->child; c; c = c->next)
+            if (!n--) {
+                ksnprintf(out, cap, "%s", c->name);
+                return true;
+            }
+    }
+    return false;
+}
+
 bool w32_reg_write(const char *path, const char *name, const char *text)
 {
     const char *rest;

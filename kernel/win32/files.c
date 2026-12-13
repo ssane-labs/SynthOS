@@ -3,6 +3,7 @@
 #include <synth/hal.h>
 #include <synth/heap.h>
 #include <synth/log.h>
+#include <synth/ntk.h>
 #include <synth/string.h>
 #include <synth/winpath.h>
 
@@ -90,8 +91,70 @@ DWORD w32_file_access(DWORD access)
     return granted ? granted : 0x100080u;
 }
 
+#ifdef __x86_64__
+/* the Win32 error for an NTSTATUS a kernel driver returned */
+DWORD w32_kdev_error(int status)
+{
+    switch ((uint32_t)status) {
+    case 0xc0000034u: /* object name not found */
+    case 0xc000000fu:
+        return ERROR_FILE_NOT_FOUND;
+    case 0xc0000022u:
+        return 5; /* access denied */
+    case 0xc000000du:
+    case 0xc00000efu:
+        return 87; /* invalid parameter */
+    case 0xc0000023u:
+        return 122; /* buffer too small */
+    case 0x80000005u:
+        return 234; /* more data */
+    case 0xc0000010u:
+    case 0xc0000002u:
+        return 1; /* invalid function */
+    case 0xc00000bbu:
+        return 50; /* not supported */
+    case 0xc0000008u:
+        return ERROR_INVALID_HANDLE;
+    case 0xc000009au:
+        return 1450; /* no system resources */
+    case 0xc0000120u:
+        return 995; /* cancelled */
+    case 0x00000102u:
+        return 1460; /* timeout */
+    default:
+        return 31; /* a device attached to the system is not functioning */
+    }
+}
+
+/* \\.\Name of a device a loaded kernel driver created */
+static HANDLE open_kdev(const char *name)
+{
+    ntk_caller(w32_current_pid(), w32_thread_id(), !w32->win64);
+    int k = ntk_open(name);
+    if (k < 0) {
+        w32_set_error(w32_kdev_error(k));
+        return INVALID_HANDLE_VALUE;
+    }
+    HANDLE h = w32_handle_new(WH_KDEV);
+    struct w32_object *o = w32_handle_get(h);
+    if (!o) {
+        ntk_close(k);
+        w32_set_error(4); /* too many open files */
+        return INVALID_HANDLE_VALUE;
+    }
+    o->value = (uint32_t)k;
+    w32_set_error(0);
+    return h;
+}
+#endif
+
 HANDLE w32_create_file(const char *name, DWORD access, DWORD disposition)
 {
+#ifdef __x86_64__
+    if (name && (name[0] == '\\' || name[0] == '/') && (name[1] == '\\' || name[1] == '/') &&
+        name[2] == '.' && (name[3] == '\\' || name[3] == '/') && ntk_device_exists(name))
+        return open_kdev(name);
+#endif
     if (is_device(name, "CONOUT$") || is_device(name, "CON"))
         return std_dup(access & GENERIC_READ && !(access & GENERIC_WRITE) ? 0 : 1);
     if (is_device(name, "CONIN$"))
@@ -190,8 +253,9 @@ HANDLE w32_create_file(const char *name, DWORD access, DWORD disposition)
 static bool folder_without_backup(const char *name, DWORD flags)
 {
     char path[PATH_MAX_LEN];
-    if ((flags & 0x02000000u) || !name || w32_is_pipe_name(name) || w32_path(name, path, sizeof(path)) != 0 ||
-        !vfs_is_dir(path))
+    if ((flags & 0x02000000u) || !name || w32_is_pipe_name(name) || str_starts(name, "\\\\.\\") ||
+        w32_path(name, path, sizeof(path)) != 0 ||
+        !vfs_is_dir(path)) /* \\.\C: is the volume, not the folder */
         return false;
     w32_set_error(ERROR_ACCESS_DENIED);
     return true;
@@ -297,12 +361,81 @@ static BOOL WINAPI GetProcessIoCounters(HANDLE process, uint64_t *io)
     return TRUE;
 }
 
+#ifdef __x86_64__
+/* driver requests finish before they return, so an OVERLAPPED one is complete at once */
+static BOOL kdev_rw(struct w32_object *o, void *buf, DWORD n, DWORD *done, uint32_t *ov, bool write)
+{
+    uint32_t got = 0;
+    int st = ntk_rw((int)o->value, write, (uint64_t)(uintptr_t)buf, n, &got);
+    if (done)
+        *done = got;
+    if (ov)
+        w32_ov_set(ov, (uint32_t)st, got);
+    if (st < 0) {
+        w32_set_error(w32_kdev_error(st));
+        return FALSE;
+    }
+    if (ov)
+        w32_io_complete(o, ov, (uint32_t)st, got, true);
+    return TRUE;
+}
+
+static BOOL WINAPI DeviceIoControl(HANDLE h, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len,
+                                   DWORD *returned, uint32_t *ov)
+{
+    struct w32_object *o = w32_handle_get(h);
+    if (returned)
+        *returned = 0;
+    if (!o) {
+        w32_set_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (o->type != WH_KDEV) {
+        w32_set_error(50); /* not supported */
+        return FALSE;
+    }
+    ntk_caller(w32_current_pid(), w32_thread_id(), !w32->win64);
+    uint32_t got = 0;
+    int st = ntk_ioctl((int)o->value, code, (uint64_t)(uintptr_t)in, in_len, (uint64_t)(uintptr_t)out,
+                       out_len, &got);
+    if (returned)
+        *returned = got;
+    if (ov)
+        w32_ov_set(ov, (uint32_t)st, got);
+    if (st < 0 && (uint32_t)st != 0x80000005u) {
+        w32_set_error(w32_kdev_error(st));
+        return FALSE;
+    }
+    if (ov)
+        w32_io_complete(o, ov, (uint32_t)st, got, true);
+    if (st < 0) { /* STATUS_BUFFER_OVERFLOW: the data that fits, and an error */
+        w32_set_error(234);
+        return FALSE;
+    }
+    return TRUE;
+}
+#else
+static BOOL WINAPI DeviceIoControl(HANDLE h, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len,
+                                   DWORD *returned, void *ov)
+{
+    UNUSED(h), UNUSED(code), UNUSED(in), UNUSED(in_len), UNUSED(out), UNUSED(out_len), UNUSED(ov);
+    if (returned)
+        *returned = 0;
+    w32_set_error(50);
+    return FALSE;
+}
+#endif
+
 static BOOL WINAPI ReadFile(HANDLE h, void *buf, DWORD n, DWORD *read, void *overlapped)
 {
     uint32_t *ov = overlapped;
     struct w32_object *o = w32_handle_get(h);
     if (read)
         *read = 0;
+#ifdef __x86_64__
+    if (o && o->type == WH_KDEV)
+        return kdev_rw(o, buf, n, read, ov, false);
+#endif
     if (ov && o && o->type == WH_PIPE) {
         int e = w32_pipe_overlapped(h, o, buf, n, read, ov, false);
         if (e)
@@ -337,6 +470,10 @@ static BOOL WINAPI WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written,
     struct w32_object *o = w32_handle_get(h);
     if (written)
         *written = 0;
+#ifdef __x86_64__
+    if (o && o->type == WH_KDEV)
+        return kdev_rw(o, (void *)buf, n, written, ov, true);
+#endif
     if (ov && o && o->type == WH_PIPE) {
         int e = w32_pipe_overlapped(h, o, (void *)buf, n, written, ov, true);
         if (e)
@@ -372,6 +509,21 @@ static struct w32_object *file_object(HANDLE h)
 static DWORD WINAPI SetFilePointer(HANDLE h, LONG distance, LONG *high, DWORD method)
 {
     struct w32_object *o = w32_handle_get(h);
+#ifdef __x86_64__
+    if (o && o->type == WH_KDEV) { /* a disk: positions past 4 GiB through high */
+        int64_t d = high ? (int64_t)((uint64_t)(uint32_t)*high << 32 | (uint32_t)distance) : distance;
+        uint64_t pos = 0;
+        int st = ntk_seek((int)o->value, d, method, &pos);
+        if (st < 0) {
+            w32_set_error(w32_kdev_error(st));
+            return INVALID_SET_FILE_POINTER;
+        }
+        if (high)
+            *high = (LONG)(pos >> 32);
+        w32_set_error(0);
+        return (DWORD)pos;
+    }
+#endif
     if (o && o->type != WH_FILE)
         return 0;
     if (!(o = file_object(h)))
@@ -394,6 +546,20 @@ static DWORD WINAPI SetFilePointer(HANDLE h, LONG distance, LONG *high, DWORD me
 
 static BOOL WINAPI SetFilePointerEx(HANDLE h, LONGLONG distance, LONGLONG *out, DWORD method)
 {
+#ifdef __x86_64__
+    struct w32_object *k = w32_handle_get(h);
+    if (k && k->type == WH_KDEV) {
+        uint64_t pos = 0;
+        int st = ntk_seek((int)k->value, distance, method, &pos);
+        if (st < 0) {
+            w32_set_error(w32_kdev_error(st));
+            return FALSE;
+        }
+        if (out)
+            *out = (LONGLONG)pos;
+        return TRUE;
+    }
+#endif
     struct w32_object *o = file_object(h);
     if (!o)
         return FALSE;
@@ -1642,34 +1808,105 @@ static DWORD WINAPI ExpandEnvironmentStringsW(LPCWSTR in, LPWSTR out, DWORD size
 }
 
 static const struct w32_export kernel32_files[] = {
-    W32_FN(CreateFileA), W32_FN(CreateFileW), W32_FN(CreateFile2), W32_FN(ReadFile), W32_FN(WriteFile),
-    W32_FN(GetProcessIoCounters), W32_FN(SetFilePointer),
-    W32_FN(SetFilePointerEx), W32_FN(GetFileSize), W32_FN(GetFileSizeEx), W32_FN(GetFileType), W32_FN(ReadFileEx), W32_FN(WriteFileEx),
-    W32_FN(SetEndOfFile), W32_FN(FlushFileBuffers), W32_FN(DeleteFileA), W32_FN(DeleteFileW), W32_FN(MoveFileA),
-    W32_FN(MoveFileW), W32_FN(MoveFileExA), W32_FN(MoveFileExW), W32_FN(MoveFileWithProgressW), W32_FN(GetCompressedFileSizeW), W32_FN(CopyFileA), W32_FN(CopyFileW),
-    W32_FN(CopyFileExA), W32_FN(CopyFileExW),
-    W32_FN(CreateDirectoryA), W32_FN(CreateDirectoryW), W32_FN(RemoveDirectoryA), W32_FN(RemoveDirectoryW),
-    W32_FN(GetFileAttributesA), W32_FN(GetFileAttributesW), W32_FN(GetFileAttributesExA),
-    W32_FN(GetFileAttributesExW), W32_FN(SetFileAttributesA), W32_FN(SetFileAttributesW),
-    W32_FN(GetFileInformationByHandle), W32_FN(GetFileTime), W32_FN(SetFileTime), W32_FN(FindFirstFileA),
-    W32_FN(FindFirstFileW), W32_FN(FindFirstFileExA), W32_FN(FindFirstFileExW), W32_FN(FindNextFileA),
-    W32_FN(FindNextFileW), W32_FN(FindClose), W32_FN(FindFirstStreamW), W32_AS("FindNextStreamW", w32_fail2), W32_FN(GetCurrentDirectoryA), W32_FN(GetCurrentDirectoryW),
-    W32_FN(SetCurrentDirectoryA), W32_FN(SetCurrentDirectoryW), W32_FN(GetFullPathNameA),
-    W32_FN(GetFullPathNameW), W32_FN(SearchPathA), W32_FN(SearchPathW), W32_FN(GetTempPathA), W32_FN(GetTempPathW), W32_FN(GetTempPath2W),
+    W32_FN(CreateFileA),
+    W32_FN(CreateFileW),
+    W32_FN(CreateFile2),
+    W32_FN(ReadFile),
+    W32_FN(WriteFile),
+    W32_FN(DeviceIoControl),
+    W32_FN(GetProcessIoCounters),
+    W32_FN(SetFilePointer),
+    W32_FN(SetFilePointerEx),
+    W32_FN(GetFileSize),
+    W32_FN(GetFileSizeEx),
+    W32_FN(GetFileType),
+    W32_FN(ReadFileEx),
+    W32_FN(WriteFileEx),
+    W32_FN(SetEndOfFile),
+    W32_FN(FlushFileBuffers),
+    W32_FN(DeleteFileA),
+    W32_FN(DeleteFileW),
+    W32_FN(MoveFileA),
+    W32_FN(MoveFileW),
+    W32_FN(MoveFileExA),
+    W32_FN(MoveFileExW),
+    W32_FN(MoveFileWithProgressW),
+    W32_FN(GetCompressedFileSizeW),
+    W32_FN(CopyFileA),
+    W32_FN(CopyFileW),
+    W32_FN(CopyFileExA),
+    W32_FN(CopyFileExW),
+    W32_FN(CreateDirectoryA),
+    W32_FN(CreateDirectoryW),
+    W32_FN(RemoveDirectoryA),
+    W32_FN(RemoveDirectoryW),
+    W32_FN(GetFileAttributesA),
+    W32_FN(GetFileAttributesW),
+    W32_FN(GetFileAttributesExA),
+    W32_FN(GetFileAttributesExW),
+    W32_FN(SetFileAttributesA),
+    W32_FN(SetFileAttributesW),
+    W32_FN(GetFileInformationByHandle),
+    W32_FN(GetFileTime),
+    W32_FN(SetFileTime),
+    W32_FN(FindFirstFileA),
+    W32_FN(FindFirstFileW),
+    W32_FN(FindFirstFileExA),
+    W32_FN(FindFirstFileExW),
+    W32_FN(FindNextFileA),
+    W32_FN(FindNextFileW),
+    W32_FN(FindClose),
+    W32_FN(FindFirstStreamW),
+    W32_AS("FindNextStreamW", w32_fail2),
+    W32_FN(GetCurrentDirectoryA),
+    W32_FN(GetCurrentDirectoryW),
+    W32_FN(SetCurrentDirectoryA),
+    W32_FN(SetCurrentDirectoryW),
+    W32_FN(GetFullPathNameA),
+    W32_FN(GetFullPathNameW),
+    W32_FN(SearchPathA),
+    W32_FN(SearchPathW),
+    W32_FN(GetTempPathA),
+    W32_FN(GetTempPathW),
+    W32_FN(GetTempPath2W),
     W32_FN(GetTempFileNameA),
-    W32_FN(GetTempFileNameW), W32_FN(GetWindowsDirectoryA), W32_FN(GetWindowsDirectoryW),
+    W32_FN(GetTempFileNameW),
+    W32_FN(GetWindowsDirectoryA),
+    W32_FN(GetWindowsDirectoryW),
     W32_AS("GetSystemWindowsDirectoryA", GetWindowsDirectoryA),
-    W32_AS("GetSystemWindowsDirectoryW", GetWindowsDirectoryW), W32_FN(GetSystemDirectoryA),
-    W32_FN(GetSystemDirectoryW), W32_FN(GetSystemWow64DirectoryA), W32_FN(GetSystemWow64DirectoryW), W32_FN(GetDriveTypeA), W32_FN(GetDriveTypeW), W32_FN(GetLogicalDrives),
-    W32_FN(GetLogicalDriveStringsA), W32_FN(GetDiskFreeSpaceA), W32_FN(GetDiskFreeSpaceW),
-    W32_FN(GetDiskFreeSpaceExA), W32_FN(GetDiskFreeSpaceExW), W32_FN(GetVolumeInformationA),
-    W32_FN(GetVolumeInformationW), W32_FN(GetVolumeInformationByHandleW), W32_FN(GetShortPathNameA), W32_FN(GetShortPathNameW),
-    W32_AS("GetLongPathNameA", GetShortPathNameA), W32_AS("GetLongPathNameW", GetShortPathNameW),
-    W32_FN(AreFileApisANSI), W32_AS("SetFileApisToOEM", SetFileApisNop), W32_AS("SetFileApisToANSI", SetFileApisNop),
-    W32_FN(GetEnvironmentVariableA), W32_FN(GetEnvironmentVariableW), W32_FN(SetEnvironmentVariableA),
-    W32_FN(SetEnvironmentVariableW), W32_FN(GetEnvironmentStringsA), W32_FN(GetEnvironmentStringsW),
-    W32_AS("GetEnvironmentStrings", GetEnvironmentStringsA), W32_AS("FreeEnvironmentStringsA", FreeEnvironmentStrings),
-    W32_AS("FreeEnvironmentStringsW", FreeEnvironmentStrings), W32_FN(ExpandEnvironmentStringsA),
+    W32_AS("GetSystemWindowsDirectoryW", GetWindowsDirectoryW),
+    W32_FN(GetSystemDirectoryA),
+    W32_FN(GetSystemDirectoryW),
+    W32_FN(GetSystemWow64DirectoryA),
+    W32_FN(GetSystemWow64DirectoryW),
+    W32_FN(GetDriveTypeA),
+    W32_FN(GetDriveTypeW),
+    W32_FN(GetLogicalDrives),
+    W32_FN(GetLogicalDriveStringsA),
+    W32_FN(GetDiskFreeSpaceA),
+    W32_FN(GetDiskFreeSpaceW),
+    W32_FN(GetDiskFreeSpaceExA),
+    W32_FN(GetDiskFreeSpaceExW),
+    W32_FN(GetVolumeInformationA),
+    W32_FN(GetVolumeInformationW),
+    W32_FN(GetVolumeInformationByHandleW),
+    W32_FN(GetShortPathNameA),
+    W32_FN(GetShortPathNameW),
+    W32_AS("GetLongPathNameA", GetShortPathNameA),
+    W32_AS("GetLongPathNameW", GetShortPathNameW),
+    W32_FN(AreFileApisANSI),
+    W32_AS("SetFileApisToOEM", SetFileApisNop),
+    W32_AS("SetFileApisToANSI", SetFileApisNop),
+    W32_FN(GetEnvironmentVariableA),
+    W32_FN(GetEnvironmentVariableW),
+    W32_FN(SetEnvironmentVariableA),
+    W32_FN(SetEnvironmentVariableW),
+    W32_FN(GetEnvironmentStringsA),
+    W32_FN(GetEnvironmentStringsW),
+    W32_AS("GetEnvironmentStrings", GetEnvironmentStringsA),
+    W32_AS("FreeEnvironmentStringsA", FreeEnvironmentStrings),
+    W32_AS("FreeEnvironmentStringsW", FreeEnvironmentStrings),
+    W32_FN(ExpandEnvironmentStringsA),
     W32_FN(ExpandEnvironmentStringsW),
 };
 

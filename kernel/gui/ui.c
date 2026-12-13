@@ -7,6 +7,7 @@
 #include <synth/string.h>
 
 #include "internal.h"
+#include "lglass.h"
 
 #define SCROLL_W 10
 
@@ -90,6 +91,109 @@ bool ui_hover(struct ui *ui, struct rect r)
     return mouse_in(ui, r);
 }
 
+#ifdef __x86_64__
+/* ---- Liquid Glass motion (lglass.h): every glass control swells and lights as the kit's do ----
+   A hover swells it with two wobbly springs, wider and taller apart (SPRINGS.hoverX, hoverY: 0.08 of its
+   height each way); a press grows it by up to 8% (PRESS_SCALE, 12 px at most) on the press spring, deepens
+   its bevel and lets light in where it landed (GLOW: 3.55, held 0.2 s, then fading at 5.5 a second while it
+   spreads from 1.65 to 3 half heights) with white light under it (LIGHT: 0.3, 0.16 on dark glass). */
+struct lg_anim {
+    const void *win;
+    int id;
+    struct lg_spring press, gx, gy, slide;
+    int glow, gpx, gpy, spread; /* ×1000 */
+    uint64_t at, released;
+    bool down, used, fresh;
+};
+#define LG_ANIMS 32
+static struct lg_anim *lg_anims; /* from the heap at the first control */
+static int lg_turn;
+
+static struct lg_anim *lg_anim_for(struct ui *ui, int id)
+{
+    if (!lg_anims && !(lg_anims = kzalloc(sizeof(struct lg_anim) * LG_ANIMS)))
+        return NULL;
+    for (int i = 0; i < LG_ANIMS; i++)
+        if (lg_anims[i].used && lg_anims[i].win == ui->win && lg_anims[i].id == id)
+            return &lg_anims[i];
+    /* a free one, or the one that has rested longest */
+    struct lg_anim *best = &lg_anims[lg_turn++ % LG_ANIMS];
+    for (int i = 0; i < LG_ANIMS; i++)
+        if (!lg_anims[i].used || lg_anims[i].at < best->at)
+            best = &lg_anims[i];
+    memset(best, 0, sizeof(*best));
+    best->used = true;
+    best->win = ui->win;
+    best->id = id;
+    best->fresh = true;
+    best->at = hal_ticks_ms();
+    return best;
+}
+
+static void lg_pressed_at(struct ui *ui, int id, int x, int y)
+{
+    struct lg_anim *a = lg_anim_for(ui, id);
+    if (!a)
+        return;
+    a->gpx = x;
+    a->gpy = y;
+    a->glow = 3550;
+    a->spread = 1650;
+}
+
+/* Steps a control's springs to now and gives the rect it is drawn in and its press. true while it moves. */
+static bool lg_motion(struct ui *ui, int id, struct rect *r, bool hot, bool down, struct lg_press *st)
+{
+    struct lg_anim *a = lg_anim_for(ui, id);
+    memset(st, 0, sizeof(*st));
+    if (!a)
+        return false;
+    uint64_t now = hal_ticks_ms();
+    int dt = (int)MIN(now - a->at, 64);
+    a->at = now;
+    if (a->down && !down)
+        a->released = now;
+    a->down = down;
+    bool moving = lg_spring_step(&a->press, down ? 65536 : 0, LG_PRESS, dt);
+    moving |= lg_spring_step(&a->gx, hot || down ? 65536 : 0, LG_HOVER_X, dt);
+    moving |= lg_spring_step(&a->gy, hot || down ? 65536 : 0, LG_HOVER_Y, dt);
+    if (a->glow > 0 && !down && now - a->released > 200) {
+        a->glow -= MAX(a->glow * 55 * dt / 10000, 1); /* GLOW.fadeSpeed */
+        a->spread = MIN(3000, a->spread + 5 * dt);    /* GLOW.spreadSpeed */
+        a->glow = MAX(a->glow, 0);
+    }
+    moving |= a->glow > 0;
+    int p = (int)((int64_t)a->press.x * 1000 / 65536); /* may swing a little past 0 and 1 */
+    int w = r->w, h = r->h;
+    int most = 1000 + 12 * 1000 / MAX(w, 1); /* MAX_GROW_PX: 6 px each side at most */
+    int k = 1000 + (MIN(1080, most) - 1000) * CLAMP(p, -120, 1150) / 1000;
+    int grow = h * 8; /* HOVER_GROW ×100 */
+    int hx = w * k / 2000 + grow * (int)((int64_t)a->gx.x * 100 / 65536) / 10000;
+    int hy = h * k / 2000 + grow * (int)((int64_t)a->gy.x * 100 / 65536) / 10000;
+    int cx = r->x * 2 + w, cy = r->y * 2 + h;
+    *r = (struct rect){(cx - hx * 2) / 2, (cy - hy * 2) / 2, hx * 2, hy * 2};
+    st->press = CLAMP(p, 0, 1000);
+    st->glow = a->glow;
+    st->gx = a->gpx + (r->w - w) / 2;
+    st->gy = a->gpy + (r->h - h) / 2;
+    st->light = (style.dark ? 160 : 300) * CLAMP(p, 0, 1000) / 1000;
+    if (moving && ui->win)
+        wm_invalidate(ui->win);
+    return moving;
+}
+
+/* a control's glass, swollen and lit as its springs say */
+static void lg_face(struct ui *ui, int id, struct rect r, int radius, uint32_t tint, bool hot, bool down)
+{
+    struct lg_press st;
+    bool pill = radius * 2 >= MIN(r.w, r.h);
+    lg_motion(ui, id, &r, hot, down, &st);
+    if (pill)
+        radius = MIN(r.w, r.h) / 2;
+    glass_control_lg(ui->c, r, radius, GLASS_CONTROL, tint, 0, &st);
+}
+#endif
+
 static int track(struct ui *ui, struct rect r, bool *clicked)
 {
     int id = ui_next_id(ui);
@@ -100,6 +204,9 @@ static int track(struct ui *ui, struct rect r, bool *clicked)
     if (in)
         ui->hot = id;
     if (ui->e->type == EV_MOUSE_DOWN && in && ui->e->button == BUTTON_LEFT) {
+#ifdef __x86_64__
+        lg_pressed_at(ui, id, ui->e->x - r.x, ui->e->y - r.y);
+#endif
         ui->st->active = id;
         ui->consumed = true;
         ui->changed = true;
@@ -215,7 +322,11 @@ bool ui_button(struct ui *ui, struct rect r, const char *label)
     clicked |= pressed(ui, focused);
     ax(ui, AX_BUTTON, r, label, NULL, focused ? AX_FOCUS : 0);
     if (ui->c) {
+#ifdef __x86_64__
+        lg_face(ui, id, r, MIN(r.h / 2, r.w / 2), 0, is_hot(ui, id), is_active(ui, id) && is_hot(ui, id));
+#else
         ui_glass_face(ui->c, r, 0, is_hot(ui, id), is_active(ui, id) && is_hot(ui, id));
+#endif
         gfx_text_box(ui->c, glass_label(r), &font_sans, label, style.text, ALIGN_CENTER);
         ring(ui, focused, r, MIN(r.h / 2, r.w / 2));
     }
@@ -231,7 +342,11 @@ bool ui_button_primary(struct ui *ui, struct rect r, const char *label)
     ax(ui, AX_BUTTON, r, label, NULL, focused ? AX_FOCUS : 0);
     if (ui->c) {
         bool down = is_active(ui, id) && is_hot(ui, id);
+#ifdef __x86_64__
+        lg_face(ui, id, r, MIN(r.h / 2, r.w / 2), window_active(ui) ? style.accent : 0, is_hot(ui, id), down);
+#else
         ui_glass_face(ui->c, r, window_active(ui) ? style.accent : 0, is_hot(ui, id), down);
+#endif
         gfx_text_box(ui->c, glass_label(r), &font_sans, label,
                      window_active(ui) ? RGB(255, 255, 255) : style.text, ALIGN_CENTER);
         ring(ui, focused, r, MIN(r.h / 2, r.w / 2));
@@ -242,6 +357,11 @@ bool ui_button_primary(struct ui *ui, struct rect r, const char *label)
 /* tool and symbol buttons: a pane of glass, lit when the pointer is on it */
 static void tool_back(struct ui *ui, int id, struct rect r, bool toggled)
 {
+#ifdef __x86_64__
+    lg_face(ui, id, r, MIN(r.h / 2, 10), toggled ? style.accent : 0, is_hot(ui, id),
+            is_active(ui, id) && is_hot(ui, id));
+    return;
+#endif
     ui_glass(ui->c, r, MIN(r.h / 2, 10), toggled ? style.accent : 0,
              is_active(ui, id) && is_hot(ui, id) ? -22 : is_hot(ui, id) ? 12 : 0);
 }
@@ -314,6 +434,34 @@ bool ui_switch(struct ui *ui, struct rect r, bool *value)
     if (ui->c) {
         int h = r.h, radius = h / 2;
         ring(ui, focused, r, radius);
+#ifdef __x86_64__
+        /* The kit's Switch: the knob slides on a spring and swells into clear glass as it crosses (lens scale
+           1.55), then settles white; the track takes the colour as the knob passes its middle. */
+        struct lg_anim *a = lg_anim_for(ui, id);
+        if (a) {
+            uint64_t now = hal_ticks_ms();
+            int dt = (int)MIN(now - a->at, 64);
+            if (a->fresh) /* first seen: where it is, no slide */
+                a->slide.x = *value ? 65536 : 0;
+            a->fresh = false;
+            a->at = now;
+            bool moving = lg_spring_step(&a->slide, *value ? 65536 : 0, 1400, 700, dt);
+            int t = CLAMP((int)((int64_t)a->slide.x * 1000 / 65536), -100, 1100), tc = CLAMP(t, 0, 1000);
+            int swell = 4 * tc * (1000 - tc) / 1000; /* 0..1000, most at the middle */
+            ui_glass(ui->c, r, radius, t > 500 ? style.accent : 0, t > 500 ? 26 : -10); /* the groove */
+            int knob = h - 4, kw = knob * 3 / 2;
+            int x0 = r.x + 2, x1 = r.x + r.w - kw - 2;
+            int kx = x0 + (x1 - x0) * t / 1000;
+            int grow = 550 * swell / 1000; /* ×1000 of its size */
+            struct rect k = {kx - kw * grow / 2000, r.y + 2 - knob * grow / 2000, kw + kw * grow / 1000,
+                             knob + knob * grow / 1000};
+            struct lg_press st = {is_active(ui, id) ? 1000 : 0, 0, 0, 0, 0};
+            glass_control_lg(ui->c, k, k.h / 2, GLASS_CONTROL, swell > 250 ? 0 : RGB(255, 255, 255), 0, &st);
+            if (moving && ui->win)
+                wm_invalidate(ui->win);
+            return clicked;
+        }
+#endif
         ui_glass(ui->c, r, radius, *value ? style.accent : 0, *value ? 26 : -10); /* the groove, lit when on */
         int knob = h - 4, kw = knob * 3 / 2, kx = *value ? r.x + r.w - kw - 2 : r.x + 2;
         struct rect k = {kx, r.y + 2, kw, knob}; /* a drop of clear glass sliding in it */

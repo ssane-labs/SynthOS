@@ -8,8 +8,13 @@
 
 #include "io.h"
 #include "virtio_gpu.h"
+#include "vmsvga.h"
 
+#ifdef __x86_64__
+#define MAX_OUTPUTS 8
+#else
 #define MAX_OUTPUTS 4
+#endif
 #define DISPI_INDEX 0x1ce
 #define DISPI_DATA 0x1cf
 #define DISPI_ENABLED 0x01
@@ -37,6 +42,9 @@ enum kind {
     K_BOCHS,
     K_VIRTIO,
     K_VIRTUAL,
+    K_VMSVGA,
+    K_INTEL, /* a pipe of Intel graphics the firmware lit as a copy of the main screen, given its own picture
+              */
 };
 
 struct output {
@@ -52,6 +60,9 @@ struct output {
     struct framebuffer fb;
 #ifdef __x86_64__
     struct virtio_screen vs;
+    struct vmsvga vm;
+    int pipe;              /* K_INTEL: which pipe (0 = A) */
+    uint32_t surf, mirror; /* its own picture's place in the graphics memory, and the main one's */
 #endif
 };
 
@@ -118,10 +129,24 @@ static void found_pci(const struct pci_device *d, void *ctx)
         }
         return;
     }
+    if (d->vendor == 0x15ad && d->device == 0x0405 && output_count < MAX_OUTPUTS) {
+        struct output o = {.kind = K_VMSVGA, .pci = *d, .primary = d->subclass == 0x00};
+        if (!vmsvga_probe(d, &o.vm))
+            return;
+        o.vram = o.vm.vram;
+        o.boot_w = (uint16_t)o.vm.boot_w;
+        o.boot_h = (uint16_t)o.vm.boot_h;
+        str_copy(o.name, (pci_read(d, 0x2c) & 0xffff) == 0x80ee ? "VirtualBox SVGA" : "VMware SVGA",
+                 sizeof(o.name));
+        add_output(&o);
+        return;
+    }
 #endif
     bool bochs = d->vendor == 0x1234 && d->device == 0x1111;
     bool vbox = d->vendor == 0x80ee && d->device == 0xbeef;
-    if ((!bochs && !vbox) || d->class_code != 0x03 || output_count >= MAX_OUTPUTS)
+    /* QXL (SPICE): its VGA half speaks the same DISPI ports, with the picture at the start of BAR0 */
+    bool qxl = d->vendor == 0x1b36 && d->device == 0x0100 && d->subclass == 0x00;
+    if ((!bochs && !vbox && !qxl) || d->class_code != 0x03 || output_count >= MAX_OUTPUTS)
         return;
     struct output o = {.kind = K_BOCHS, .pci = *d};
     uint32_t bar0 = pci_read(d, 0x10), bar2 = pci_read(d, 0x18);
@@ -145,9 +170,20 @@ static void found_pci(const struct pci_device *d, void *ctx)
         o.vram = 16u << 20;
     o.boot_w = dispi_read(&o, D_XRES);
     o.boot_h = dispi_read(&o, D_YRES);
-    ksnprintf(o.name, sizeof(o.name), "%s %s", vbox ? "VirtualBox" : "QEMU", o.primary ? "VGA" : "display");
+    ksnprintf(o.name, sizeof(o.name), "%s %s",
+              vbox  ? "VirtualBox"
+              : qxl ? "QXL"
+                    : "QEMU",
+              o.primary ? "VGA" : "display");
     add_output(&o);
 }
+#endif
+
+#if defined(__x86_64__) && !defined(CONFIG_SERIAL_CONSOLE)
+static void intel_more_pipes(void);
+#endif
+#ifdef __x86_64__
+static bool intel_show(struct output *o, bool own);
 #endif
 
 static void probe(void)
@@ -176,12 +212,16 @@ static void probe(void)
     memmove(&outputs[1], &outputs[0], sizeof(outputs[0]) * (size_t)output_count);
     outputs[0] = o;
     output_count++;
-    for (int i = 0; is_uefi() && i < 3 && output_count < MAX_OUTPUTS; i++)
+    for (int i = 0; is_uefi() && i < MAX_OUTPUTS - 1 && output_count < MAX_OUTPUTS; i++)
         if (uefi_more_framebuffer(i)) {
             struct output m = {.kind = K_GOP, .more = i + 1};
             ksnprintf(m.name, sizeof(m.name), "UEFI display %d", i + 2);
             outputs[output_count++] = m;
         }
+#ifdef __x86_64__
+    if (is_uefi() && output_count < MAX_OUTPUTS && !hal_safe_mode())
+        intel_more_pipes();
+#endif
 #endif
 }
 
@@ -258,9 +298,20 @@ int hal_screen_modes(int index, struct display_mode *out, int max)
         out[0] = (struct display_mode){(uint16_t)fb->width, (uint16_t)fb->height};
         return 1;
     }
+    if (o->kind == K_INTEL) {
+        if (max < 1)
+            return 0;
+        out[0] = (struct display_mode){(uint16_t)o->fb.width, (uint16_t)o->fb.height};
+        return 1;
+    }
     int n = 0;
     for (size_t i = 0; i < ARRAY_SIZE(common) && n < max; i++)
-        if ((uint32_t)common[i].width * common[i].height <= max_pixels(o))
+        if ((uint32_t)common[i].width * common[i].height <= max_pixels(o)
+#ifdef __x86_64__
+            && (o->kind != K_VMSVGA || ((!o->vm.max_w || common[i].width <= o->vm.max_w) &&
+                                        (!o->vm.max_h || common[i].height <= o->vm.max_h)))
+#endif
+        )
             out[n++] = common[i];
     return n;
 }
@@ -335,6 +386,22 @@ bool hal_screen_open(int index, int width, int height, struct framebuffer *fb)
         ok = virtual_set(o, width, height, fb);
 #endif
         break;
+    case K_INTEL:
+#ifdef __x86_64__
+        if (intel_show(o, true)) {
+            *fb = o->fb;
+            ok = true;
+        }
+#endif
+        break;
+    case K_VMSVGA: {
+#ifdef __x86_64__
+        bool keep = is_uefi() && o->boot_w >= 800; /* the firmware's mode; a BIOS leaves 640x480 */
+        int w = width ? width : keep ? o->boot_w : 1024, h = height ? height : keep ? o->boot_h : 768;
+        ok = vmsvga_set(&o->vm, w, h, fb) || ((width || height) && vmsvga_set(&o->vm, 1024, 768, fb));
+#endif
+        break;
+    }
     case K_BOCHS: {
         int w = width, h = height;
         if (!w || !bochs_set(o, w, h, fb)) {
@@ -362,6 +429,24 @@ void hal_screen_close(int index)
     o->active = false;
     if (o->kind == K_VIRTUAL)
         return;
+#ifdef __x86_64__
+    if (o->kind == K_INTEL) {
+        intel_show(o, false); /* a copy of the main screen again */
+        return;
+    }
+    if (o->kind == K_VMSVGA) {
+        if (o->primary && is_uefi()) { /* the firmware's mode back, for the console on its framebuffer */
+            struct framebuffer fb;
+            vmsvga_set(&o->vm, o->boot_w, o->boot_h, &fb);
+            fbcon_invalidate();
+        } else {
+            vmsvga_off(&o->vm);
+            if (o->primary)
+                vbe_leave();
+        }
+        return;
+    }
+#endif
     if (o->kind == K_GOP) {
         if (!o->more)
             fbcon_invalidate();
@@ -389,6 +474,8 @@ void hal_screen_present(const struct framebuffer *fb, int x, int y, int w, int h
     for (int i = 0; i < output_count; i++)
         if (outputs[i].kind == K_VIRTIO && outputs[i].active && outputs[i].vs.pixels == fb->base)
             virtio_gpu_present(&outputs[i].vs, x, y, w, h);
+        else if (outputs[i].kind == K_VMSVGA && outputs[i].active && outputs[i].vm.pixels == fb->base)
+            vmsvga_update(&outputs[i].vm, x, y, w, h);
 #else
     UNUSED(fb), UNUSED(x), UNUSED(y), UNUSED(w), UNUSED(h);
 #endif
@@ -470,6 +557,11 @@ void display_resume(void)
             klog("display: %s did not come back", o->name);
         if (o->kind == K_VBE && !vbe_enter((int)o->fb.width, (int)o->fb.height, &fb))
             klog("display: %s did not come back", o->name);
+#ifdef __x86_64__
+        if (o->kind == K_VMSVGA &&
+            (!vmsvga_probe(&o->pci, &o->vm) || !vmsvga_set(&o->vm, (int)o->fb.width, (int)o->fb.height, &fb)))
+            klog("display: %s did not come back", o->name);
+#endif
     }
     if (any || !output_count)
         return;
@@ -492,10 +584,11 @@ void display_resume(void)
 static uint64_t intel_base;
 static uint16_t intel_id;
 static bool intel_probed;
+static struct pci_device intel_dev;
 static struct {
     uint32_t page;
     volatile uint32_t *map;
-} intel_pages[4];
+} intel_pages[16];
 
 static void find_intel(const struct pci_device *d, void *ctx)
 {
@@ -505,6 +598,7 @@ static void find_intel(const struct pci_device *d, void *ctx)
         return;
     intel_base = base;
     intel_id = d->device;
+    intel_dev = *d;
 }
 
 static volatile uint32_t *intel_reg(uint32_t offset)
@@ -572,6 +666,162 @@ static bool intel_backlight(int percent)
     }
     return false;
 }
+
+#ifdef __x86_64__
+/* ---- Intel graphics, gen9 onwards (Skylake to Meteor Lake): more monitors without setting modes
+   Most firmware lights every monitor that is plugged in at boot as a copy of the main one: each pipe's
+   primary plane reads the same picture. Each further pipe that is running is given a picture of its own, in
+   pages placed in the global GTT after the firmware's, so the desktop extends onto it at the size the
+   firmware chose. Its registers: the plane's control (bit 31 on, bits 12..10 tiling, 0 linear), stride in
+   64-byte units, size (height-1 << 16 | width-1), surface (its graphics address; writing it takes the change
+   at the next frame) and the pipe's frame counter. The GTT's entries are 64 bits (page | 1) in the second
+   half of BAR0; the CPU draws through the aperture (BAR2), which the GTT maps the same way. */
+#define I_STEP 0x1000u
+#define I_PLANE_CTL 0x70180u
+#define I_PLANE_STRIDE 0x70188u
+#define I_PLANE_SIZE 0x70190u
+#define I_PLANE_SURF 0x7019cu
+#define I_PLANE_OFFSET 0x701a4u
+#define I_FRAMES 0x70040u
+#define I_GTT 0x800000u
+#define I_FLUSH 0x101008u
+#define I_PIPES 4
+
+static void iwrite(uint32_t offset, uint32_t value)
+{
+    volatile uint32_t *r = intel_reg(offset);
+    if (r)
+        *r = value;
+}
+
+#ifndef CONFIG_SERIAL_CONSOLE
+static uint64_t intel_aperture, intel_aperture_size;
+static uint32_t intel_next_surf; /* the first free graphics address after the firmware's picture and ours */
+
+static uint32_t ireg(uint32_t offset)
+{
+    volatile uint32_t *r = intel_reg(offset);
+    return r ? *r : 0;
+}
+
+static bool intel_map_pages(uint32_t surf, size_t size)
+{
+    size_t n = (size + VMM_PAGE - 1) / VMM_PAGE;
+    uint32_t *pfns = kmalloc(n * sizeof(uint32_t));
+    if (!pfns)
+        return false;
+    if (!vmm_frames_alloc(pfns, n)) {
+        kfree(pfns);
+        return false;
+    }
+    size_t first = surf / VMM_PAGE, span = (n * 8 + (first * 8 & 0xfff) + 0xfff) & ~(size_t)0xfff;
+    volatile uint64_t *gtt = vmm_map_uncached(intel_base + I_GTT + (first * 8 & ~(size_t)0xfff), span);
+    if (!gtt) {
+        vmm_frames_free(pfns, n);
+        kfree(pfns);
+        return false;
+    }
+    gtt += (first * 8 & 0xfff) / 8;
+    for (size_t i = 0; i < n; i++)
+        gtt[i] = (uint64_t)pfns[i] << 12 | 1;
+    (void)gtt[n - 1];
+    iwrite(I_FLUSH, 1); /* the GTT's writes reach the display engine */
+    kfree(pfns);
+    return true;
+}
+
+static void intel_more_pipes(void)
+{
+    const struct framebuffer *gop = uefi_framebuffer();
+    if (!gop)
+        return;
+    if (!intel_probed) {
+        intel_probed = true;
+        pci_foreach(find_intel, NULL);
+    }
+    if (!intel_base || !pci_bar_base(&intel_dev, 0x18, &intel_aperture) || !intel_aperture)
+        return;
+    uint32_t bar = pci_read(&intel_dev, 0x18); /* the aperture's size, from the BAR's writable bits */
+    pci_write(&intel_dev, 0x18, 0xfffffff0u);
+    uint32_t mask = pci_read(&intel_dev, 0x18) & 0xfffffff0u;
+    pci_write(&intel_dev, 0x18, bar);
+    intel_aperture_size = mask ? (uint64_t)(~mask + 1u) : 0;
+    if (intel_aperture_size < (64u << 20))
+        intel_aperture_size = 256u << 20;
+    uint32_t counts[I_PIPES];
+    for (int p = 0; p < I_PIPES; p++)
+        counts[p] = ireg(I_FRAMES + (uint32_t)p * I_STEP);
+    hal_delay_ms(60); /* a running pipe counts at least three frames meanwhile */
+    int main_pipe = -1;
+    uint32_t main_surf = 0;
+    uint64_t gop_phys = x86_fb_phys(x86_boot_info());
+    for (int p = 0; p < I_PIPES; p++) {
+        uint32_t at = (uint32_t)p * I_STEP, ctl = ireg(I_PLANE_CTL + at),
+                 surf = ireg(I_PLANE_SURF + at) & ~0xfffu;
+        if ((ctl & 0x80000000u) && ireg(I_FRAMES + at) != counts[p] &&
+            (!gop_phys || intel_aperture + surf == gop_phys) &&
+            ireg(I_PLANE_STRIDE + at) * 64 == gop->pitch) {
+            main_pipe = p;
+            main_surf = surf;
+            break;
+        }
+    }
+    if (main_pipe < 0) {
+        klog("display: Intel graphics: no running pipe shows the firmware's picture (other generation?)");
+        return;
+    }
+    intel_next_surf = (main_surf + (uint32_t)gop->pitch * gop->height + (1u << 20) - 1) & ~((1u << 20) - 1);
+    for (int p = 0; p < I_PIPES && output_count < MAX_OUTPUTS; p++) {
+        uint32_t at = (uint32_t)p * I_STEP, ctl = ireg(I_PLANE_CTL + at), size = ireg(I_PLANE_SIZE + at);
+        if (p == main_pipe || !(ctl & 0x80000000u) || (ctl & 0x1c00u) || ireg(I_FRAMES + at) == counts[p])
+            continue;
+        int w = (int)(size & 0x1fff) + 1, h = (int)(size >> 16 & 0x1fff) + 1;
+        if (w < 320 || h < 200)
+            continue;
+        struct output o = {.kind = K_INTEL, .pipe = p, .mirror = ireg(I_PLANE_SURF + at)};
+        uint32_t pitch = ((uint32_t)w * 4 + 63) & ~63u;
+        size_t bytes = (size_t)pitch * (size_t)h;
+        o.surf = intel_next_surf;
+        if (o.surf + bytes > intel_aperture_size || !intel_map_pages(o.surf, bytes))
+            continue;
+        intel_next_surf = (uint32_t)((o.surf + bytes + (1u << 20) - 1) & ~(size_t)((1u << 20) - 1));
+        uint8_t *px = vmm_map_framebuffer(intel_aperture + o.surf, bytes);
+        if (!px)
+            continue;
+        memset(px, 0, bytes);
+        o.fb = (struct framebuffer){.base = px,
+                                    .width = (uint32_t)w,
+                                    .height = (uint32_t)h,
+                                    .pitch = pitch,
+                                    .bpp = 32,
+                                    .red_shift = 16,
+                                    .green_shift = 8,
+                                    .blue_shift = 0};
+        ksnprintf(o.name, sizeof(o.name), "Intel display %c", 'A' + p);
+        klog("display: Intel pipe %c lit by the firmware: %dx%d, its own picture at %x", 'A' + p, w, h,
+             o.surf);
+        outputs[output_count++] = o;
+    }
+}
+
+#endif
+
+static bool intel_show(struct output *o, bool own)
+{
+    uint32_t at = (uint32_t)o->pipe * I_STEP;
+    if (own) {
+        iwrite(I_PLANE_STRIDE + at, o->fb.pitch / 64);
+        iwrite(I_PLANE_OFFSET + at, 0);
+        iwrite(I_PLANE_SURF + at, o->surf);
+    } else {
+        const struct framebuffer *gop = uefi_framebuffer();
+        if (gop)
+            iwrite(I_PLANE_STRIDE + at, gop->pitch / 64);
+        iwrite(I_PLANE_SURF + at, o->mirror);
+    }
+    return true;
+}
+#endif
 
 bool hal_backlight(int percent)
 {

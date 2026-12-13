@@ -413,12 +413,6 @@ static void draw_clock(struct canvas *c, struct lockscreen *l, int x, int top, i
     look.shape_sdf = digits_sdf;
     look.shape_ctx = g;
     look.shape_key = (int)(g->w * 131 + g->h) ^ (int)(hal_ticks_ms() / 60000);
-    g->x += 3; /* a soft shadow under the glass */
-    g->y += 5;
-    gfx_shape(c, (struct rect){g->x - 4, g->y - 4, g->w + 8, g->h + 8}, digits_cover, g,
-              ALPHA(0, a * 34 / 256));
-    g->x -= 3;
-    g->y -= 5;
     if (a < 256) { /* coming in: plain frosted digits, fading in */
         gfx_shape(c, (struct rect){g->x, g->y, g->w, g->h}, digits_cover, g, WHITE(a * 200 / 256));
         return;
