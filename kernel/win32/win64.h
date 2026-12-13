@@ -31,6 +31,13 @@ enum {
     M_I_D,
     M_D_LL,
     M_F_FP,
+    M_F_FFF,
+    M_D_DDD,
+    M_F_FI,
+    M_I_F,
+    M_L_D,
+    M_L_F,
+    M_D_ID,
 };
 
 struct w64_export {
