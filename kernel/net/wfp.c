@@ -56,25 +56,20 @@ struct owner {
     uint32_t txn;     /* the session whose open transaction added it */
 };
 
-static struct prov {
-    bool used;
+/* providers, sublayers and callouts, each allocated when added, so an engine nobody uses costs little (the 32-bit
+   kernel must stay small) */
+struct obj {
     struct owner o;
     struct wfp_object v;
-} provs[MAX_PROVIDERS];
+};
 
-static struct sub {
-    bool used;
-    struct owner o;
-    struct wfp_object v;
-} subs[MAX_SUBLAYERS] = {{true, {0, 0}, {.key = G(0xeebecc03, 0xced4, 0x4380, 0x81, 0x9a, 0x27, 0x34, 0x39, 0x7b,
-                                                  0x2b, 0x74),
-                                          .name = "WFP Built-in Universal Sublayer"}}};
+static struct obj universal = {{0, 0},
+                               {.key = G(0xeebecc03, 0xced4, 0x4380, 0x81, 0x9a, 0x27, 0x34, 0x39, 0x7b, 0x2b, 0x74),
+                                .name = "WFP Built-in Universal Sublayer"}};
 
-static struct call {
-    bool used;
-    struct owner o;
-    struct wfp_object v;
-} calls[MAX_CALLOUTS];
+static struct obj *provs[MAX_PROVIDERS];
+static struct obj *subs[MAX_SUBLAYERS] = {&universal};
+static struct obj *calls[MAX_CALLOUTS];
 
 /* filters are large (their conditions hold application paths), so each is allocated when added */
 static struct filt {
@@ -129,6 +124,35 @@ uint32_t wfp_session_open(uint32_t flags)
     return 0;
 }
 
+static void free_obj(struct obj **at)
+{
+    if (*at != &universal)
+        kfree(*at);
+    *at = NULL;
+}
+
+/* a new object in the first free slot of arr */
+static uint32_t add_obj(struct obj **arr, int n, struct owner o, const struct wfp_object *v)
+{
+    for (int i = 0; i < n; i++)
+        if (!arr[i]) {
+            if (!(arr[i] = kzalloc(sizeof(struct obj))))
+                return WFP_E_OUTOFMEMORY;
+            *arr[i] = (struct obj){o, *v};
+            return WFP_OK;
+        }
+    return WFP_E_OUTOFMEMORY;
+}
+
+/* the slot that holds o */
+static struct obj **slot_of(struct obj **arr, int n, const struct obj *o)
+{
+    for (int i = 0; i < n; i++)
+        if (arr[i] == o)
+            return &arr[i];
+    return NULL;
+}
+
 static void free_filter(int i)
 {
     kfree(filts[i]);
@@ -140,8 +164,8 @@ static void drop(uint32_t s, bool txn_only)
 {
 #define DROP(arr, n)                                                                                               \
     for (int i = 0; i < (n); i++)                                                                                  \
-        if (arr[i].used && (txn_only ? arr[i].o.txn == s : arr[i].o.session == s))                                  \
-            arr[i].used = false;
+        if (arr[i] && (txn_only ? arr[i]->o.txn == s : arr[i]->o.session == s))                                    \
+            free_obj(&arr[i]);
     for (int i = 0; i < MAX_FILTERS; i++)
         if (filts[i] && (txn_only ? filts[i]->o.txn == s : filts[i]->o.session == s))
             free_filter(i);
@@ -155,8 +179,8 @@ static void keep(uint32_t s)
 {
 #define KEEP(arr, n)                                                                                               \
     for (int i = 0; i < (n); i++)                                                                                  \
-        if (arr[i].used && arr[i].o.txn == s)                                                                      \
-            arr[i].o.txn = 0;
+        if (arr[i] && arr[i]->o.txn == s)                                                                          \
+            arr[i]->o.txn = 0;
     for (int i = 0; i < MAX_FILTERS; i++)
         if (filts[i] && filts[i]->o.txn == s)
             filts[i]->o.txn = 0;
@@ -213,27 +237,27 @@ uint32_t wfp_txn_abort(uint32_t s)
     return WFP_OK;
 }
 
-static struct prov *find_provider(const uint8_t *key)
+static struct obj *find_provider(const uint8_t *key)
 {
     for (int i = 0; i < MAX_PROVIDERS; i++)
-        if (provs[i].used && same(provs[i].v.key, key))
-            return &provs[i];
+        if (provs[i] && same(provs[i]->v.key, key))
+            return provs[i];
     return NULL;
 }
 
-static struct sub *find_sublayer(const uint8_t *key)
+static struct obj *find_sublayer(const uint8_t *key)
 {
     for (int i = 0; i < MAX_SUBLAYERS; i++)
-        if (subs[i].used && same(subs[i].v.key, key))
-            return &subs[i];
+        if (subs[i] && same(subs[i]->v.key, key))
+            return subs[i];
     return NULL;
 }
 
-static struct call *find_callout(const uint8_t *key, uint32_t id)
+static struct obj *find_callout(const uint8_t *key, uint32_t id)
 {
     for (int i = 0; i < MAX_CALLOUTS; i++)
-        if (calls[i].used && (key ? same(calls[i].v.key, key) : calls[i].v.id == id))
-            return &calls[i];
+        if (calls[i] && (key ? same(calls[i]->v.key, key) : calls[i]->v.id == id))
+            return calls[i];
     return NULL;
 }
 
@@ -269,34 +293,29 @@ uint32_t wfp_provider_add(uint32_t s, const struct wfp_object *p)
         return WFP_E_INVALID_PARAMETER;
     if (find_provider(p->key))
         return WFP_E_ALREADY_EXISTS;
-    for (int i = 0; i < MAX_PROVIDERS; i++)
-        if (!provs[i].used) {
-            provs[i] = (struct prov){true, o, *p};
-            return WFP_OK;
-        }
-    return WFP_E_OUTOFMEMORY;
+    return add_obj(provs, MAX_PROVIDERS, o, p);
 }
 
 uint32_t wfp_provider_delete(uint32_t s, const uint8_t *key)
 {
     if (!session_of(s))
         return WFP_E_INVALID_PARAMETER;
-    struct prov *p = find_provider(key);
+    struct obj *p = find_provider(key);
     if (!p)
         return WFP_E_PROVIDER_NOT_FOUND;
     for (int i = 0; i < MAX_SUBLAYERS; i++)
-        if (subs[i].used && subs[i].v.has_provider && same(subs[i].v.provider, key))
+        if (subs[i] && subs[i]->v.has_provider && same(subs[i]->v.provider, key))
             return WFP_E_IN_USE;
     for (int i = 0; i < MAX_FILTERS; i++)
         if (filts[i] && filts[i]->v.has_provider && same(filts[i]->v.provider, key))
             return WFP_E_IN_USE;
-    p->used = false;
+    free_obj(slot_of(provs, MAX_PROVIDERS, p));
     return WFP_OK;
 }
 
 uint32_t wfp_provider_get(const uint8_t *key, struct wfp_object *out)
 {
-    struct prov *p = find_provider(key);
+    struct obj *p = find_provider(key);
     if (!p)
         return WFP_E_PROVIDER_NOT_FOUND;
     *out = p->v;
@@ -313,31 +332,26 @@ uint32_t wfp_sublayer_add(uint32_t s, const struct wfp_object *sl)
         return WFP_E_INVALID_PARAMETER;
     if (find_sublayer(sl->key))
         return WFP_E_ALREADY_EXISTS;
-    for (int i = 0; i < MAX_SUBLAYERS; i++)
-        if (!subs[i].used) {
-            subs[i] = (struct sub){true, o, *sl};
-            return WFP_OK;
-        }
-    return WFP_E_OUTOFMEMORY;
+    return add_obj(subs, MAX_SUBLAYERS, o, sl);
 }
 
 uint32_t wfp_sublayer_delete(uint32_t s, const uint8_t *key)
 {
     if (!session_of(s))
         return WFP_E_INVALID_PARAMETER;
-    struct sub *sl = find_sublayer(key);
+    struct obj *sl = find_sublayer(key);
     if (!sl || same(key, SUBLAYER_UNIVERSAL))
         return sl ? WFP_E_IN_USE : WFP_E_SUBLAYER_NOT_FOUND;
     for (int i = 0; i < MAX_FILTERS; i++)
         if (filts[i] && same(filts[i]->v.sublayer, key))
             return WFP_E_IN_USE;
-    sl->used = false;
+    free_obj(slot_of(subs, MAX_SUBLAYERS, sl));
     return WFP_OK;
 }
 
 uint32_t wfp_sublayer_get(const uint8_t *key, struct wfp_object *out)
 {
-    struct sub *sl = find_sublayer(key);
+    struct obj *sl = find_sublayer(key);
     if (!sl)
         return WFP_E_SUBLAYER_NOT_FOUND;
     *out = sl->v;
@@ -354,32 +368,30 @@ uint32_t wfp_callout_add(uint32_t s, struct wfp_object *c)
         return WFP_E_INVALID_PARAMETER;
     if (find_callout(c->key, 0))
         return WFP_E_ALREADY_EXISTS;
-    for (int i = 0; i < MAX_CALLOUTS; i++)
-        if (!calls[i].used) {
-            c->id = next_callout_id++;
-            calls[i] = (struct call){true, o, *c};
-            return WFP_OK;
-        }
-    return WFP_E_OUTOFMEMORY;
+    c->id = next_callout_id;
+    if ((st = add_obj(calls, MAX_CALLOUTS, o, c)))
+        return st;
+    next_callout_id++;
+    return WFP_OK;
 }
 
 uint32_t wfp_callout_delete(uint32_t s, const uint8_t *key, uint32_t id)
 {
     if (!session_of(s))
         return WFP_E_INVALID_PARAMETER;
-    struct call *c = find_callout(key, id);
+    struct obj *c = find_callout(key, id);
     if (!c)
         return WFP_E_CALLOUT_NOT_FOUND;
     for (int i = 0; i < MAX_FILTERS; i++)
         if (filts[i] && (filts[i]->v.action & 0x4000) && same(filts[i]->v.callout, c->v.key))
             return WFP_E_IN_USE;
-    c->used = false;
+    free_obj(slot_of(calls, MAX_CALLOUTS, c));
     return WFP_OK;
 }
 
 uint32_t wfp_callout_get(const uint8_t *key, uint32_t id, struct wfp_object *out)
 {
-    struct call *c = find_callout(key, id);
+    struct obj *c = find_callout(key, id);
     if (!c)
         return WFP_E_CALLOUT_NOT_FOUND;
     *out = c->v;
@@ -607,13 +619,13 @@ bool wfp_blocks(const struct wfp_values *v, uint64_t *by)
     for (;;) {
         int next = -1;
         for (int i = 0; i < MAX_SUBLAYERS; i++)
-            if (subs[i].used && !asked[i] && (next < 0 || subs[i].v.weight > subs[next].v.weight))
+            if (subs[i] && !asked[i] && (next < 0 || subs[i]->v.weight > subs[next]->v.weight))
                 next = i;
         if (next < 0)
             break;
         asked[next] = true;
         uint64_t id = 0;
-        enum verdict d = sublayer_verdict(subs[next].v.key, v, &id);
+        enum verdict d = sublayer_verdict(subs[next]->v.key, v, &id);
         if (d == V_BLOCK || d == V_HARD_PERMIT) {
             if (by)
                 *by = id;
