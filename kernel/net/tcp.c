@@ -14,7 +14,9 @@
 #define RX_BUFFER (64u * 1024)
 #define RX_MAX (1024u * 1024)
 #define WSCALE 5
-#define AHEAD_MAX 64
+/* Segments kept after a hole. A fast download has up to the whole window (RX_MAX) in flight, so one lost
+   segment is followed by hundreds; keeping only a few made the rest come again one round trip at a time. */
+#define AHEAD_MAX 1024
 #define DEFAULT_MSS 1460
 #define RTO_MIN 400
 #define RTO_MAX 8000
@@ -54,12 +56,58 @@ static uint16_t window(struct sock *s, bool syn)
     return (uint16_t)MIN(syn ? free : free >> s->rcv_shift, (size_t)65535);
 }
 
+/* Writes SACK blocks for the segments kept after a hole: the block holding the newest one first, then the
+   others in order, at most four (RFC 2018). Returns the option's length, padded with two NOPs. */
+static size_t sack_option(struct sock *s, uint8_t *o)
+{
+    uint32_t starts[16], ends[16];
+    int n = 0;
+    for (struct tcp_segment *g = s->ahead; g && n < 16; g = g->next) {
+        uint32_t end = g->seq + (uint32_t)g->length;
+        if (n && !seq_lt(ends[n - 1], g->seq)) {
+            if (seq_lt(ends[n - 1], end))
+                ends[n - 1] = end;
+            continue;
+        }
+        starts[n] = g->seq;
+        ends[n++] = end;
+    }
+    if (!n)
+        return 0;
+    int first = 0;
+    for (int i = 0; i < n; i++)
+        if (!seq_lt(s->sack_seq, starts[i]) && seq_lt(s->sack_seq, ends[i]))
+            first = i;
+    int count = MIN(n, 4);
+    o[0] = 1;
+    o[1] = 1;
+    o[2] = 5;
+    o[3] = (uint8_t)(2 + 8 * count);
+    uint8_t *b = o + 4;
+    wr32(b, starts[first]);
+    wr32(b + 4, ends[first]);
+    b += 8;
+    for (int i = 0, k = 1; i < n && k < count; i++) {
+        if (i == first)
+            continue;
+        wr32(b, starts[i]);
+        wr32(b + 4, ends[i]);
+        b += 8;
+        k++;
+    }
+    return 4 + 8 * (size_t)count;
+}
+
 static int segment(struct sock *s, uint32_t seq, uint8_t flags, const uint8_t *data, size_t length)
 {
-    uint8_t *p = kmalloc(24 + length);
+    uint8_t *p = kmalloc(60 + length);
     if (!p)
         return E_NOMEM;
-    size_t header = (flags & SYN) ? (s->rcv_shift ? 28 : 24) : 20;
+    size_t header = 20;
+    if (flags & SYN)
+        header = 24 + (s->rcv_shift ? 4 : 0) + (s->sack_ok || !(flags & ACK) ? 4 : 0);
+    else if ((flags & ACK) && s->sack_ok && s->ahead)
+        header += sack_option(s, p + 20);
     wr16(p, s->lport);
     wr16(p + 2, s->rport);
     wr32(p + 4, seq);
@@ -73,11 +121,20 @@ static int segment(struct sock *s, uint32_t seq, uint8_t flags, const uint8_t *d
         p[20] = 2;
         p[21] = 4;
         wr16(p + 22, net_mss_for(s->rip));
+        size_t at = 24;
         if (s->rcv_shift) {
-            p[24] = 1;
-            p[25] = 3;
-            p[26] = 3;
-            p[27] = s->rcv_shift;
+            p[at] = 1;
+            p[at + 1] = 3;
+            p[at + 2] = 3;
+            p[at + 3] = s->rcv_shift;
+            at += 4;
+        }
+        /* SACK permitted: offered in a SYN, answered in a SYN-ACK only when the peer offered it */
+        if (at < header) {
+            p[at] = 1;
+            p[at + 1] = 1;
+            p[at + 2] = 4;
+            p[at + 3] = 2;
         }
     }
     if (length)
@@ -203,6 +260,7 @@ int net_connect_start(int id, uint32_t ip, uint16_t port)
     s->mss = net_mss_for(ip);
     s->rcv_shift = WSCALE;
     s->snd_shift = 0;
+    s->sack_ok = false;
     s->rx_total = 0;
     s->rto = 1000;
     s->retries = 0;
@@ -399,6 +457,7 @@ static void keep_ahead(struct sock *s, uint32_t seq, const uint8_t *data, size_t
     seg->next = *pp;
     *pp = seg;
     s->ahead_count++;
+    s->sack_seq = seq;
 }
 
 static void receive_data(struct sock *s, uint32_t seq, const uint8_t *data, size_t length, bool fin)
@@ -504,7 +563,8 @@ static struct sock *demux(uint32_t src, uint32_t dst, uint16_t sport, uint16_t d
     return listener;
 }
 
-static void accept_syn(struct sock *l, uint32_t src, uint32_t dst, uint16_t sport, uint32_t seq, uint16_t mss, int ws)
+static void accept_syn(struct sock *l, uint32_t src, uint32_t dst, uint16_t sport, uint32_t seq, uint16_t mss, int ws,
+                       bool sack)
 {
     int pending = 0;
     for (int i = 0; i < NET_MAX_SOCKETS; i++)
@@ -533,6 +593,7 @@ static void accept_syn(struct sock *l, uint32_t src, uint32_t dst, uint16_t spor
     c->mss = mss;
     c->snd_shift = ws > 0 ? (uint8_t)ws : 0;
     c->rcv_shift = ws >= 0 ? WSCALE : 0;
+    c->sack_ok = sack;
     c->rx_total = 0;
     c->rto = 1000;
     c->parent = (int)(l - net_socks);
@@ -554,6 +615,7 @@ void tcp_input(uint32_t src, uint32_t dst, const uint8_t *p, size_t length)
         return;
     uint16_t mss = net_mss_for(src);
     int ws = -1;
+    bool sack = false;
     for (size_t i = 20; i + 1 < header;) {
         uint8_t kind = p[i];
         if (kind == 0)
@@ -569,6 +631,8 @@ void tcp_input(uint32_t src, uint32_t dst, const uint8_t *p, size_t length)
             mss = (uint16_t)MIN(rd16(p + i + 2), net_mss_for(src));
         else if (kind == 3 && len == 3 && i + 3 <= header)
             ws = MIN(p[i + 2], 14);
+        else if (kind == 4 && len == 2)
+            sack = true;
         i += len;
     }
     const uint8_t *data = p + header;
@@ -580,7 +644,7 @@ void tcp_input(uint32_t src, uint32_t dst, const uint8_t *p, size_t length)
     }
     if (s->state == TCP_LISTEN) {
         if ((flags & SYN) && !(flags & (ACK | RST)))
-            accept_syn(s, src, dst, sport, seq, mss, ws);
+            accept_syn(s, src, dst, sport, seq, mss, ws, sack);
         else if (!(flags & RST))
             reset_reply(src, dst, p, length);
         return;
@@ -607,6 +671,7 @@ void tcp_input(uint32_t src, uint32_t dst, const uint8_t *p, size_t length)
             s->snd_shift = ws > 0 ? (uint8_t)ws : 0;
             if (ws < 0)
                 s->rcv_shift = 0;
+            s->sack_ok = sack;
             s->rto_at = 0;
             s->state = TCP_ESTABLISHED;
             segment(s, s->snd_nxt, ACK, NULL, 0);

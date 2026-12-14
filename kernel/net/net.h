@@ -38,6 +38,8 @@ struct sock {
     size_t rx_cap, rx_head, rx_len;
     uint64_t rx_total;
     uint8_t snd_shift, rcv_shift, ack_due, dupacks;
+    bool sack_ok;      /* the peer takes SACK blocks (RFC 2018) */
+    uint32_t sack_seq; /* start of the segment kept ahead most recently, reported first */
     struct tcp_segment *ahead;
     int ahead_count;
     bool fin_received, fin_queued, fin_sent;

@@ -32,6 +32,8 @@ struct agent {
     uint64_t started;
     int tokens_out;
     struct shell *sh;
+    int step_ms; /* when set, keeps each piece of reading the prompt near this long, so the desktop stays live */
+    int batch;   /* the tokens read in one piece; 0 is AI_BATCH */
 };
 
 /* ---- a little JSON: enough to read a tool call ---- */
@@ -471,6 +473,14 @@ static bool llama3_format(void)
     return tok_find(&model.tok, "<|start_header_id|>", 19) >= 0;
 }
 
+/* a ChatML model that can think aloud (Qwen3, MiniCPM5 and the like): its answers start with an empty <think>
+   block, else it thinks first, at length and out of sight, and on a slow computer the answer never seems to come */
+static bool thinks(void)
+{
+    return model.arch == ARCH_QWEN3 ||
+           (!llama3_format() && tok_find(&model.tok, "<think>", 7) >= 0 && tok_find(&model.tok, "</think>", 8) >= 0);
+}
+
 static void put_turn(struct tokbuf *b, const char *role, const char *text)
 {
     char head[64];
@@ -482,6 +492,9 @@ static void put_turn(struct tokbuf *b, const char *role, const char *text)
     } else {
         ksnprintf(head, sizeof(head), "<|im_start|>%s\n", role);
         put(b, head, true);
+        /* an earlier answer as the model wrote it, so what the cache holds of it is used again */
+        if (!strcmp(role, "assistant") && model.arch != ARCH_QWEN3 && thinks() && !str_starts(text, "<think>"))
+            put(b, "<think>\n\n</think>\n\n", true);
         put(b, text, false);
         put(b, "<|im_end|>\n", true);
     }
@@ -555,8 +568,8 @@ static int agent_prompt(struct agent *a, int *out, int cap, bool tools)
         }
     }
     put(&b, llama3_format() ? "<|start_header_id|>assistant<|end_header_id|>\n\n" : "<|im_start|>assistant\n", true);
-    if (model.arch == ARCH_QWEN3)
-        put(&b, "<think>\n\n</think>\n\n", true); /* Qwen3 answers without thinking aloud */
+    if (thinks())
+        put(&b, "<think>\n\n</think>\n\n", true); /* answers without thinking aloud */
     return b.n;
 }
 
@@ -781,9 +794,17 @@ static bool agent_step(struct agent *a)
             agent_add(a, R_ASSISTANT, a->reply);
             return false;
         }
-        int b = MIN(AI_BATCH, a->ntok - a->fed);
+        int b = MIN(a->batch > 0 ? a->batch : AI_BATCH, a->ntok - a->fed);
+        uint64_t t0 = hal_ticks_ms();
         forward(&model, a->toks + a->fed, b, a->fed + b == a->ntok);
         a->fed += b;
+        if (a->step_ms) {
+            int ms = (int)(hal_ticks_ms() - t0), cur = a->batch > 0 ? a->batch : AI_BATCH;
+            if (ms > a->step_ms * 2 && cur > 1)
+                a->batch = cur / 2;
+            else if (ms * 3 < a->step_ms && b == cur && cur < AI_BATCH)
+                a->batch = cur * 2;
+        }
         if (a->fed == a->ntok) {
             a->state = AG_DECODE;
             str_copy(a->status, "Writing…", sizeof(a->status));

@@ -1278,6 +1278,17 @@ static uint64_t h_wcstod(uint64_t *a, const uint64_t *f, void *t)
     return w64_strtod(a, f, t, true, false);
 }
 
+static uint64_t h_wcstof(uint64_t *a, const uint64_t *f, void *t)
+{
+    return w64_strtod(a, f, t, true, true);
+}
+
+static uint64_t h_wtof(uint64_t *a, const uint64_t *f, void *t)
+{
+    uint64_t b[2] = {a[0], 0}; /* _wtof is wcstod without the end */
+    return w64_strtod(b, f, t, true, false);
+}
+
 static uint64_t h_atof(uint64_t *a, const uint64_t *f, void *t)
 {
     return w64_atof(t, a[0]);
@@ -1962,6 +1973,8 @@ static const struct w64_export msvcrt_exports[] = {
     W64_TO("??_V@YAXPEAX_K@Z", "free", 0),
     W64_FN("wcstod", h_wcstod),
     W64_FN("atof", h_atof),
+    W64_FNTO("wcstof", h_wcstof, "wcstod"),
+    W64_FNTO("_wtof", h_wtof, "wcstod"),
     W64_FN("_i64toa", h_i64to),
     W64_FN("_ui64toa", h_i64to),
     W64_FN("_i64tow", h_i64to),
@@ -2112,5 +2125,64 @@ static const struct w64_export msvcrt_exports[] = {
     W64_MATH("atan2f", M_F_FF),
     W64_MATH("powf", M_F_FF),
     W64_MATH("fmodf", M_F_FF),
+    W64_MATH("roundf", M_F_F),
+    W64_MATH("truncf", M_F_F),
+    W64_MATH("nearbyintf", M_F_F),
+    W64_MATH("rintf", M_F_F),
+    W64_MATH("asinf", M_F_F),
+    W64_MATH("acosf", M_F_F),
+    W64_MATH("sinhf", M_F_F),
+    W64_MATH("coshf", M_F_F),
+    W64_MATH("tanhf", M_F_F),
+    W64_MATH("asinhf", M_F_F),
+    W64_MATH("acoshf", M_F_F),
+    W64_MATH("atanhf", M_F_F),
+    W64_MATH("exp2f", M_F_F),
+    W64_MATH("log2f", M_F_F),
+    W64_MATH("log1pf", M_F_F),
+    W64_MATH("expm1f", M_F_F),
+    W64_MATH("cbrtf", M_F_F),
+    W64_MATH("erff", M_F_F),
+    W64_MATH("lgammaf", M_F_F),
+    W64_MATH("hypotf", M_F_FF),
+    W64_MATH("_hypotf", M_F_FF),
+    W64_MATH("copysignf", M_F_FF),
+    W64_MATH("_copysignf", M_F_FF),
+    W64_MATH("nextafterf", M_F_FF),
+    W64_MATH("remainderf", M_F_FF),
+    W64_MATH("fmaxf", M_F_FF),
+    W64_MATH("fminf", M_F_FF),
+    W64_MATH("fmaf", M_F_FFF),
+    W64_MATH("fma", M_D_DDD),
+    W64_MATH("scalbnf", M_F_FI),
+    W64_MATH("ldexpf", M_F_FI),
+    W64_MATH("scalbn", M_D_DI),
+    W64_MATH("remainder", M_D_DD),
+    W64_MATH("fmax", M_D_DD),
+    W64_MATH("fmin", M_D_DD),
+    W64_MATH("log1p", M_D_D),
+    W64_MATH("expm1", M_D_D),
+    W64_MATH("asinh", M_D_D),
+    W64_MATH("acosh", M_D_D),
+    W64_MATH("atanh", M_D_D),
+    W64_MATH("erf", M_D_D),
+    W64_MATH("erfc", M_D_D),
+    W64_MATH("lgamma", M_D_D),
+    W64_MATH("_dsign", M_I_D),
+    W64_MATH("_fdsign", M_I_F),
+    W64_MATH("ilogb", M_I_D),
+    W64_MATH("ilogbf", M_I_F),
+    W64_MATH("lrint", M_I_D),
+    W64_MATH("lrintf", M_I_F),
+    W64_MATH("lroundf", M_I_F),
+    W64_MATH("llround", M_L_D),
+    W64_MATH("llrint", M_L_D),
+    W64_MATH("llrintf", M_L_F),
+    W64_MATH("jn", M_D_ID),
+    W64_MATH("yn", M_D_ID),
+    W64_MATH("_jn", M_D_ID),
+    W64_MATH("_yn", M_D_ID),
+    W64_TO("nexttoward", "nextafter", W64F_MATH | M_D_DD << 8), /* long double is double in 64-bit Windows */
+    W64_TO("nexttowardf", "nextafterf", W64F_MATH | M_F_FF << 8),
 };
 W64_EXPORTS(msvcrt_module, "msvcrt.dll", msvcrt_exports);
