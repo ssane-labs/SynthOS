@@ -1794,6 +1794,70 @@ grep "knet address deleted" /tmp/knet.txt
 knet address deleted 0 up 0
 grep "knet removed" /tmp/knet.txt
 knet removed 1 adapter gone 1 control gone 1
+wfp64 > /tmp/wfp64.txt; grep "wfp64 open" /tmp/wfp64.txt
+wfp64 open 0x0
+grep "wfp64 setup" /tmp/wfp64.txt
+wfp64 setup txn 0x0 provider 0x0 sublayer 0x0 again 0x80320009 commit 0x0
+grep "wfp64 baseline" /tmp/wfp64.txt
+wfp64 baseline connect 0 other 0 udp 0
+grep "wfp64 block" /tmp/wfp64.txt
+wfp64 block add 0x0 id 1 connect 10013 other 0
+grep "wfp64 udp" /tmp/wfp64.txt
+wfp64 udp add 0x0 sendto 10013 10013 0
+grep "wfp64 permit" /tmp/wfp64.txt
+wfp64 permit app 0x0 id 1 add 0x0 connect 0
+grep "wfp64 sublayer" /tmp/wfp64.txt
+wfp64 sublayer add 0x0 filter 0x0 connect 10013 inuse 0x8032000a delete 0x0 0x0 connect 0
+grep "wfp64 get 0x" /tmp/wfp64.txt
+wfp64 get 0x0 keys 1 name 1 conds 2 port 47001 proto 6 action 0x1001 weight 5 effective 1 id 1
+grep "wfp64 get permit" /tmp/wfp64.txt
+wfp64 get permit app 1 mask 0x7f000000 0xff000000 freed 1
+grep "wfp64 enum" /tmp/wfp64.txt
+wfp64 enum 3 named 3 accept 0
+grep "wfp64 deleted" /tmp/wfp64.txt
+wfp64 deleted 0x0 0x0 0x0 again 0x80320003 connect 0 sendto 0
+grep "wfp64 listen" /tmp/wfp64.txt
+wfp64 listen add 0x0 listen 10013 after 0
+grep "wfp64 accept" /tmp/wfp64.txt
+wfp64 accept add 0x0 connect 0 accepted 0 after 0 1
+grep "wfp64 txn" /tmp/wfp64.txt
+wfp64 txn 0x0 again 0x8032000e add 0x0 connect 10013 abort 0x0 get 0x80320003 connect 0
+grep "wfp64 persistent" /tmp/wfp64.txt
+wfp64 persistent 0x8032000b
+grep "wfp64 close" /tmp/wfp64.txt
+wfp64 close 0x0 connect 10013 reopen 0x0 sublayer 0x80320007 mine 0 connect 0
+wfp32 > /tmp/wfp32.txt; grep "wfp32 open" /tmp/wfp32.txt
+wfp32 open 0x0
+grep "wfp32 setup" /tmp/wfp32.txt
+wfp32 setup txn 0x0 provider 0x0 sublayer 0x0 again 0x80320009 commit 0x0
+grep "wfp32 baseline" /tmp/wfp32.txt
+wfp32 baseline connect 0 other 0 udp 0
+grep "wfp32 block" /tmp/wfp32.txt
+wfp32 block add 0x0 id 1 connect 10013 other 0
+grep "wfp32 udp" /tmp/wfp32.txt
+wfp32 udp add 0x0 sendto 10013 10013 0
+grep "wfp32 permit" /tmp/wfp32.txt
+wfp32 permit app 0x0 id 1 add 0x0 connect 0
+grep "wfp32 sublayer" /tmp/wfp32.txt
+wfp32 sublayer add 0x0 filter 0x0 connect 10013 inuse 0x8032000a delete 0x0 0x0 connect 0
+grep "wfp32 get 0x" /tmp/wfp32.txt
+wfp32 get 0x0 keys 1 name 1 conds 2 port 47001 proto 6 action 0x1001 weight 5 effective 1 id 1
+grep "wfp32 get permit" /tmp/wfp32.txt
+wfp32 get permit app 1 mask 0x7f000000 0xff000000 freed 1
+grep "wfp32 enum" /tmp/wfp32.txt
+wfp32 enum 3 named 3 accept 0
+grep "wfp32 deleted" /tmp/wfp32.txt
+wfp32 deleted 0x0 0x0 0x0 again 0x80320003 connect 0 sendto 0
+grep "wfp32 listen" /tmp/wfp32.txt
+wfp32 listen add 0x0 listen 10013 after 0
+grep "wfp32 accept" /tmp/wfp32.txt
+wfp32 accept add 0x0 connect 0 accepted 0 after 0 1
+grep "wfp32 txn" /tmp/wfp32.txt
+wfp32 txn 0x0 again 0x8032000e add 0x0 connect 10013 abort 0x0 get 0x80320003 connect 0
+grep "wfp32 persistent" /tmp/wfp32.txt
+wfp32 persistent 0x8032000b
+grep "wfp32 close" /tmp/wfp32.txt
+wfp32 close 0x0 connect 10013 reopen 0x0 sublayer 0x80320007 mine 0 connect 0
 wincompat driver
 driver start=1/0 open=1 global=1 thread=1/1/3 work=1/37 stop=1/1 ntload=0/1/0
 EOF

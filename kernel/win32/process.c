@@ -16,6 +16,7 @@
 #include <synth/string.h>
 #include <synth/time.h>
 #include <synth/vmm.h>
+#include <synth/wfp.h>
 #include <synth/winpath.h>
 
 #include "win32.h"
@@ -188,6 +189,8 @@ void w32_object_release(struct w32_object *o)
     if (o->type == WH_FLTPORT)
         ntk_port_close((int)o->value);
 #endif
+    if (o->type == WH_WFP)
+        wfp_session_close(o->value); /* a dynamic session's filters go with it */
     if (o->file)
         vfs_close(o->file);
     if (o->delete_on_close && o->path) {
@@ -244,6 +247,7 @@ bool w32_handle_close(HANDLE h)
 bool w32_object_clone(struct w32_object *dst, struct w32_object *src)
 {
     if (src->type == WH_FIND || src->type == WH_PORT || src->type == WH_THREAD || src->type == WH_FREE ||
+        src->type == WH_WFP ||
         src->type <= WH_STDERR)
         return false;
     bool sync = src->type == WH_EVENT || src->type == WH_MUTEX || src->type == WH_SEMAPHORE;

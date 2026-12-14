@@ -5,6 +5,7 @@
 #include <synth/log.h>
 #include <synth/net.h>
 #include <synth/string.h>
+#include <synth/wfp.h>
 
 #include "win32.h"
 
@@ -169,6 +170,29 @@ static struct wsock *sock_of(UINT s)
         return NULL;
     }
     return &socks[s - SOCKET_BASE];
+}
+
+/* the Windows Filtering Platform (wfp.c): whether the filters firewalls and VPN clients added block this
+   connection at an ALE layer. Addresses and ports in host order; WSAEACCES when they do. */
+static bool filtered(const struct wsock *w, int sock, const uint8_t *layer, uint32_t remote_ip, uint16_t remote_port)
+{
+    struct wfp_values v;
+    memset(&v, 0, sizeof(v));
+    memcpy(v.layer, layer, 16);
+    uint32_t ip = 0;
+    uint16_t port = 0;
+    net_local(sock, &ip, &port);
+    v.local_ip = ip ? ip : (remote_ip >> 24) == 127 ? remote_ip : 0;
+    v.local_port = port;
+    v.remote_ip = remote_ip;
+    v.remote_port = remote_port;
+    v.protocol = w->type == SOCK_STREAM ? 6 : 17;
+    w32_wfp_app_id(v.app, sizeof(v.app));
+    uint64_t by;
+    if (!wfp_blocks(&v, &by))
+        return false;
+    w32_set_error(10013);
+    return true;
 }
 
 static UINT handle_of(int id)
@@ -376,7 +400,7 @@ static int WINAPI bind(UINT s, const struct sockaddr_in *addr, int len)
 static int WINAPI listen(UINT s, int backlog)
 {
     struct wsock *w = sock_of(s);
-    if (!w || BLOCKED())
+    if (!w || BLOCKED() || filtered(w, w->id, WFP_LAYER_ALE_AUTH_LISTEN_V4, 0, 0))
         return SOCKET_ERROR;
     int err = net_listen(w->id, backlog);
     return err ? fail(err) : 0;
@@ -396,6 +420,10 @@ static UINT WINAPI accept(UINT s, struct sockaddr_in *addr, int *len)
         uint32_t ip;
         uint16_t port;
         int c = net_accept(w->id, &ip, &port);
+        if (c >= 0 && filtered(w, c, WFP_LAYER_ALE_AUTH_RECV_ACCEPT_V4, ip, port)) {
+            net_close(c); /* a connection the filters refuse is dropped before the program sees it */
+            continue;
+        }
         if (c >= 0) {
             socks[c] = (struct wsock){true, w->nonblocking, c, SOCK_STREAM, w->recv_timeout, w->send_timeout, NULL, 0, NULL, 0, 0,
                                       w->v6};
@@ -424,6 +452,8 @@ static int WINAPI connect(UINT s, const struct sockaddr_in *addr, int len)
         len = sizeof(tmp);
     if (!addr || len < (int)sizeof(*addr) || addr->family != AF_INET)
         return fail(E_INVAL);
+    if (filtered(w, w->id, WFP_LAYER_ALE_AUTH_CONNECT_V4, to_host(addr->addr), net_htons(addr->port)))
+        return SOCKET_ERROR;
     int err = net_connect_start(w->id, to_host(addr->addr), net_htons(addr->port));
     if (w->type == SOCK_DGRAM)
         return err ? fail(err) : 0;
@@ -505,6 +535,8 @@ static int WINAPI sendto(UINT s, const char *buf, int len, int flags, const stru
         tolen = sizeof(tmp);
     if (!to || tolen < (int)sizeof(*to))
         return fail(E_INVAL);
+    if (filtered(w, w->id, WFP_LAYER_ALE_AUTH_CONNECT_V4, to_host(to->addr), net_htons(to->port)))
+        return SOCKET_ERROR;
     long n = net_sendto(w->id, buf, (size_t)MAX(len, 0), to_host(to->addr), net_htons(to->port));
     return n < 0 ? fail((int)n) : (int)n;
 }
