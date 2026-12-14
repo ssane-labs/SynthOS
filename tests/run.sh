@@ -1842,6 +1842,20 @@ grep "kwfp closed" /tmp/kwfp.txt
 kwfp closed deleted 1 connect 47104 0
 grep "kwfp stopped" /tmp/kwfp.txt
 kwfp stopped 1 connect 47101 0 callout 0x80320001
+kvio64 > /tmp/kvio.txt; grep "kvio install" /tmp/kvio.txt
+kvio install 1 copied 1 err 0
+grep "kvio adapter" /tmp/kvio.txt
+kvio adapter found "SynthOS Virtio Network Adapter"
+grep "kvio dhcp" /tmp/kvio.txt
+kvio dhcp 10.0.3.15
+grep "kvio ping" /tmp/kvio.txt
+kvio ping answered 3 matched 3
+grep "kvio card" /tmp/kvio.txt
+kvio card read 1 inits 1 ports 1 irq 1 vendor 1af4 device 1000 queue 1 mac 1 below4g 2
+grep "kvio traffic" /tmp/kvio.txt
+kvio traffic interrupts 1 dpcs 1 sent 1 done 1 received 1 returned 1 pieces 1 restarts 1
+grep "kvio stopped" /tmp/kvio.txt
+kvio stopped 1 adapter gone 1 control gone 1
 wfp32 > /tmp/wfp32.txt; grep "wfp32 open" /tmp/wfp32.txt
 wfp32 open 0x0
 grep "wfp32 setup" /tmp/wfp32.txt
@@ -2250,12 +2264,12 @@ left-0-0
 EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
         "$work/cases" | sed -e 's|^1  /tmp/auto.txt$|  /tmp/auto.txt|' > "$work/cases.native" &&
         mv "$work/cases.native" "$work/cases"
 elif [ "$NO_WIN64" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
         "$work/cases" > "$work/cases.native" && mv "$work/cases.native" "$work/cases"
 fi
 
@@ -2277,7 +2291,8 @@ v6peer="$v6peer $!"
 timeout 300 "$qemu" -drive format=raw,file="$work/disk.img" -drive format=raw,file="$work/fat.img" $foreign -m 64 \
     -device qemu-xhci,id=usb -device usb-kbd,bus=usb.0 -nic user,model=e1000 -display none -serial stdio \
     -netdev socket,id=v6,udp=127.0.0.1:$v6port,localaddr=127.0.0.1:$((v6port + 1)) \
-    -device e1000,netdev=v6,mac=52:54:00:12:34:57 -device edu < "$work/input" > "$work/output" 2>&1
+    -device e1000,netdev=v6,mac=52:54:00:12:34:57 -device edu \
+    -netdev user,id=vn,net=10.0.3.0/24 -device virtio-net-pci,netdev=vn,mac=52:54:00:12:34:58 < "$work/input" > "$work/output" 2>&1
 kill $v6peer 2>/dev/null
 
 [ -n "$server" ] && kill $server 2>/dev/null

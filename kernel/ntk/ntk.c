@@ -4033,6 +4033,7 @@ struct ntk_export {
 #include "ntextra.inc"
 #include "ntflt.inc"
 #include "ndis.inc"
+#include "ndishw.inc"
 #include "ndisflt.inc"
 #include "ndisprot.inc"
 #include "wfpk.inc"
@@ -4357,7 +4358,7 @@ static const struct ntk_export ntk_exports[] = {
     A("IoDriverObjectType", &v_type_ptr),
     A("SeExports", &v_se_exports_ptr),
     NTMORE_EXPORTS, NTPROC_EXPORTS, NTSEH_EXPORTS, NTEXTRA_EXPORTS, NTFLT_EXPORTS, NDIS_EXPORTS, NDISFLT_EXPORTS,
-    NDISPROT_EXPORTS, WFPK_EXPORTS,
+    NDISPROT_EXPORTS, WFPK_EXPORTS, NDISHW_EXPORTS,
 };
 
 static void *pe_export_unused __attribute__((used)) =

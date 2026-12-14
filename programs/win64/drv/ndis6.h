@@ -199,6 +199,63 @@ NDIS_STATUS NTAPI NdisRegisterDeviceEx(NDIS_HANDLE, NDIS_DEVICE_OBJECT_ATTRIBUTE
                                        NDIS_HANDLE *);
 VOID NTAPI NdisDeregisterDeviceEx(NDIS_HANDLE);
 
+/* for network cards (synthvio.c): their registers, interrupt and DMA */
+typedef BOOLEAN(NTAPI *isr_fn)(NDIS_HANDLE, PBOOLEAN, PULONG);
+typedef VOID(NTAPI *int_dpc_fn)(NDIS_HANDLE, PVOID, PVOID, PVOID);
+typedef struct {
+    NDIS_OBJECT_HEADER Header;
+    isr_fn InterruptHandler;
+    int_dpc_fn InterruptDpcHandler;
+    PVOID DisableInterruptHandler, EnableInterruptHandler;
+    BOOLEAN MsiSupported, MsiSyncWithAllMessages;
+    PVOID MessageInterruptHandler, MessageInterruptDpcHandler, DisableMessageInterruptHandler,
+        EnableMessageInterruptHandler;
+    ULONG InterruptType;
+    PVOID MessageInfoTable;
+} NDIS_MINIPORT_INTERRUPT_CHARACTERISTICS;
+_Static_assert(offsetof(NDIS_MINIPORT_INTERRUPT_CHARACTERISTICS, InterruptType) == 0x50 &&
+                   sizeof(NDIS_MINIPORT_INTERRUPT_CHARACTERISTICS) == 0x60,
+               "interrupt characteristics");
+
+typedef VOID(NTAPI *process_sg_fn)(PDEVICE_OBJECT, PVOID, PSCATTER_GATHER_LIST, PVOID);
+typedef struct {
+    NDIS_OBJECT_HEADER Header;
+    ULONG Flags, MaximumPhysicalMapping;
+    process_sg_fn ProcessSGListHandler;
+    PVOID SharedMemAllocateCompleteHandler;
+    ULONG ScatterGatherListSize;
+} NDIS_SG_DMA_DESCRIPTION;
+_Static_assert(offsetof(NDIS_SG_DMA_DESCRIPTION, ScatterGatherListSize) == 0x20, "SG DMA description");
+
+typedef struct {
+    NDIS_OBJECT_HEADER Header;
+    ULONG Flags;
+    PCM_PARTIAL_RESOURCE_LIST AllocatedResources;
+} NDIS_MINIPORT_INIT_PARAMETERS;
+
+typedef struct {
+    KSPIN_LOCK SpinLock;
+    KIRQL OldIrql;
+} NDIS_SPIN_LOCK;
+
+NDIS_STATUS NTAPI NdisMRegisterInterruptEx(NDIS_HANDLE, NDIS_HANDLE, NDIS_MINIPORT_INTERRUPT_CHARACTERISTICS *,
+                                           NDIS_HANDLE *);
+VOID NTAPI NdisMDeregisterInterruptEx(NDIS_HANDLE);
+BOOLEAN NTAPI NdisMSynchronizeWithInterruptEx(NDIS_HANDLE, ULONG, PVOID, PVOID);
+NDIS_STATUS NTAPI NdisMRegisterIoPortRange(PVOID *, NDIS_HANDLE, UINT, UINT);
+VOID NTAPI NdisMDeregisterIoPortRange(NDIS_HANDLE, UINT, UINT, PVOID);
+ULONG NTAPI NdisMGetBusData(NDIS_HANDLE, ULONG, ULONG, PVOID, ULONG);
+VOID NTAPI NdisMAllocateSharedMemory(NDIS_HANDLE, ULONG, BOOLEAN, PVOID *, PHYSICAL_ADDRESS *);
+VOID NTAPI NdisMFreeSharedMemory(NDIS_HANDLE, ULONG, BOOLEAN, PVOID, PHYSICAL_ADDRESS);
+NDIS_STATUS NTAPI NdisMRegisterScatterGatherDma(NDIS_HANDLE, NDIS_SG_DMA_DESCRIPTION *, NDIS_HANDLE *);
+VOID NTAPI NdisMDeregisterScatterGatherDma(NDIS_HANDLE);
+NDIS_STATUS NTAPI NdisMAllocateNetBufferSGList(NDIS_HANDLE, NET_BUFFER *, PVOID, ULONG, PVOID, ULONG);
+VOID NTAPI NdisMFreeNetBufferSGList(NDIS_HANDLE, PSCATTER_GATHER_LIST, NET_BUFFER *);
+VOID NTAPI NdisAllocateSpinLock(NDIS_SPIN_LOCK *);
+VOID NTAPI NdisFreeSpinLock(NDIS_SPIN_LOCK *);
+VOID NTAPI NdisAcquireSpinLock(NDIS_SPIN_LOCK *);
+VOID NTAPI NdisReleaseSpinLock(NDIS_SPIN_LOCK *);
+
 /* lightweight filters */
 typedef struct {
     NDIS_OBJECT_HEADER Header;
