@@ -460,6 +460,7 @@ $(BUILD)/rootfs/apps/ksys64.exe: $(BUILD)/rootfs/apps/synthsys.sys
 $(BUILD)/rootfs/apps/kflt64.exe: $(BUILD)/rootfs/apps/synthflt.sys
 $(BUILD)/rootfs/apps/knet64.exe: $(BUILD)/rootfs/apps/synthvnet.sys $(BUILD)/rootfs/apps/synthlwf.sys \
 	$(BUILD)/rootfs/apps/synthprot.sys
+$(BUILD)/rootfs/apps/kwfp64.exe: $(BUILD)/rootfs/apps/synthwfp.sys
 
 # Windows kernel drivers for the driver host (kernel/ntk)
 $(BUILD)/rootfs/apps/synthtst.sys $(BUILD)/rootfs/apps/synthhw.sys $(BUILD)/rootfs/apps/synthpnp.sys $(BUILD)/rootfs/apps/synthsys.sys: $(BUILD)/rootfs/apps/%.sys: programs/win64/drv/%.c
@@ -482,6 +483,21 @@ ifneq ($(W64CC),)
 	@$(W64CC:gcc=dlltool) -d programs/win64/drv/fltmgr.def -l $(BUILD)/libfltmgr.a
 	@$(W64CC) -I/usr/share/mingw-w64/include/ddk -O2 -s -nostdlib -shared -Wl,--subsystem,native \
 		-Wl,--entry,DriverEntry -o $@ $< $(BUILD)/libfltmgr.a -lntoskrnl -lhal
+	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
+else
+	@echo "  COPY    programs/win64/prebuilt/$(@F)"
+	@cp programs/win64/prebuilt/$(@F) $@
+endif
+
+# a Windows Filtering Platform callout driver: imports FWPKCLNT.SYS, which mingw has neither headers nor an
+# import library for
+$(BUILD)/rootfs/apps/synthwfp.sys: programs/win64/drv/synthwfp.c programs/win64/drv/fwpk.h programs/win64/drv/fwpkclnt.def
+	@mkdir -p $(@D)
+ifneq ($(W64CC),)
+	@echo "  W64CC   $< (WFP callout driver)"
+	@$(W64CC:gcc=dlltool) -d programs/win64/drv/fwpkclnt.def -l $(BUILD)/libfwpkclnt.a
+	@$(W64CC) -I/usr/share/mingw-w64/include/ddk -O2 -s -nostdlib -shared -Wl,--subsystem,native \
+		-Wl,--entry,DriverEntry -o $@ $< $(BUILD)/libfwpkclnt.a -lntoskrnl -lhal
 	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
 else
 	@echo "  COPY    programs/win64/prebuilt/$(@F)"

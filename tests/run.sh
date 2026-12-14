@@ -1826,6 +1826,22 @@ grep "wfp64 persistent" /tmp/wfp64.txt
 wfp64 persistent 0x8032000b
 grep "wfp64 close" /tmp/wfp64.txt
 wfp64 close 0x0 connect 10013 reopen 0x0 sublayer 0x80320007 mine 0 connect 0
+kwfp64 > /tmp/kwfp.txt; grep "kwfp start" /tmp/kwfp.txt
+kwfp start 1 err 0
+grep "kwfp setup" /tmp/kwfp.txt
+kwfp setup 1 bfe 3 inject 0x0 register 0x0 id 1 open 0x0 txn 0x0 sublayer 0x0 callout 0x0 same 1 absent 0x0 filters 0x0 0x0 commit 0x0 adds 1
+grep "kwfp connect" /tmp/kwfp.txt
+kwfp connect 47101 10013 47102 0 47103 0 47105 10013 47106 0 47107 0 calls 4
+grep "kwfp classify" /tmp/kwfp.txt
+kwfp classify layer 48 count 41 protocol 6 addr 1 port 47107 app 1 pid 1 rights 1 context 1 callout 1 filter 1
+grep "kwfp callout" /tmp/kwfp.txt
+kwfp callout open 0x0 get 0x0 id 1
+grep "kwfp mine" /tmp/kwfp.txt
+kwfp mine 0x0 0x0 0x0 0x0 notified 1 connect 47102 0 47103 10013 47104 10013
+grep "kwfp closed" /tmp/kwfp.txt
+kwfp closed deleted 1 connect 47104 0
+grep "kwfp stopped" /tmp/kwfp.txt
+kwfp stopped 1 connect 47101 0 callout 0x80320001
 wfp32 > /tmp/wfp32.txt; grep "wfp32 open" /tmp/wfp32.txt
 wfp32 open 0x0
 grep "wfp32 setup" /tmp/wfp32.txt
@@ -2234,12 +2250,12 @@ left-0-0
 EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
         "$work/cases" | sed -e 's|^1  /tmp/auto.txt$|  /tmp/auto.txt|' > "$work/cases.native" &&
         mv "$work/cases.native" "$work/cases"
 elif [ "$NO_WIN64" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
         "$work/cases" > "$work/cases.native" && mv "$work/cases.native" "$work/cases"
 fi
 

@@ -56,6 +56,7 @@ enum {
     WFP_ACTION_CALLOUT_TERMINATING = 0x5003,
     WFP_ACTION_CALLOUT_INSPECTION = 0x6004,
     WFP_ACTION_CALLOUT_UNKNOWN = 0x4005,
+    WFP_ACTION_CONTINUE = 0x2006,
 };
 
 /* FWPM_FILTER_FLAG_* */
@@ -83,6 +84,7 @@ struct wfp_filter {
     uint8_t key[16], layer[16], sublayer[16], provider[16], callout[16];
     uint64_t id, weight;     /* the engine's id and the effective weight it gave the filter */
     uint64_t weight_value;   /* the weight as the program gave it, of type weight_type */
+    uint64_t context;        /* the filter's rawContext, which the engine hands to callouts */
     uint32_t weight_type, flags, action, nconds, has_provider, reserved;
     char name[64], desc[64];
     struct wfp_cond conds[WFP_MAX_CONDS];
@@ -99,6 +101,7 @@ struct wfp_object {
 struct wfp_values {
     uint8_t layer[16];
     uint32_t local_ip, remote_ip, local_port, remote_port, protocol, flags;
+    uint32_t pid;       /* the program's process id */
     char app[WFP_TEXT]; /* the program's application id, lower case, "" when unknown */
 };
 
@@ -126,6 +129,21 @@ uint32_t wfp_filter_add(uint32_t session, struct wfp_filter *f); /* sets f->id, 
 uint32_t wfp_filter_delete(uint32_t session, const uint8_t *key, uint64_t id); /* by key, or by id if key is NULL */
 uint32_t wfp_filter_get(const uint8_t *key, uint64_t id, struct wfp_filter *out);
 int wfp_filter_next(int at, struct wfp_filter *out); /* the filter after slot at (start at -1); -1 at the end */
+
+/* kernel callouts (fwpkclnt.sys in the driver host, 64-bit kernel only): a driver's classify function answers for
+   each filter whose action names its callout, and its notify function hears of each such filter added (0) or
+   deleted (1); a nonzero answer to an add refuses the filter with that status. The callout's id is shared with
+   the management object of the same key, whichever comes first. */
+struct wfp_classify {
+    uint32_t action; /* in WFP_ACTION_CONTINUE; out BLOCK, PERMIT or CONTINUE */
+    bool hard;       /* out: the callout took away the right of lower-weight filters to change it */
+};
+typedef void (*wfp_classify_fn)(void *ctx, const struct wfp_values *v, const struct wfp_filter *f,
+                                struct wfp_classify *out);
+typedef uint32_t (*wfp_notify_fn)(void *ctx, int type, const struct wfp_filter *f);
+uint32_t wfp_callout_register(const uint8_t *key, wfp_classify_fn classify, wfp_notify_fn notify, void *ctx,
+                              uint32_t *id);
+uint32_t wfp_callout_unregister(const uint8_t *key, uint32_t id); /* by key, or by id if key is NULL */
 
 /* the decision at an ALE layer: true to block; *by is the filter that decided (0 when none did) */
 bool wfp_blocks(const struct wfp_values *v, uint64_t *by);

@@ -4035,6 +4035,7 @@ struct ntk_export {
 #include "ndis.inc"
 #include "ndisflt.inc"
 #include "ndisprot.inc"
+#include "wfpk.inc"
 
 #define E(n)                                                                                                 \
     {                                                                                                        \
@@ -4356,7 +4357,7 @@ static const struct ntk_export ntk_exports[] = {
     A("IoDriverObjectType", &v_type_ptr),
     A("SeExports", &v_se_exports_ptr),
     NTMORE_EXPORTS, NTPROC_EXPORTS, NTSEH_EXPORTS, NTEXTRA_EXPORTS, NTFLT_EXPORTS, NDIS_EXPORTS, NDISFLT_EXPORTS,
-    NDISPROT_EXPORTS,
+    NDISPROT_EXPORTS, WFPK_EXPORTS,
 };
 
 static void *pe_export_unused __attribute__((used)) =
@@ -4409,7 +4410,7 @@ static bool known_dll(const char *dll)
            !str_casecmp(dll, "ntdll.dll") || !str_ncasecmp(dll, "ext-ms-win-", 11) ||
            !str_ncasecmp(dll, "api-ms-win-", 11) || !str_casecmp(dll, "wdfldr.sys") ||
            !str_casecmp(dll, "wpprecorder.sys") ||
-           !str_casecmp(dll, "fltmgr.sys") || !str_casecmp(dll, "ndis.sys");
+           !str_casecmp(dll, "fltmgr.sys") || !str_casecmp(dll, "ndis.sys") || !str_casecmp(dll, "fwpkclnt.sys");
 }
 
 int ntk_load(const char *service, const char *path)
@@ -4548,6 +4549,7 @@ int ntk_unload(const char *service)
         timers_drop(d->image, d->size);
         threads_drop(d->image, d->size);
         interrupts_drop(d->image, d->size);
+        wfpk_drop(d->image, d->size);
         kfree(d->obj);
         kfree_pages(d->image);
         d->used = false;
