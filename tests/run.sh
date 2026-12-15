@@ -1856,6 +1856,30 @@ grep "kvio traffic" /tmp/kvio.txt
 kvio traffic interrupts 1 dpcs 1 sent 1 done 1 received 1 returned 1 pieces 1 restarts 1
 grep "kvio stopped" /tmp/kvio.txt
 kvio stopped 1 adapter gone 1 control gone 1
+kusb64 > /tmp/kusb.txt; grep "usb device" /tmp/kusb.txt
+usb device USB\VID_0403&PID_6001&REV_0400 compat USB\Class_FF&SubClass_FF&Prot_FF class USB service -
+grep "usb install" /tmp/kusb.txt
+usb install 1 copied 1 err 0 reboot 0
+grep "usb device" /tmp/kusb.txt
+usb device USB\VID_0403&PID_6001&REV_0400 compat USB\Class_FF&SubClass_FF&Prot_FF class Ports service SynthUsb
+grep "usb service" /tmp/kusb.txt
+usb service 1 state 4
+grep "usb state" /tmp/kusb.txt
+usb state 1 started 1 ids 1 select 0 pipes 2 vendor 6 high 0 port 3 product 1
+grep "usb bus" /tmp/kusb.txt
+usb bus 0 frame 1 hwid 1 type 1
+grep "usb echo" /tmp/kusb.txt
+usb echo 1 bytes 77 same 1
+grep "usb reads" /tmp/kusb.txt
+usb reads 1 timeouts 0 status bytes 1
+grep "usb idle" /tmp/kusb.txt
+usb idle 1 status c0000120 length 0 cancelled 1
+grep "usb unplug" /tmp/kusb.txt
+usb unplug echo 0 error 1 gone 1
+grep "usb list" /tmp/kusb.txt
+usb list 0
+grep "usb stop" /tmp/kusb.txt
+usb stop 1 state 1 removed 1 gone 1
 wfp32 > /tmp/wfp32.txt; grep "wfp32 open" /tmp/wfp32.txt
 wfp32 open 0x0
 grep "wfp32 setup" /tmp/wfp32.txt
@@ -2264,12 +2288,12 @@ left-0-0
 EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
         "$work/cases" | sed -e 's|^1  /tmp/auto.txt$|  /tmp/auto.txt|' > "$work/cases.native" &&
         mv "$work/cases.native" "$work/cases"
 elif [ "$NO_WIN64" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
         "$work/cases" > "$work/cases.native" && mv "$work/cases.native" "$work/cases"
 fi
 
@@ -2288,8 +2312,15 @@ python3 -I tests/davserver.py "$((mailport + 2))" >/dev/null 2>&1 &
 v6peer="$v6peer $!"
 python3 -I tests/smbserver.py "$smbport" >/dev/null 2>&1 &
 v6peer="$v6peer $!"
+# a USB serial adapter (QEMU's usb-serial, an FTDI FT232) with a loopback plug: tests/usbecho.py, listening before
+# QEMU connects to it
+usbport=$((mailport + 5))
+python3 -I tests/usbecho.py "$usbport" "$work/usbecho.ready" >/dev/null 2>&1 &
+v6peer="$v6peer $!"
+for i in $(seq 50); do [ -e "$work/usbecho.ready" ] && break; sleep 0.1; done
 timeout 300 "$qemu" -drive format=raw,file="$work/disk.img" -drive format=raw,file="$work/fat.img" $foreign -m 64 \
     -device qemu-xhci,id=usb -device usb-kbd,bus=usb.0 -nic user,model=e1000 -display none -serial stdio \
+    -chardev socket,id=us,host=127.0.0.1,port=$usbport -device usb-serial,bus=usb.0,chardev=us \
     -netdev socket,id=v6,udp=127.0.0.1:$v6port,localaddr=127.0.0.1:$((v6port + 1)) \
     -device e1000,netdev=v6,mac=52:54:00:12:34:57 -device edu \
     -netdev user,id=vn,net=10.0.3.0/24 -device virtio-net-pci,netdev=vn,mac=52:54:00:12:34:58 < "$work/input" > "$work/output" 2>&1
