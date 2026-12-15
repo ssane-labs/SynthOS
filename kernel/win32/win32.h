@@ -135,6 +135,8 @@ enum w32_object_type {
     WH_SNAPSHOT,
     WH_AFD,
     WH_KDEV, /* a device a kernel driver created (\\.\Name); value is the driver host's handle */
+    WH_FLTPORT, /* a minifilter's communication port (fltlib.dll); value is the driver host's handle */
+    WH_WFP,     /* a Windows Filtering Platform engine session (fwpuclnt.dll); value is the session */
 };
 
 enum w32_engine {
@@ -190,6 +192,7 @@ struct w32_object {
     uint32_t name_serial;
     struct w32_sync *sync;
     struct reg_key *key;
+    uint64_t flt_file; /* the file object the minifilters know this open by (filter.c) */
 };
 
 /* the state of an event, mutex or semaphore once a handle to it is in more than one process */
@@ -570,7 +573,9 @@ bool w32_handle_close(HANDLE h);
 int w32_path(const char *win, char *out, size_t cap);
 DWORD w32_drive_mask(void);
 bool w32_wmi_create(const void *clsid, uint64_t out, uint32_t *hr);
+bool w32_netcfg_create(const void *clsid, uint64_t out, uint32_t *hr); /* netcfgx.dll's CNetCfg */
 void w32_path_to_win(const char *vfs_path, char *out, size_t cap);
+void w32_wfp_app_id(char *out, size_t cap); /* the running program's WFP application id (wfp.c) */
 
 int w32_acp(void);
 size_t w32_wide_to_cp(const WCHAR *w, int wlen, char *out, size_t cap, int codepage);
@@ -728,6 +733,16 @@ int msiexec_main(struct shell *sh, int argc, char **argv);
 int w32_split_args(const char *line, char *buf, char **argv, int max);
 char **w32_crt_errlist(int *count);
 int w32_reg_subkeys(const char *path, void (*fn)(const char *name, void *ctx), void *ctx);
+/* netcfgx.dll: a network component (a NetService such as a filter driver, NetTrans, NetClient) installed from the
+   staged INF whose models name it; hkr is the component's own key, which HKR stands for */
+struct w32_net_component {
+    char desc[128], cls[40], inf[64], section[128];
+    char services[4][64]; /* what its .Services section added */
+    int nservices;
+    uint32_t characteristics;
+};
+uint32_t w32_inf_find_component(const char *id, struct w32_net_component *c);
+uint32_t w32_inf_install_component(const char *id, const char *hkr, struct w32_net_component *c);
 int w32_reg_values(const char *path, void (*fn)(const char *name, void *ctx), void *ctx);
 const char *w32_engine_environment(enum w32_engine e);
 bool w64_setup(void);
@@ -889,5 +904,24 @@ uint32_t WINAPI w32_secerr11();
 uint32_t WINAPI w32_secerr12();
 uint32_t WINAPI w32_secerr13();
 uint32_t WINAPI w32_secerr14();
+
+#if defined(SYNTH_X32) || defined(SYNTH_W32SIG)
+#include <synth/ntk.h>
+/* a file operation on its way through the minifilters (filter.c) */
+struct w32_flt {
+    struct ntk_fop op;
+    bool active;
+    char win[PATH_MAX_LEN], target[PATH_MAX_LEN];
+};
+bool w32_flt_open_pre(struct w32_flt *f, const char *vfs, DWORD access, DWORD disposition, DWORD flags);
+bool w32_flt_open_post(struct w32_flt *f, int err, struct w32_object *o);
+bool w32_flt_rw_pre(struct w32_flt *f, struct w32_object *o, bool write, void **buf, DWORD *n, DWORD *done);
+long w32_flt_rw_post(struct w32_flt *f, long got);
+bool w32_flt_change_pre(struct w32_flt *f, const char *vfs, const char *vfs_target, bool replace);
+void w32_flt_change_post(struct w32_flt *f, int err);
+void w32_flt_close(struct w32_object *o);
+void w32_fltport_poll(void);
+void w32_fltport_closed(HANDLE h);
+#endif
 
 #endif

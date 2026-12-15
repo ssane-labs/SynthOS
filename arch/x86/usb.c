@@ -181,7 +181,11 @@ static int enumerate(struct usb_device *dev)
         return err;
     dev->vendor = (uint16_t)(desc[8] | desc[9] << 8);
     dev->product = (uint16_t)(desc[10] | desc[11] << 8);
+    dev->release = (uint16_t)(desc[12] | desc[13] << 8);
     dev->cls = desc[4];
+    dev->subclass = desc[5];
+    dev->protocol = desc[6];
+    dev->serial_index = desc[16];
     uint8_t head[9];
     if ((err = usb_control(dev, USB_DIR_IN, USB_GET_DESCRIPTOR, 0x0200, 0, head, 9)))
         return err;
@@ -208,6 +212,46 @@ static int enumerate(struct usb_device *dev)
         return err;
     return 0;
 }
+
+#ifdef __x86_64__
+void (*usb_free_hook)(struct usb_device *dev, bool gone);
+
+static bool unclaimed(const struct usb_device *dev)
+{
+    if (dev->is_hub || dev->gone)
+        return false;
+    for (int i = 0; i < dev->interface_count; i++)
+        if (dev->bound[i])
+            return false;
+    return true;
+}
+
+int usb_free_devices(struct usb_free *out, int max)
+{
+    int n = 0;
+    for (int i = 0; i < MAX_DEVICES && n < max; i++) {
+        struct usb_device *d = devices[i];
+        if (!d || !unclaimed(d))
+            continue;
+        struct usb_free *f = &out[n++];
+        memset(f, 0, sizeof(*f));
+        f->handle = (uint64_t)(uintptr_t)d;
+        f->vendor = d->vendor;
+        f->product = d->product;
+        f->release = d->release;
+        const struct usb_interface *k = d->interface_count ? &d->interfaces[0] : NULL;
+        f->cls = d->cls ? d->cls : k ? k->cls : 0; /* a device that names its class per interface: the first one's */
+        f->subclass = d->cls ? d->subclass : k ? k->subclass : 0;
+        f->protocol = d->cls ? d->protocol : k ? k->protocol : 0;
+        f->serial_index = d->serial_index;
+        f->port = d->port;
+        f->root_port = d->root_port;
+        f->route = d->route;
+        str_copy(f->name, d->name, sizeof(f->name));
+    }
+    return n;
+}
+#endif
 
 struct usb_device *usb_attach(struct usb_host *host, struct usb_device *parent, int port, int root_port, int speed)
 {
@@ -241,6 +285,10 @@ struct usb_device *usb_attach(struct usb_host *host, struct usb_device *parent, 
                 break;
             }
     klog("usb: %s (%04x:%04x) on %s port %d", dev->name, dev->vendor, dev->product, host->name, port);
+#ifdef __x86_64__
+    if (usb_free_hook && unclaimed(dev))
+        usb_free_hook(dev, false);
+#endif
     return dev;
 }
 
@@ -249,6 +297,10 @@ void usb_detach(struct usb_device *dev)
     for (int i = 0; i < MAX_DEVICES; i++)
         if (devices[i] && devices[i]->parent == dev)
             usb_detach(devices[i]);
+#ifdef __x86_64__
+    if (usb_free_hook && unclaimed(dev))
+        usb_free_hook(dev, true);
+#endif
     dev->gone = true;
     for (int i = 0; i < dev->interface_count; i++)
         if (dev->bound[i] && dev->bound[i]->detach)

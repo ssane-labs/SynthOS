@@ -63,19 +63,24 @@ static uint32_t WINAPI CM_Connect_MachineW(const uint16_t *name, uint32_t *machi
 
 STUB(SetupDiOpenDevRegKey, 6, 0xffffffffu, ERROR_NOT_FOUND)
 STUB(SetupDiOpenDeviceInterfaceW, 4, 0, ERROR_NO_SUCH_DEVINST)
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* the 64-bit kernel's are in devtree.c */
 STUB(SetupDiCallClassInstaller, 3, 0, ERROR_NO_SUCH_DEVINST)
 STUB(SetupDiRemoveDevice, 2, 0, ERROR_NO_SUCH_DEVINST)
+#endif
 STUB(SetupDiSetClassInstallParamsW, 4, 0, ERROR_NO_SUCH_DEVINST)
 
 static const struct w32_export setupapi_exports[] = {
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG)
     W32_FN(SetupDiCallClassInstaller),
     W32_FN(SetupDiRemoveDevice),
+#endif
     W32_FN(SetupDiSetClassInstallParamsW),
     W32_AS("SetupDiSetClassInstallParamsA", SetupDiSetClassInstallParamsW),
     W32_FN(SetupDiOpenDevRegKey),
     W32_FN(SetupDiOpenDeviceInterfaceW),
 };
 
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* the 64-bit kernel has the real hid.dll (hid.c) */
 /* hid: no HID devices are opened through Windows paths */
 STUB(HidD_GetAttributes, 2, 0, ERROR_NOT_SUPPORTED)
 STUB(HidD_GetPreparsedData, 2, 0, ERROR_NOT_SUPPORTED)
@@ -111,6 +116,8 @@ static const struct w32_export hid_exports[] = {
     W32_FN(HidP_GetUsagesEx),
     W32_FN(HidP_GetLinkCollectionNodes),
 };
+
+#endif
 
 STUB(CM_Get_DevNode_PropertyW, 6, CR_NO_SUCH_DEVNODE, 0)
 static const struct w32_export cfgmgr32_exports[] = {
@@ -680,7 +687,9 @@ W32_EXPORTS(probe_secur32_module, "secur32.dll", probe_secur32);
 W32_EXPORTS(probe_ws2_32_module, "ws2_32.dll", probe_ws2_32);
 W32_EXPORTS(probe_oleaut32_module, "oleaut32.dll", probe_oleaut32);
 W32_EXPORTS(setupapi_module, "setupapi.dll", setupapi_exports);
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG)
 W32_EXPORTS(hid_module, "hid.dll", hid_exports);
+#endif
 W32_EXPORTS(cfgmgr32_module, "cfgmgr32.dll", cfgmgr32_exports);
 W32_EXPORTS(wintrust_module, "wintrust.dll", wintrust_exports);
 W32_EXPORTS(wevtapi_module, "wevtapi.dll", wevtapi_exports);

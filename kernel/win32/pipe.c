@@ -558,6 +558,9 @@ void w32_io_poll(void)
     if (w32->net_watch)
         w32_winsock_poll();
     w32->io_seen = w32->io_gen;
+#ifdef __x86_64__
+    w32_fltport_poll();
+#endif
     for (struct pending_io **pp = &pending; *pp;) {
         struct pending_io *p = *pp;
         if (p->proc != w32) {
