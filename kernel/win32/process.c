@@ -234,7 +234,7 @@ bool w32_handle_close(HANDLE h)
         return false;
     if (--o->refs > 0)
         return true;
-    if (o->type == WH_PIPE)
+    if (o->type == WH_PIPE || o->type == WH_KDEV)
         w32_io_drop(h);
 #ifdef __x86_64__
     if (o->type == WH_FLTPORT)

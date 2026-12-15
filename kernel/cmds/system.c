@@ -781,3 +781,54 @@ COMMAND(lsusb, "usb", "system", "lsusb", "list USB devices")
     }
     return 0;
 }
+
+#ifdef __x86_64__
+static int hex4(const char *s)
+{
+    int v = 0, n = 0;
+    for (; *s && n < 4; s++, n++) {
+        int c = *s >= '0' && *s <= '9' ? *s - '0' : (*s | 32) >= 'a' && (*s | 32) <= 'f' ? (*s | 32) - 'a' + 10 : -1;
+        if (c < 0)
+            return -1;
+        v = v * 16 + c;
+    }
+    return n == 4 && !*s ? v : -1;
+}
+
+COMMAND(usbdriver, NULL, "system", "usbdriver vendor:product|port windows|system",
+        "hand a USB device to Windows drivers and programs, or give it back to the system")
+{
+    if (argc != 3 || (strcmp(argv[2], "windows") && strcmp(argv[2], "system"))) {
+        sh_puts(sh, "usage: usbdriver vendor:product|port windows|system\n");
+        return 1;
+    }
+    int vendor = -1, product = -1, port = 0;
+    const char *colon = strchr(argv[1], ':');
+    if (colon && colon - argv[1] == 4) {
+        char v[5];
+        memcpy(v, argv[1], 4);
+        v[4] = 0;
+        vendor = hex4(v);
+        product = hex4(colon + 1);
+        if (vendor < 0 || product < 0) {
+            sh_printf(sh, "usbdriver: not a vendor:product pair: %s\n", argv[1]);
+            return 1;
+        }
+    } else {
+        for (const char *c = argv[1]; *c; c++) {
+            if (*c < '0' || *c > '9') {
+                sh_printf(sh, "usbdriver: not a port or vendor:product pair: %s\n", argv[1]);
+                return 1;
+            }
+            port = port * 10 + (*c - '0');
+        }
+    }
+    bool windows = !strcmp(argv[2], "windows");
+    if (hal_usb_give(vendor, product, port, windows)) {
+        sh_printf(sh, "usbdriver: no USB device %s\n", argv[1]);
+        return 1;
+    }
+    sh_printf(sh, "%s: %s\n", argv[1], windows ? "with Windows drivers" : "with the system's drivers");
+    return 0;
+}
+#endif

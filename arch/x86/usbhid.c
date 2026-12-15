@@ -233,7 +233,24 @@ struct parser {
     int usage_count;
     uint32_t usage_min, usage_max;
     uint32_t bits;
+    int depth;
+    uint32_t app; /* the top-level (application) collection the items are in: its page << 16 | its usage */
 };
+
+/* what the system's own input takes from a collection: a mouse's or pointer's X, Y, wheel and buttons, and the
+   media keys of a consumer control. A game pad, a joystick or a vendor's collection is left for programs and their
+   drivers (kernel/ntk/hidusbk.inc); a descriptor with no collections at all is read as before. */
+static bool pointer_app(uint32_t app)
+{
+    return !app || app == 0x10001 || app == 0x10002 || app >> 16 == 0x0d;
+}
+
+#ifdef __x86_64__
+static bool consumer_app(uint32_t app)
+{
+    return !app || app >> 16 == 0x0c;
+}
+#endif
 
 static uint32_t item_value(const uint8_t *p, int size)
 {
@@ -274,7 +291,7 @@ static void input_item(struct hid *h, struct parser *ps, uint32_t flags)
     for (int i = 0; i < ps->usage_count; i++)
         pan |= ps->usages[i] == 0x238;
     if (ps->page == 0x0c && !(flags & 1) && !h->cons.present && ps->size && ps->size <= 16 && !pan &&
-        !(flags & 4)) {
+        !(flags & 4) && consumer_app(ps->app)) {
         h->cons = (struct field){.offset = (uint16_t)ps->bits, .size = (uint8_t)ps->size, .present = true};
         h->cons_id = ps->id;
         h->cons_array = !(flags & 2);
@@ -285,7 +302,7 @@ static void input_item(struct hid *h, struct parser *ps, uint32_t flags)
         return;
     }
 #endif
-    if (h->x.present && ps->id != h->report_id) {
+    if ((h->x.present && ps->id != h->report_id) || !pointer_app(ps->app)) {
         ps->bits += ps->size * ps->count;
         return;
     }
@@ -332,6 +349,14 @@ static bool parse_report(struct hid *h, const uint8_t *p, int length)
         if (type == 0) {
             if (tag == 8)
                 input_item(h, &ps, item_value(v, size));
+            if (tag == 10) { /* Collection: an application one at the top names what the device is */
+                if (ps.depth++ == 0) {
+                    uint32_t u = ps.usage_count ? ps.usages[0] : ps.usage_min;
+                    ps.app = (uint32_t)ps.page << 16 | u;
+                }
+            } else if (tag == 12 && ps.depth > 0) { /* End Collection */
+                ps.depth--;
+            }
             ps.usage_count = 0;
             ps.usage_min = ps.usage_max = 0;
         } else if (type == 1) {

@@ -469,7 +469,7 @@ static bool root_property(const struct dt_dev *d, DWORD prop, char *text, size_t
     case SPDRP_FRIENDLYNAME:
         if (!enum_value(d, prop == SPDRP_FRIENDLYNAME ? "FriendlyName" : "DeviceDesc", text, cap) &&
             !enum_value(d, "DeviceDesc", text, cap))
-            str_copy(text, d->desc, cap);
+            str_copy(text, d->ucls == 3 ? "USB Input Device" : d->desc, cap);
         return true;
     case SPDRP_HARDWAREID:
     case SPDRP_COMPATIBLEIDS:
@@ -602,6 +602,18 @@ void w32_dev_hid_remove(int index)
     }
 }
 
+/* the driver of a USB device: the one a driver package installed for it, else, for a HID device (a game
+   controller, a joystick, a vendor's input device), the in-box HidUsb as Windows' input.inf gives it */
+static bool usb_driver_of(const struct dt_dev *d, char *text, size_t cap)
+{
+    if (enum_value(d, "Service", text, cap))
+        return true;
+    if (d->ucls != 3)
+        return false;
+    str_copy(text, "HidUsb", cap);
+    return true;
+}
+
 /* a USB device's values, as Windows' USB hub driver gives them */
 static bool usb_property(const struct dt_dev *d, DWORD prop, char *text, size_t cap, DWORD *type, DWORD *number)
 {
@@ -610,7 +622,7 @@ static bool usb_property(const struct dt_dev *d, DWORD prop, char *text, size_t 
     case SPDRP_FRIENDLYNAME:
         if (!enum_value(d, prop == SPDRP_FRIENDLYNAME ? "FriendlyName" : "DeviceDesc", text, cap) &&
             !enum_value(d, "DeviceDesc", text, cap))
-            str_copy(text, d->desc, cap);
+            str_copy(text, d->ucls == 3 ? "USB Input Device" : d->desc, cap);
         return true;
     case SPDRP_HARDWAREID:
         *type = REG_MULTI_SZ;
@@ -623,10 +635,10 @@ static bool usb_property(const struct dt_dev *d, DWORD prop, char *text, size_t 
                   d->ucls, d->usub, d->uproto, d->ucls, d->usub, d->ucls);
         return true;
     case SPDRP_SERVICE:
-        return enum_value(d, "Service", text, cap);
+        return usb_driver_of(d, text, cap);
     case SPDRP_MFG:
         if (!enum_value(d, "Mfg", text, cap))
-            str_copy(text, "(Standard USB Host Controller)", cap);
+            str_copy(text, d->ucls == 3 ? "(Standard system devices)" : "(Standard USB Host Controller)", cap);
         return true;
     case SPDRP_LOCATION_INFORMATION:
         ksnprintf(text, cap, "Port_#%04d.Hub_#%04d", d->port, 1);
@@ -647,7 +659,7 @@ static bool usb_property(const struct dt_dev *d, DWORD prop, char *text, size_t 
         return true;
     case SPDRP_INSTALL_STATE:
         *type = REG_DWORD;
-        *number = enum_value(d, "Service", text, cap) ? 0 : 3;
+        *number = usb_driver_of(d, text, cap) ? 0 : 3;
         text[0] = 0;
         return true;
     default:

@@ -381,11 +381,19 @@ static BOOL WINAPI GetProcessIoCounters(HANDLE process, uint64_t *io)
 }
 
 #ifdef __x86_64__
-/* driver requests finish before they return, so an OVERLAPPED one is complete at once */
-static BOOL kdev_rw(struct w32_object *o, void *buf, DWORD n, DWORD *done, uint32_t *ov, bool write)
+/* a driver's read or write; an OVERLAPPED one the driver keeps (a gamepad's next report) goes on while the
+   program works, and its event or completion port says when it ends */
+static BOOL kdev_rw(HANDLE h, struct w32_object *o, void *buf, DWORD n, DWORD *done, uint32_t *ov, bool write)
 {
     uint32_t got = 0;
-    int st = ntk_rw((int)o->value, write, (uint64_t)(uintptr_t)buf, n, &got);
+    uint64_t kio = 0;
+    int st = ov ? ntk_rw_start((int)o->value, write, (uint64_t)(uintptr_t)buf, n, &got, &kio)
+                : ntk_rw((int)o->value, write, (uint64_t)(uintptr_t)buf, n, &got);
+    if (kio) {
+        w32_kdev_pending(h, kio, ov);
+        w32_set_error(997); /* ERROR_IO_PENDING */
+        return FALSE;
+    }
     if (done)
         *done = got;
     if (ov)
@@ -453,7 +461,7 @@ static BOOL WINAPI ReadFile(HANDLE h, void *buf, DWORD n, DWORD *read, void *ove
         *read = 0;
 #ifdef __x86_64__
     if (o && o->type == WH_KDEV)
-        return kdev_rw(o, buf, n, read, ov, false);
+        return kdev_rw(h, o, buf, n, read, ov, false);
 #endif
     if (ov && o && o->type == WH_PIPE) {
         int e = w32_pipe_overlapped(h, o, buf, n, read, ov, false);
@@ -506,7 +514,7 @@ static BOOL WINAPI WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written,
         *written = 0;
 #ifdef __x86_64__
     if (o && o->type == WH_KDEV)
-        return kdev_rw(o, (void *)buf, n, written, ov, true);
+        return kdev_rw(h, o, (void *)buf, n, written, ov, true);
 #endif
     if (ov && o && o->type == WH_PIPE) {
         int e = w32_pipe_overlapped(h, o, (void *)buf, n, written, ov, true);

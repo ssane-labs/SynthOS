@@ -2,6 +2,9 @@
 #include <synth/fmt.h>
 #include <synth/hal.h>
 #include <synth/heap.h>
+#ifdef __x86_64__
+#include <synth/ntk.h>
+#endif
 #include <synth/stream.h>
 #include <synth/string.h>
 #include <synth/vfs.h>
@@ -508,6 +511,7 @@ struct pending_io {
     DWORD n;
     uint32_t *ov;
     bool connect;
+    uint64_t kio; /* a Windows driver's request (ntk_rw_start), on a device handle */
     struct pending_io *next;
 };
 
@@ -542,7 +546,7 @@ static void pending_add(HANDLE h, struct w32_pipe *pipe, uint8_t *buf, DWORD n, 
     struct pending_io *p = kzalloc(sizeof(*p));
     if (!p)
         return;
-    *p = (struct pending_io){w32, pipe, h, buf, n, ov, connect, NULL};
+    *p = (struct pending_io){w32, pipe, h, buf, n, ov, connect, 0, NULL};
     struct pending_io **tail = &pending;
     while (*tail)
         tail = &(*tail)->next;
@@ -569,6 +573,19 @@ void w32_io_poll(void)
         }
         struct w32_object *o = w32_handle_get(p->handle);
         uint32_t status = STATUS_PENDING, bytes = 0;
+#ifdef __x86_64__
+        if (p->kio) {
+            status = (uint32_t)ntk_rw_poll(p->kio, &bytes);
+            if (status == STATUS_PENDING) {
+                pp = &p->next;
+                continue;
+            }
+            *pp = p->next;
+            w32_io_complete(o, p->ov, status, bytes, false);
+            kfree(p);
+            continue;
+        }
+#endif
         if (!o || o->type != WH_PIPE) {
             status = STATUS_CANCELLED;
         } else if (p->connect) {
@@ -603,7 +620,12 @@ void w32_io_drop(HANDLE h)
             continue;
         }
         *pp = p->next;
-        w32_io_complete(o, p->ov, STATUS_CANCELLED, 0, false);
+        uint32_t status = STATUS_CANCELLED, bytes = 0;
+#ifdef __x86_64__
+        if (p->kio)
+            status = (uint32_t)ntk_rw_cancel(p->kio, &bytes);
+#endif
+        w32_io_complete(o, p->ov, status, bytes, false);
         kfree(p);
     }
 }
@@ -617,6 +639,10 @@ void w32_io_forget(struct w32_process *proc)
             continue;
         }
         *pp = p->next;
+#ifdef __x86_64__
+        if (p->kio)
+            ntk_rw_cancel(p->kio, NULL);
+#endif
         kfree(p);
     }
 }
@@ -631,12 +657,36 @@ bool w32_io_cancel(HANDLE h, const uint32_t *ov)
             continue;
         }
         *pp = p->next;
-        w32_io_complete(w32_handle_get(h), p->ov, STATUS_CANCELLED, 0, false);
+        uint32_t status = STATUS_CANCELLED, bytes = 0;
+#ifdef __x86_64__
+        if (p->kio) /* a driver may still finish it rather than cancel it */
+            status = (uint32_t)ntk_rw_cancel(p->kio, &bytes);
+#endif
+        w32_io_complete(w32_handle_get(h), p->ov, status, bytes, false);
         kfree(p);
         found = true;
     }
     return found;
 }
+
+#ifdef __x86_64__
+/* an overlapped read or write that a Windows driver keeps: the program's waits ask after it */
+void w32_kdev_pending(HANDLE h, uint64_t kio, uint32_t *ov)
+{
+    struct pending_io *p = kzalloc(sizeof(*p));
+    if (!p) {
+        uint32_t bytes = 0;
+        w32_io_complete(w32_handle_get(h), ov, (uint32_t)ntk_rw_cancel(kio, &bytes), bytes, false);
+        return;
+    }
+    *p = (struct pending_io){.proc = w32, .handle = h, .ov = ov, .kio = kio};
+    struct pending_io **tail = &pending;
+    while (*tail)
+        tail = &(*tail)->next;
+    *tail = p;
+    w32_ov_set(ov, STATUS_PENDING, 0);
+}
+#endif
 
 int w32_pipe_overlapped(HANDLE h, struct w32_object *o, void *buf, DWORD n, DWORD *done, uint32_t *ov, bool write)
 {

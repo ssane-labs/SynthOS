@@ -682,6 +682,22 @@ static void usbk_init(void)
     }
 }
 
+/* from ntk_service, before any driver is loaded: USB devices come and go under watch, and a HID device that the
+   system's own input leaves alone gets the in-box HidUsb (hidusbk.inc) */
+static void usbk_watch(void)
+{
+    if (usb_free_hook || hal_in_interrupt())
+        return;
+    usb_free_hook = usbk_hook;
+    static struct usb_free now[8];
+    int n = usb_free_devices(now, ARRAY_SIZE(now));
+    for (int i = 0; i < n; i++)
+        if (now[i].cls == 3)
+            usb_due = true;
+}
+
+static bool hidusb_create(void);
+
 /* from ntk_service: transfers that came back, devices unplugged (their requests fail, their stacks go), devices
    plugged in that an installed driver serves */
 static void usbk_service(void)
@@ -729,6 +745,8 @@ static void usbk_service(void)
         bool known = false;
         for (int k = 0; k < MAX_PNP; k++)
             known |= pnp[k].pdo && pnp[k].index == i;
+        if (!known && !driver_named(service) && !str_casecmp(service, "HidUsb"))
+            hidusb_create();
         if (!known && driver_named(service))
             ntk_pnp_add(service);
     }

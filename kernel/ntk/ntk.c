@@ -39,6 +39,7 @@ typedef int32_t NTSTATUS;
 #define STATUS_SUCCESS 0
 #define STATUS_PENDING 0x103
 #define STATUS_TIMEOUT 0x102
+#define STATUS_CANCELLED ((NTSTATUS)0xc0000120u)
 #define STATUS_NOT_IMPLEMENTED ((NTSTATUS)0xc0000002u)
 #define STATUS_INVALID_HANDLE ((NTSTATUS)0xc0000008u)
 #define STATUS_INVALID_PARAMETER ((NTSTATUS)0xc000000du)
@@ -2113,10 +2114,13 @@ static bool ndis_attach_due;     /* ndisflt.inc: a filter or protocol driver reg
 static int ndis_modules_running; /* ndisflt.inc: filter modules in a card's data path */
 static void ndis_service(void);
 static void usbk_service(void);
+static void usbk_watch(void);
+static void ntk_prepare(void);
 
 void ntk_service(void)
 {
     static bool busy;
+    usbk_watch();
     if (usb_hooked && !running && !hal_in_interrupt())
         usb_service(); /* devices plugged in or out while a program or a driver waits: the shell is not reading keys */
     if ((!timers_set && !threads_live && !dpcs_queued && !ndis_returns_waiting && !ndis_attach_due &&
@@ -4100,6 +4104,7 @@ struct ntk_export {
 #include "wfpk.inc"
 #include "usbk.inc"
 #include "hidk.inc"
+#include "hidusbk.inc"
 
 #define E(n)                                                                                                 \
     {                                                                                                        \
@@ -4480,13 +4485,19 @@ static bool known_dll(const char *dll)
            !str_casecmp(dll, "usbd.sys") || !str_casecmp(dll, "hidclass.sys");
 }
 
-int ntk_load(const char *service, const char *path)
+/* what every driver needs before its DriverEntry: the export tables, process and exception support */
+static void ntk_prepare(void)
 {
     v_processors = (uint8_t)MIN(hal_cpu_count(), 255);
     more_init(ntk_exports, ARRAY_SIZE(ntk_exports));
     procs_init();
     seh_init();
     extra_init();
+}
+
+int ntk_load(const char *service, const char *path)
+{
+    ntk_prepare();
     usbk_init();
     for (int i = 0; i < MAX_DRIVERS; i++)
         if (drivers[i].used && !str_casecmp(drivers[i].name, service))
@@ -4881,6 +4892,115 @@ int ntk_rw(int h, bool write, uint64_t buf, uint32_t len, uint32_t *done)
     kfree(irp);
     return s;
 }
+/* An overlapped read or write (ReadFile with an OVERLAPPED): the request stays with the driver, as a game's read of
+   a gamepad's next report does, and the program's own waits ask after it (ntk_rw_poll) or take it back
+   (ntk_rw_cancel, CancelIo). The request's buffers live here until it ends. */
+struct ntk_aio {
+    struct irp *irp;
+    struct dispatcher_header done;
+    void *sys;
+    struct mdl *m;
+    uint64_t buf;
+    uint32_t len;
+    int h;
+    bool write;
+};
+
+static int aio_finish(struct ntk_aio *a, uint32_t *done)
+{
+    NTSTATUS s = a->irp->status;
+    uint64_t info = a->irp->information;
+    struct open_file *o = a->h >= 1 && a->h <= MAX_OPEN && opened[a->h - 1].used ? &opened[a->h - 1] : NULL;
+    if (o && s >= 0)
+        o->pos += MIN(info, (uint64_t)a->len);
+    if (a->sys && !a->write && s >= 0)
+        memcpy((void *)(uintptr_t)a->buf, a->sys, MIN((uint32_t)info, a->len));
+    *done = (uint32_t)MIN(info, (uint64_t)a->len);
+    kfree(a->irp);
+    kfree(a->sys);
+    kfree(a->m);
+    kfree(a);
+    return s;
+}
+
+int ntk_rw_start(int h, bool write, uint64_t buf, uint32_t len, uint32_t *done, uint64_t *aio)
+{
+    *done = 0;
+    *aio = 0;
+    if (h < 1 || h > MAX_OPEN || !opened[h - 1].used || opened[h - 1].raw || !opened[h - 1].dev)
+        return ntk_rw(h, write, buf, len, done);
+    if (!world_init())
+        return STATUS_INSUFFICIENT_RESOURCES;
+    struct open_file *o = &opened[h - 1];
+    struct ntk_aio *a = kzalloc(sizeof(*a));
+    struct dev_obj *top = top_of(o->dev);
+    struct irp *irp = a ? IoAllocateIrp(top->stack_size, 0) : NULL;
+    if (!irp) {
+        kfree(a);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    *a = (struct ntk_aio){.irp = irp, .buf = buf, .len = len, .h = h, .write = write};
+    if (o->dev->flags & 4) { /* DO_BUFFERED_IO */
+        a->sys = kzalloc(MAX(len, 1u));
+        if (a->sys && write)
+            memcpy(a->sys, (void *)(uintptr_t)buf, len);
+        irp->system_buffer = a->sys;
+    } else if (o->dev->flags & 0x10) { /* DO_DIRECT_IO */
+        a->m = IoAllocateMdl((void *)(uintptr_t)buf, len, 0, 0, NULL);
+        if (a->m) {
+            mdl_pages(a->m, true, !write);
+            a->m->flags |= MDL_MAPPED_TO_SYSTEM_VA | MDL_PAGES_LOCKED;
+        }
+        irp->mdl = a->m;
+    }
+    irp->user_buffer = (void *)(uintptr_t)buf;
+    irp->requestor_mode = 1;
+    irp->status = STATUS_PENDING;
+    irp->original_file = o->file;
+    irp->user_event = &a->done;
+    struct stack_loc *s = irp->current_stack - 1;
+    *s = (struct stack_loc){0};
+    s->major = write ? IRP_MJ_WRITE : IRP_MJ_READ;
+    s->file = o->file;
+    s->params[0] = len;
+    s->params[2] = o->pos;
+    NTSTATUS st = DRIVER_CALL(IofCallDriver(top, irp));
+    if (st != STATUS_PENDING || a->done.signal)
+        return aio_finish(a, done);
+    *aio = (uint64_t)(uintptr_t)a;
+    return STATUS_PENDING;
+}
+
+int ntk_rw_poll(uint64_t aio, uint32_t *done)
+{
+    struct ntk_aio *a = (struct ntk_aio *)(uintptr_t)aio;
+    *done = 0;
+    if (!a->done.signal)
+        ntk_service();
+    return a->done.signal ? aio_finish(a, done) : STATUS_PENDING;
+}
+
+int ntk_rw_cancel(uint64_t aio, uint32_t *done)
+{
+    struct ntk_aio *a = (struct ntk_aio *)(uintptr_t)aio;
+    uint32_t dropped;
+    if (!done) /* the program is gone: nothing is copied back */
+        done = &dropped, a->len = 0;
+    *done = 0;
+    if (!a->done.signal)
+        DRIVER_CALL((IoCancelIrp(a->irp), 0));
+    for (int i = 0; i < 100 && !a->done.signal; i++) {
+        ntk_service();
+        if (!a->done.signal)
+            hal_sleep_ms(1);
+    }
+    if (a->done.signal)
+        return aio_finish(a, done);
+    /* a driver with no cancel routine keeps it: its buffers stay with it, and nothing waits for it */
+    a->irp->user_event = NULL;
+    return STATUS_CANCELLED;
+}
+
 /* SetFilePointer on a device: FILE_BEGIN, FILE_CURRENT, FILE_END (a disk's size) */
 int ntk_seek(int h, int64_t distance, uint32_t method, uint64_t *pos)
 {
