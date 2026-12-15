@@ -556,6 +556,9 @@ void w32_wait_word(const volatile uint32_t *addr, uint32_t mask, uint32_t value,
 bool w32_logging_errors(void);
 void w32_io_forget(struct w32_process *p);
 void w32_io_drop(HANDLE h);
+#ifdef __x86_64__
+void w32_kdev_pending(HANDLE h, uint64_t kio, uint32_t *ov);
+#endif
 void w32_signal(void);
 void w32_urgent_turn(void);
 void w32_set_urgent(struct w32_thread *t, bool on);

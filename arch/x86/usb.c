@@ -253,6 +253,18 @@ int usb_free_devices(struct usb_free *out, int max)
 }
 #endif
 
+/* the system's own drivers on each interface one of them knows */
+static void bind(struct usb_device *dev)
+{
+    for (int i = 0; i < dev->interface_count; i++)
+        for (size_t k = 0; k < ARRAY_SIZE(drivers); k++)
+            if (drivers[k]->match(dev, &dev->interfaces[i])) {
+                if (drivers[k]->attach(dev, i) == 0)
+                    dev->bound[i] = drivers[k];
+                break;
+            }
+}
+
 struct usb_device *usb_attach(struct usb_host *host, struct usb_device *parent, int port, int root_port, int speed)
 {
     struct usb_device *dev = kzalloc(sizeof(*dev));
@@ -277,13 +289,7 @@ struct usb_device *usb_attach(struct usb_host *host, struct usb_device *parent, 
         kfree(dev);
         return NULL;
     }
-    for (int i = 0; i < dev->interface_count; i++)
-        for (size_t k = 0; k < ARRAY_SIZE(drivers); k++)
-            if (drivers[k]->match(dev, &dev->interfaces[i])) {
-                if (drivers[k]->attach(dev, i) == 0)
-                    dev->bound[i] = drivers[k];
-                break;
-            }
+    bind(dev);
     klog("usb: %s (%04x:%04x) on %s port %d", dev->name, dev->vendor, dev->product, host->name, port);
 #ifdef __x86_64__
     if (usb_free_hook && unclaimed(dev))
@@ -333,6 +339,54 @@ void usb_init(void)
     usb_service();
 }
 
+#ifdef __x86_64__
+/* every transfer of the device's endpoints stopped, so the next owner starts on idle pipes */
+static void stop_endpoints(struct usb_device *dev)
+{
+    for (int i = 0; i < dev->interface_count; i++)
+        for (int k = 0; k < dev->interfaces[i].endpoint_count; k++)
+            if (dev->host->ops->abort)
+                dev->host->ops->abort(dev, dev->interfaces[i].endpoints[k].address);
+}
+
+/* a device handed to Windows drivers (a game controller's or a tablet's own driver, a program that reads it
+   whole), or given back to the system: the hook adds it to the free devices or takes it away as an unplug would */
+int hal_usb_give(int vendor, int product, int port, bool windows)
+{
+    struct usb_device *dev = NULL;
+    for (int i = 0; i < MAX_DEVICES && !dev; i++) {
+        struct usb_device *d = devices[i];
+        if (d && !d->is_hub && !d->gone &&
+            (vendor >= 0 ? d->vendor == vendor && d->product == product : d->port == port))
+            dev = d;
+    }
+    if (!dev)
+        return E_NOENT;
+    if (dev->given == windows)
+        return 0;
+    if (windows) {
+        stop_endpoints(dev);
+        for (int i = 0; i < dev->interface_count; i++) {
+            if (dev->bound[i] && dev->bound[i]->detach)
+                dev->bound[i]->detach(dev, i);
+            dev->bound[i] = NULL;
+        }
+        dev->given = true;
+        klog("usb: %s handed to Windows drivers", dev->name);
+        if (usb_free_hook)
+            usb_free_hook(dev, false);
+    } else {
+        if (usb_free_hook && unclaimed(dev))
+            usb_free_hook(dev, true);
+        stop_endpoints(dev);
+        dev->given = false;
+        bind(dev);
+        klog("usb: %s back with the system's drivers", dev->name);
+    }
+    return 0;
+}
+#endif
+
 int hal_usb_devices(struct usb_info *out, int max)
 {
     int n = 0;
@@ -349,6 +403,8 @@ int hal_usb_devices(struct usb_info *out, int max)
                 str_copy(u->driver, d->bound[k]->name, sizeof(u->driver));
                 break;
             }
+        if (d->given)
+            str_copy(u->driver, "windows", sizeof(u->driver));
         u->vendor = d->vendor;
         u->product = d->product;
         u->speed = d->speed;

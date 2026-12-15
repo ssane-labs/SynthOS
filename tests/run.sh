@@ -1929,6 +1929,30 @@ grep "hid queued" /tmp/khid.txt
 hid queued read 1 bytes 15 buttons 1 2 4
 grep "hid removed" /tmp/khid.txt
 hid removed 1 collections 0 gone 1
+usbdriver 0627:0001 windows
+0627:0001: with Windows drivers
+lsusb | grep Keyboard | grep windows | tr a-z A-Z
+QEMU USB KEYBOARD                480 MB/S WINDOWS
+khidusb64 > /tmp/khidusb.txt; grep "hidusb device" /tmp/khidusb.txt
+hidusb device "USB Input Device" service HidUsb
+grep "hidusb collections" /tmp/khidusb.txt
+hidusb collections 1 desc "HID Keyboard Device"
+grep "hidusb attributes" /tmp/khidusb.txt
+hidusb attributes 1 vid 0627 pid 0001
+grep "hidusb strings" /tmp/khidusb.txt
+hidusb strings "QEMU USB Keyboard" "QEMU"
+grep "hidusb caps" /tmp/khidusb.txt
+hidusb caps 110000 usage 1:6 lengths 9 2
+grep "hidusb input" /tmp/khidusb.txt
+hidusb input report 1 keys 0
+grep "hidusb output" /tmp/khidusb.txt
+hidusb output report 1
+grep "hidusb read" /tmp/khidusb.txt
+hidusb read pending 1 waited 1 cancelled 1
+usbdriver 0627:0001 system
+0627:0001: with the system's drivers
+lsusb | grep Keyboard | tr a-z A-Z
+QEMU USB KEYBOARD                480 MB/S HID
 wfp32 > /tmp/wfp32.txt; grep "wfp32 open" /tmp/wfp32.txt
 wfp32 open 0x0
 grep "wfp32 setup" /tmp/wfp32.txt
@@ -2337,12 +2361,12 @@ left-0-0
 EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
         "$work/cases" | sed -e 's|^1  /tmp/auto.txt$|  /tmp/auto.txt|' > "$work/cases.native" &&
         mv "$work/cases.native" "$work/cases"
 elif [ "$NO_WIN64" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
         "$work/cases" > "$work/cases.native" && mv "$work/cases.native" "$work/cases"
 fi
 

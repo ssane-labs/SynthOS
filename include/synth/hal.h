@@ -155,6 +155,11 @@ struct usb_info {
 };
 
 int hal_usb_devices(struct usb_info *out, int max);
+#ifdef __x86_64__
+/* the USB device `vendor`:`product` (or on `port`, when vendor is negative) handed to Windows drivers, its
+   system driver stopped, or handed back: 0, or E_NOENT when there is no such device */
+int hal_usb_give(int vendor, int product, int port, bool windows);
+#endif
 void hal_net_init(void);
 /* network controllers found without a driver ("8086:15f3 Ethernet, ..."), empty when there are none */
 const char *hal_net_unsupported(void);

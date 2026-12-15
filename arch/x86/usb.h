@@ -59,6 +59,7 @@ struct usb_device {
     char name[48];
     bool gone;
     bool is_hub;
+    bool given; /* handed to Windows drivers (hal_usb_give): the system's own drivers leave it alone */
     int hub_ports;
     uint8_t tt_think;
     int interface_count;

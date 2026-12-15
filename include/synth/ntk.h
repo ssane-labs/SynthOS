@@ -24,6 +24,11 @@ void ntk_net_added(struct netdev *dev);
 void ntk_net_removed(struct netdev *dev);
 int ntk_seek(int h, int64_t distance, uint32_t method, uint64_t *pos); /* the new file pointer */
 int ntk_rw(int h, bool write, uint64_t buf, uint32_t len, uint32_t *done);
+/* an overlapped one: STATUS_PENDING with *aio set while the driver keeps it; poll or cancel it from the program's
+   own process (its buffers are the program's), each ending it with its status unless STATUS_PENDING */
+int ntk_rw_start(int h, bool write, uint64_t buf, uint32_t len, uint32_t *done, uint64_t *aio);
+int ntk_rw_poll(uint64_t aio, uint32_t *done);
+int ntk_rw_cancel(uint64_t aio, uint32_t *done); /* done NULL: the program is gone, nothing is copied back */
 /* RTL_PROCESS_MODULES (SystemModuleInformation) for a 64-bit (wide) or 32-bit caller: the size it needs */
 uint32_t ntk_modules(void *out, uint32_t len, bool wide);
 
