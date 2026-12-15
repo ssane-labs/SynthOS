@@ -340,7 +340,7 @@ GUI_SMALL := $(addprefix $(OUT)/obj/kernel/gui/,widgets.o widgetkinds.o control.
              dockpeek.o setup.o lock.o spotlight.o picker.o installed.o autostart.o wallnet.o quicklook.o appstate.o \
              sysupdate.o progress.o focus.o session.o aiconf.o clipboard.o module.o)
 CORE_SMALL := $(addprefix $(OUT)/obj/kernel/,core/install.o core/update.o core/recovery.o core/store.o core/rules.o \
-              core/timeline.o core/trash.o core/power.o acpi/aml.o fs/versions.o) $(OUT)/obj/arch/x86/e1000.o $(OUT)/obj/arch/x86/realtek.o $(OUT)/obj/arch/x86/acpi.o $(OUT)/obj/arch/x86/virtio_gpu.o
+              core/timeline.o core/trash.o core/power.o acpi/aml.o fs/versions.o net/wfp.o) $(OUT)/obj/arch/x86/e1000.o $(OUT)/obj/arch/x86/realtek.o $(OUT)/obj/arch/x86/acpi.o $(OUT)/obj/arch/x86/virtio_gpu.o
 $(OUT)/obj/kernel/gui/apps/%.o $(OUT)/obj/kernel/cmds/%.o $(OUT)/obj/kernel/shell/%.o $(GUI_SMALL) $(CORE_SMALL): \
     CFLAGS += -Os
 # the 32-bit kernel: the desktop and the Dock small too, to keep room under 3.5 MiB for compiler differences
@@ -417,7 +417,7 @@ $(BUILD)/rootfs/apps/%.exe: programs/win32/%.c
 ifneq ($(W32CC),)
 	@echo "  W32CC   $<"
 	@$(if $(wildcard programs/win32/$*.rc),$(W32CC:%gcc=%windres) -O coff -o $(BUILD)/$*.res.o programs/win32/$*.rc)
-	@$(W32CC) -Os -s -o $@ $< $(filter %.dll,$^) $(if $(wildcard programs/win32/$*.rc),$(BUILD)/$*.res.o) -lusp10 -lgdi32 -lws2_32 -lwininet -lwinhttp -lurlmon -lcrypt32 -lole32 -loleaut32 -lshell32 -lshlwapi -lcomdlg32 -lcomctl32 -lbcrypt -lsecur32 -lwinmm
+	@$(W32CC) -Os -s -o $@ $< $(filter %.dll,$^) $(if $(wildcard programs/win32/$*.rc),$(BUILD)/$*.res.o) -lusp10 -lgdi32 -lws2_32 -lwininet -lwinhttp -lurlmon -lcrypt32 -lole32 -loleaut32 -lshell32 -lshlwapi -lcomdlg32 -lcomctl32 -lbcrypt -lsecur32 -lwinmm -lfwpuclnt
 	@mkdir -p programs/win32/prebuilt && cp $@ programs/win32/prebuilt/
 else
 	@echo "  COPY    programs/win32/prebuilt/$(@F)"
@@ -458,6 +458,12 @@ $(BUILD)/rootfs/apps/kpnp64.exe: $(BUILD)/rootfs/apps/synthpnp.sys
 $(BUILD)/rootfs/apps/kmdf64.exe: $(BUILD)/rootfs/apps/synthkmdf.sys
 $(BUILD)/rootfs/apps/ksys64.exe: $(BUILD)/rootfs/apps/synthsys.sys
 $(BUILD)/rootfs/apps/kflt64.exe: $(BUILD)/rootfs/apps/synthflt.sys
+$(BUILD)/rootfs/apps/knet64.exe: $(BUILD)/rootfs/apps/synthvnet.sys $(BUILD)/rootfs/apps/synthlwf.sys \
+	$(BUILD)/rootfs/apps/synthprot.sys
+$(BUILD)/rootfs/apps/kwfp64.exe: $(BUILD)/rootfs/apps/synthwfp.sys
+$(BUILD)/rootfs/apps/kvio64.exe: $(BUILD)/rootfs/apps/synthvio.sys
+$(BUILD)/rootfs/apps/kusb64.exe: $(BUILD)/rootfs/apps/synthusb.sys
+$(BUILD)/rootfs/apps/khid64.exe: $(BUILD)/rootfs/apps/synthhid.sys
 
 # Windows kernel drivers for the driver host (kernel/ntk)
 $(BUILD)/rootfs/apps/synthtst.sys $(BUILD)/rootfs/apps/synthhw.sys $(BUILD)/rootfs/apps/synthpnp.sys $(BUILD)/rootfs/apps/synthsys.sys: $(BUILD)/rootfs/apps/%.sys: programs/win64/drv/%.c
@@ -472,6 +478,32 @@ else
 	@cp programs/win64/prebuilt/$(@F) $@
 endif
 
+# a USB driver: imports USBD.SYS's descriptor helpers, from mingw's import library
+$(BUILD)/rootfs/apps/synthusb.sys: programs/win64/drv/synthusb.c
+	@mkdir -p $(@D)
+ifneq ($(W64CC),)
+	@echo "  W64CC   $< (USB driver)"
+	@$(W64CC) -I/usr/share/mingw-w64/include/ddk -O2 -s -nostdlib -shared -Wl,--subsystem,native \
+		-Wl,--entry,DriverEntry -o $@ $< -lusbd -lntoskrnl -lhal
+	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
+else
+	@echo "  COPY    programs/win64/prebuilt/$(@F)"
+	@cp programs/win64/prebuilt/$(@F) $@
+endif
+
+# a HID minidriver: registers with HIDCLASS.SYS, from mingw's import library
+$(BUILD)/rootfs/apps/synthhid.sys: programs/win64/drv/synthhid.c
+	@mkdir -p $(@D)
+ifneq ($(W64CC),)
+	@echo "  W64CC   $< (HID minidriver)"
+	@$(W64CC) -I/usr/share/mingw-w64/include/ddk -O2 -s -nostdlib -shared -Wl,--subsystem,native \
+		-Wl,--entry,DriverEntry -o $@ $< -lhidclass -lntoskrnl -lhal
+	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
+else
+	@echo "  COPY    programs/win64/prebuilt/$(@F)"
+	@cp programs/win64/prebuilt/$(@F) $@
+endif
+
 # a file-system minifilter: imports FLTMGR.SYS, whose import library mingw lacks
 $(BUILD)/rootfs/apps/synthflt.sys: programs/win64/drv/synthflt.c programs/win64/drv/fltmgr.def
 	@mkdir -p $(@D)
@@ -480,6 +512,37 @@ ifneq ($(W64CC),)
 	@$(W64CC:gcc=dlltool) -d programs/win64/drv/fltmgr.def -l $(BUILD)/libfltmgr.a
 	@$(W64CC) -I/usr/share/mingw-w64/include/ddk -O2 -s -nostdlib -shared -Wl,--subsystem,native \
 		-Wl,--entry,DriverEntry -o $@ $< $(BUILD)/libfltmgr.a -lntoskrnl -lhal
+	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
+else
+	@echo "  COPY    programs/win64/prebuilt/$(@F)"
+	@cp programs/win64/prebuilt/$(@F) $@
+endif
+
+# a Windows Filtering Platform callout driver: imports FWPKCLNT.SYS, which mingw has neither headers nor an
+# import library for
+$(BUILD)/rootfs/apps/synthwfp.sys: programs/win64/drv/synthwfp.c programs/win64/drv/fwpk.h programs/win64/drv/fwpkclnt.def
+	@mkdir -p $(@D)
+ifneq ($(W64CC),)
+	@echo "  W64CC   $< (WFP callout driver)"
+	@$(W64CC:gcc=dlltool) -d programs/win64/drv/fwpkclnt.def -l $(BUILD)/libfwpkclnt.a
+	@$(W64CC) -I/usr/share/mingw-w64/include/ddk -O2 -s -nostdlib -shared -Wl,--subsystem,native \
+		-Wl,--entry,DriverEntry -o $@ $< $(BUILD)/libfwpkclnt.a -lntoskrnl -lhal
+	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
+else
+	@echo "  COPY    programs/win64/prebuilt/$(@F)"
+	@cp programs/win64/prebuilt/$(@F) $@
+endif
+
+# NDIS 6 drivers, miniports (a virtual Ethernet adapter, a real network card), a lightweight filter, a protocol: they import NDIS.SYS, whose
+# NDIS 6 import library mingw lacks
+$(BUILD)/rootfs/apps/synthvnet.sys $(BUILD)/rootfs/apps/synthlwf.sys $(BUILD)/rootfs/apps/synthprot.sys \
+	$(BUILD)/rootfs/apps/synthvio.sys: $(BUILD)/rootfs/apps/%.sys: programs/win64/drv/%.c programs/win64/drv/ndis6.h programs/win64/drv/ndis.def
+	@mkdir -p $(@D)
+ifneq ($(W64CC),)
+	@echo "  W64CC   $< (NDIS driver)"
+	@$(W64CC:gcc=dlltool) -d programs/win64/drv/ndis.def -l $(BUILD)/lib$*_ndis.a
+	@$(W64CC) -I/usr/share/mingw-w64/include/ddk -O2 -s -nostdlib -shared -Wl,--subsystem,native \
+		-Wl,--entry,DriverEntry -o $@ $< $(BUILD)/lib$*_ndis.a -lntoskrnl -lhal
 	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
 else
 	@echo "  COPY    programs/win64/prebuilt/$(@F)"
@@ -515,7 +578,7 @@ $(BUILD)/rootfs/apps/%.exe: programs/win64/%.c
 	@mkdir -p $(@D)
 ifneq ($(W64CC),)
 	@echo "  W64CC   $<"
-	@$(W64CC) -O2 -s -o $@ $< -lgdi32 -lws2_32 -lwininet -lwinhttp -lurlmon -lwinmm -lcrypt32 -lfltlib
+	@$(W64CC) -O2 -s -o $@ $< -lgdi32 -lws2_32 -lwininet -lwinhttp -lurlmon -lwinmm -lcrypt32 -lfltlib -lfwpuclnt -lsetupapi
 	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
 else
 	@echo "  COPY    programs/win64/prebuilt/$(@F)"

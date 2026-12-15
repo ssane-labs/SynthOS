@@ -4,6 +4,7 @@
 #include <synth/heap.h>
 #include <synth/input.h>
 #include <synth/log.h>
+#include <synth/ntk.h>
 #include <synth/shell.h>
 #include <synth/string.h>
 
@@ -158,24 +159,106 @@ uint32_t net_pseudo_sum(uint32_t src, uint32_t dst, uint8_t proto, uint16_t leng
     return (src >> 16) + (src & 0xffff) + (dst >> 16) + (dst & 0xffff) + proto + length;
 }
 
+/* an interface whose card went away (a Windows adapter uninstalled): its slot keeps its index, so the others
+   keep theirs, and sends nothing until a card takes the slot again */
+static int gone_send(struct netdev *dev, const void *frame, size_t length)
+{
+    (void)dev, (void)frame, (void)length;
+    return -1;
+}
+
+static int gone_receive(struct netdev *dev, void *frame, size_t cap)
+{
+    (void)dev, (void)frame, (void)cap;
+    return 0;
+}
+
+static bool gone_link(struct netdev *dev)
+{
+    (void)dev;
+    return false;
+}
+
+static struct netdev gone_devs[MAX_IFACES];
+
+static bool is_gone(const struct netdev *dev)
+{
+    return dev >= gone_devs && dev < gone_devs + MAX_IFACES;
+}
+
+bool net_dev_gone(const struct netdev *dev)
+{
+    return is_gone(dev);
+}
+
 void net_register(struct netdev *dev)
 {
-    if (iface_count == MAX_IFACES)
+    int slot = -1;
+    for (int i = 0; i < iface_count && slot < 0; i++)
+        if (is_gone(ifaces[i].dev))
+            slot = i;
+    if (slot < 0 && iface_count == MAX_IFACES)
         return;
-    struct net_iface *ifc = &ifaces[iface_count];
+    struct net_iface *ifc = &ifaces[slot < 0 ? iface_count : slot];
+    bool reuse = slot >= 0 && ifc->dev->wireless == dev->wireless;
+    char old[16];
+    if (slot >= 0)
+        str_copy(old, ifc->dev->name, sizeof(old));
     memset(ifc, 0, sizeof(*ifc));
+    if (reuse) {
+        str_copy(dev->name, old, sizeof(dev->name));
+    } else {
+        int same = 0;
+        for (int i = 0; i < iface_count; i++)
+            same += ifaces[i].dev && ifaces[i].dev->wireless == dev->wireless;
+        ksnprintf(dev->name, sizeof(dev->name), dev->wireless ? "wlan%d" : "eth%d", same);
+    }
     ifc->dev = dev;
-    int same = 0;
-    for (int i = 0; i < iface_count; i++)
-        same += ifaces[i].dev->wireless == dev->wireless;
-    ksnprintf(dev->name, sizeof(dev->name), dev->wireless ? "wlan%d" : "eth%d", same);
-    iface_count++;
+    if (slot < 0)
+        iface_count++;
 #ifdef __x86_64__
     if (!dev->wireless && !backlog && (backlog = kmalloc(sizeof(*backlog) * BACKLOG)) != NULL)
         timer_hook(drain_cards);
 #endif
-    klog("net: %s %s %02x:%02x:%02x:%02x:%02x:%02x", dev->name, dev->driver, dev->mac[0], dev->mac[1], dev->mac[2],
-         dev->mac[3], dev->mac[4], dev->mac[5]);
+    klog("net: %s %s %02x:%02x:%02x:%02x:%02x:%02x", dev->name, dev->driver, dev->mac[0], dev->mac[1],
+         dev->mac[2], dev->mac[3], dev->mac[4], dev->mac[5]);
+#ifdef __x86_64__
+    ntk_net_added(dev); /* Windows network filters attach to it */
+#endif
+}
+
+#ifdef __x86_64__ /* only Windows network drivers add cards after boot */
+void net_autoconfig(struct netdev *dev)
+{
+    for (int i = 0; net_socks && i < iface_count; i++)
+        if (ifaces[i].dev == dev && !dev->wireless) {
+            net_dhcp_start(&ifaces[i]);
+            ip6_start(&ifaces[i]);
+        }
+}
+#endif
+
+void net_unregister(struct netdev *dev)
+{
+    for (int i = 0; i < iface_count; i++) {
+        if (ifaces[i].dev != dev)
+            continue;
+#ifdef __x86_64__
+        ntk_net_removed(dev); /* its Windows network filters detach while it still works */
+#endif
+        struct netdev *g = &gone_devs[i];
+        *g = (struct netdev){.driver = "gone",
+                             .send = gone_send,
+                             .receive = gone_receive,
+                             .link = gone_link,
+                             .wireless = dev->wireless};
+        str_copy(g->name, dev->name, sizeof(g->name));
+        ifaces[i].dev = g;
+        ifaces[i].configured = false;
+        ifaces[i].ip = ifaces[i].mask = ifaces[i].gateway = 0;
+        klog("net: %s removed", dev->name);
+        return;
+    }
 }
 
 struct net_iface *net_interface(int index)
@@ -398,7 +481,8 @@ static void loop_push(const void *packet, size_t length)
 static struct net_iface *forced_iface;
 
 /* out of one interface whatever the routes say: DHCP asks on each card for its own address */
-int ip_send_via(struct net_iface *ifc, uint32_t src, uint32_t dst, uint8_t proto, const void *payload, size_t length)
+int ip_send_via(struct net_iface *ifc, uint32_t src, uint32_t dst, uint8_t proto, const void *payload,
+                size_t length)
 {
     forced_iface = ifc;
     int err = ip_send(src, dst, proto, payload, length);
@@ -412,8 +496,8 @@ int ip_send(uint32_t src, uint32_t dst, uint8_t proto, const void *payload, size
     static uint8_t packet[NET_MTU];
     if (length + IP_HEADER > NET_MTU)
         return E_RANGE;
-    if (!src)
-        src = net_source_for(dst);
+    if (!src) /* through one card, its own address: none yet while it asks DHCP for one */
+        src = forced_iface ? (forced_iface->configured ? forced_iface->ip : 0) : net_source_for(dst);
     uint8_t *h = packet;
     h[0] = 0x45;
     h[1] = 0;
@@ -441,9 +525,12 @@ int ip_send(uint32_t src, uint32_t dst, uint8_t proto, const void *payload, size
         return E_UNREACH;
     bool broadcast = dst == 0xffffffffu || (ifc->configured && (dst | ifc->mask) == 0xffffffffu);
     if (broadcast)
-        return net_eth_send(ifc, (const uint8_t[6]){0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, 0x0800, packet, total);
+        return net_eth_send(ifc, (const uint8_t[6]){0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, 0x0800, packet,
+                            total);
     if ((dst >> 28) == 0xe) /* multicast (mDNS, SSDP): 01:00:5e and the low 23 bits */
-        return net_eth_send(ifc, (const uint8_t[6]){0x01, 0x00, 0x5e, (uint8_t)(dst >> 16 & 0x7f), (uint8_t)(dst >> 8), (uint8_t)dst},
+        return net_eth_send(ifc,
+                            (const uint8_t[6]){0x01, 0x00, 0x5e, (uint8_t)(dst >> 16 & 0x7f),
+                                               (uint8_t)(dst >> 8), (uint8_t)dst},
                             0x0800, packet, total);
     if (!ifc->configured)
         return E_UNREACH;
@@ -523,14 +610,18 @@ static void ip_input(struct net_iface *ifc, const uint8_t *p, size_t length)
     const uint8_t *payload = p + header;
     size_t n = total - header;
     switch (p[9]) {
-    case IP_ICMP: icmp_input(src, dst, payload, n, p[8]); break;
+    case IP_ICMP:
+        icmp_input(src, dst, payload, n, p[8]);
+        break;
     case IP_UDP:
         if (ifc && n >= 8 && rd16(payload + 2) == 68)
             dhcp_input(ifc, payload + 8, n - 8);
         else
             udp_input(src, dst, payload, n);
         break;
-    case IP_TCP: tcp_input(src, dst, payload, n); break;
+    case IP_TCP:
+        tcp_input(src, dst, payload, n);
+        break;
     }
 }
 
@@ -623,7 +714,8 @@ static void get_network(char *buf, size_t cap)
     setting_flag_get(!net_off, buf, cap);
 }
 
-/* Off works like airplane mode: nothing is sent and what arrives is dropped; on asks DHCP for the address again. */
+/* Off works like airplane mode: nothing is sent and what arrives is dropped; on asks DHCP for the address
+ * again. */
 static int set_network(struct shell *sh, const char *value)
 {
     UNUSED(sh);
@@ -638,8 +730,8 @@ static int set_network(struct shell *sh, const char *value)
     return 0;
 }
 
-static const struct setting s_network = {"network", "on|off", "networking on, or off like airplane mode", get_network,
-                                         set_network};
+static const struct setting s_network = {"network", "on|off", "networking on, or off like airplane mode",
+                                         get_network, set_network};
 SETTING(s_network);
 
 void net_poll(void)
@@ -653,6 +745,9 @@ void net_poll(void)
 void net_wait(int ms)
 {
     input_yield();
+#ifdef __x86_64__
+    ntk_service(); /* a Windows network driver's timers and DPCs bring its frames up */
+#endif
     if (!poll_frames() && ms > 0 && !loop_count)
         hal_sleep_ms((uint32_t)MIN(ms, 2));
 }

@@ -1,0 +1,63 @@
+LIBRARY NDIS.SYS
+EXPORTS
+NdisMRegisterMiniportDriver
+NdisMDeregisterMiniportDriver
+NdisMSetMiniportAttributes
+NdisMGetDeviceProperty
+NdisMIndicateReceiveNetBufferLists
+NdisMSendNetBufferListsComplete
+NdisMIndicateStatusEx
+NdisAllocateNetBufferListPool
+NdisFreeNetBufferListPool
+NdisAllocateNetBufferAndNetBufferList
+NdisFreeNetBufferList
+NdisAllocateMdl
+NdisFreeMdl
+NdisGetDataBuffer
+NdisAdvanceNetBufferDataStart
+NdisRetreatNetBufferDataStart
+NdisAllocateMemoryWithTagPriority
+NdisFreeMemory
+NdisAllocateTimerObject
+NdisSetTimerObject
+NdisFreeTimerObject
+NdisRegisterDeviceEx
+NdisDeregisterDeviceEx
+NdisFRegisterFilterDriver
+NdisFDeregisterFilterDriver
+NdisFSetAttributes
+NdisFSendNetBufferLists
+NdisFSendNetBufferListsComplete
+NdisFIndicateReceiveNetBufferLists
+NdisFReturnNetBufferLists
+NdisFOidRequest
+NdisFOidRequestComplete
+NdisFIndicateStatus
+NdisAllocateCloneOidRequest
+NdisFreeCloneOidRequest
+NdisRegisterProtocolDriver
+NdisDeregisterProtocolDriver
+NdisOpenAdapterEx
+NdisCompleteBindAdapterEx
+NdisCloseAdapterEx
+NdisCompleteUnbindAdapterEx
+NdisUnbindAdapter
+NdisSendNetBufferLists
+NdisReturnNetBufferLists
+NdisOidRequest
+    NdisMRegisterInterruptEx
+    NdisMDeregisterInterruptEx
+    NdisMSynchronizeWithInterruptEx
+    NdisMRegisterIoPortRange
+    NdisMDeregisterIoPortRange
+    NdisMGetBusData
+    NdisMAllocateSharedMemory
+    NdisMFreeSharedMemory
+    NdisMRegisterScatterGatherDma
+    NdisMDeregisterScatterGatherDma
+    NdisMAllocateNetBufferSGList
+    NdisMFreeNetBufferSGList
+    NdisAllocateSpinLock
+    NdisFreeSpinLock
+    NdisAcquireSpinLock
+    NdisReleaseSpinLock

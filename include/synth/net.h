@@ -22,6 +22,7 @@ struct netdev {
     bool (*link)(struct netdev *dev);
     void *priv;
     bool wireless; /* named wlanN: a Wi-Fi station (kernel/net/wifi.c) */
+    const char *description; /* a Windows driver's adapter: its device description; NULL for the built-in ones */
 };
 
 struct net_iface {
@@ -70,6 +71,10 @@ struct net_socket_info {
 };
 
 void net_register(struct netdev *dev);
+void net_unregister(struct netdev *dev);
+/* A card that comes after boot asks for its address as the boot cards did: DHCP, and IPv6's own. */
+void net_autoconfig(struct netdev *dev);
+bool net_dev_gone(const struct netdev *dev); /* a removed card's slot, kept so the other interfaces keep their numbers */
 void net_init(void);
 void net_poll(void);
 uint32_t net_activity(void);

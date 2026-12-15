@@ -1,0 +1,14 @@
+LIBRARY FWPKCLNT.SYS
+EXPORTS
+FwpsCalloutRegister1
+FwpsCalloutUnregisterById0
+FwpsInjectionHandleCreate0
+FwpsInjectionHandleDestroy0
+FwpmEngineOpen0
+FwpmEngineClose0
+FwpmTransactionBegin0
+FwpmTransactionCommit0
+FwpmSubLayerAdd0
+FwpmCalloutAdd0
+FwpmFilterAdd0
+FwpmBfeStateGet0

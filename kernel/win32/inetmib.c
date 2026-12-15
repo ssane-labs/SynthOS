@@ -10,14 +10,7 @@
 
 #if defined(SYNTH_X32) || defined(SYNTH_W32SIG) /* the 32-bit kernel has no inetmib1.dll */
 
-struct x32k_net_info {
-    uint32_t ip, mask, gateway, dns;
-    uint8_t mac[6];
-    uint8_t wireless, up, dhcp, configured;
-    uint64_t rx_bytes, tx_bytes;
-    char name[16];
-};
-bool x32k_net_info(int index, struct x32k_net_info *out);
+#include <synth/x32k_net.h>
 
 enum {
     ASN_INTEGER = 0x02,
@@ -107,7 +100,9 @@ static void build(struct mib *m)
     str_copy(m->descr[0], loop_name, sizeof(m->descr[0]));
     for (int i = 0; m->nifs < MAX_IFS && x32k_net_info(i, &m->ifs[m->nifs]); i++) {
         str_copy(m->descr[m->nifs],
-                 m->ifs[m->nifs].wireless ? "SynthOS Wireless adapter" : "SynthOS Ethernet adapter",
+                 m->ifs[m->nifs].desc[0]    ? m->ifs[m->nifs].desc
+                 : m->ifs[m->nifs].wireless ? "SynthOS Wireless adapter"
+                                            : "SynthOS Ethernet adapter",
                  sizeof(m->descr[0]));
         m->nifs++;
     }

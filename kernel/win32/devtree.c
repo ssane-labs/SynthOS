@@ -1,18 +1,22 @@
 #include <synth/string.h>
 
 #include "../../arch/x86/io.h"
+#include "../../arch/x86/usb.h"
 #include <synth/fmt.h>
 #include <synth/string.h>
+
+#include <synth/ntk.h>
 
 #include "win32.h"
 
 /* the 64-bit kernel only: the 32-bit one must stay below 3.5 MiB (devices.c has its empty device tree) */
 #if defined(SYNTH_X32) || defined(SYNTH_W32SIG)
 
-/* The device tree that setupapi and cfgmgr32 show programs: the computer's PCI functions with the ids Windows gives
-   them (PCI\VEN_10DE&DEV_2484&SUBSYS_...&REV_A1\3&11583659&0&08), their setup class and a few interfaces. Driver
-   installers (NVIDIA, AMD, Intel and the rest) look for their hardware here, tools such as GPU-Z and HWiNFO list it,
-   games find the display adapter through it. Devnode 1 is the root, device i is devnode i + 2. */
+/* The device tree that setupapi and cfgmgr32 show programs: the computer's PCI functions with the ids Windows
+   gives them (PCI\VEN_10DE&DEV_2484&SUBSYS_...&REV_A1\3&11583659&0&08), their setup class and a few
+   interfaces. Driver installers (NVIDIA, AMD, Intel and the rest) look for their hardware here, tools such as
+   GPU-Z and HWiNFO list it, games find the display adapter through it. Devnode 1 is the root, device i is
+   devnode i + 2. */
 
 #define DT_MAX 96
 #define SET_MAGIC 0x53455444u /* "DTES" */
@@ -57,19 +61,36 @@ struct dt_class {
     struct guid guid;
 };
 
-enum { C_DISPLAY, C_NET, C_HDC, C_SCSI, C_USB, C_MEDIA, C_SYSTEM, C_COUNT };
+enum { C_DISPLAY, C_NET, C_HDC, C_SCSI, C_USB, C_MEDIA, C_SYSTEM, C_PORTS, C_HID, C_COUNT };
 
 static const struct dt_class classes[C_COUNT] = {
-    {"Display", "Display adapters", {0x4d36e968, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}}},
-    {"Net", "Network adapters", {0x4d36e972, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}}},
-    {"hdc", "IDE ATA/ATAPI controllers", {0x4d36e96a, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}}},
-    {"SCSIAdapter", "Storage controllers",
+    {"Display",
+     "Display adapters",
+     {0x4d36e968, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}}},
+    {"Net",
+     "Network adapters",
+     {0x4d36e972, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}}},
+    {"hdc",
+     "IDE ATA/ATAPI controllers",
+     {0x4d36e96a, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}}},
+    {"SCSIAdapter",
+     "Storage controllers",
      {0x4d36e97b, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}}},
-    {"USB", "Universal Serial Bus controllers",
+    {"USB",
+     "Universal Serial Bus controllers",
      {0x36fc9e60, 0xc465, 0x11cf, {0x80, 0x56, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}}},
-    {"MEDIA", "Sound, video and game controllers",
+    {"MEDIA",
+     "Sound, video and game controllers",
      {0x4d36e96c, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}}},
-    {"System", "System devices", {0x4d36e97d, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}}},
+    {"System",
+     "System devices",
+     {0x4d36e97d, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}}},
+    {"Ports",
+     "Ports (COM & LPT)",
+     {0x4d36e978, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}}},
+    {"HIDClass",
+     "Human Interface Devices",
+     {0x745a17a0, 0x74d3, 0x11d0, {0xb6, 0xfe, 0x00, 0xa0, 0xc9, 0x0f, 0x57, 0xda}}},
 };
 
 /* device interface classes a device can expose */
@@ -79,10 +100,22 @@ enum { I_DISPLAY, I_DISPLAY_ARRIVAL, I_NET, I_USB_HOST, I_COUNT };
 #define I_MAX 16
 static int iface_count = I_COUNT;
 static struct guid interfaces[I_MAX] = {
-    {0x5b45201d, 0xf2f2, 0x4f3b, {0x85, 0xbb, 0x30, 0xff, 0x1f, 0x95, 0x35, 0x99}}, /* GUID_DEVINTERFACE_DISPLAY_ADAPTER */
-    {0x1ca05180, 0xa699, 0x450a, {0x9a, 0x0c, 0xde, 0x4f, 0xbe, 0x3d, 0xdd, 0x89}}, /* GUID_DISPLAY_DEVICE_ARRIVAL */
-    {0xcac88484, 0x7515, 0x4c03, {0x82, 0xe6, 0x71, 0xa8, 0x7a, 0xba, 0xc3, 0x61}}, /* GUID_DEVINTERFACE_NET */
-    {0x3abf6f2d, 0x71c4, 0x462a, {0x8a, 0x92, 0x1e, 0x68, 0x61, 0xe6, 0xaf, 0x27}}, /* GUID_DEVINTERFACE_USB_HOST_CONTROLLER */
+    {0x5b45201d,
+     0xf2f2,
+     0x4f3b,
+     {0x85, 0xbb, 0x30, 0xff, 0x1f, 0x95, 0x35, 0x99}}, /* GUID_DEVINTERFACE_DISPLAY_ADAPTER */
+    {0x1ca05180,
+     0xa699,
+     0x450a,
+     {0x9a, 0x0c, 0xde, 0x4f, 0xbe, 0x3d, 0xdd, 0x89}}, /* GUID_DISPLAY_DEVICE_ARRIVAL */
+    {0xcac88484,
+     0x7515,
+     0x4c03,
+     {0x82, 0xe6, 0x71, 0xa8, 0x7a, 0xba, 0xc3, 0x61}}, /* GUID_DEVINTERFACE_NET */
+    {0x3abf6f2d,
+     0x71c4,
+     0x462a,
+     {0x8a, 0x92, 0x1e, 0x68, 0x61, 0xe6, 0xaf, 0x27}}, /* GUID_DEVINTERFACE_USB_HOST_CONTROLLER */
 };
 
 struct dt_dev {
@@ -92,6 +125,21 @@ struct dt_dev {
     int index;       /* its number within its setup class: the driver key {class}\0000 */
     char id[96];     /* instance id */
     char desc[80];
+    bool root; /* a software device an installer made (SetupDiCreateDeviceInfo): ROOT\NET\0000 */
+    bool gone; /* removed: its devnode number stays taken, nothing lists it */
+    char hwid[160], compat[160]; /* a root device's ids, '\n' between them */
+    /* a USB device no built-in driver took (USB\\VID_0403&PID_6001\\...): the device while it is plugged in, and
+       what its descriptors said */
+    uint64_t usb; /* its struct usb_device (64-bit), 0 once unplugged */
+    bool is_usb;
+    uint16_t vid, pid, rev;
+    uint8_t ucls, usub, uproto;
+    int port;
+    /* a HID collection (HID\\VID_1209&PID_5348\\...) on a device whose driver is a HID minidriver: hidclass in
+       kernel/ntk made it, raw (no function driver), its interface GUID_DEVINTERFACE_HID */
+    bool is_hid;
+    uint16_t hpage, husage;
+    int parent;
 };
 
 static struct dt_dev devs[DT_MAX];
@@ -101,11 +149,26 @@ static const struct {
     uint16_t id;
     const char *name;
 } vendors[] = {
-    {0x8086, "Intel(R)"},        {0x10de, "NVIDIA"},        {0x1002, "AMD"},           {0x1022, "AMD"},
-    {0x10ec, "Realtek"},         {0x14e4, "Broadcom"},      {0x168c, "Qualcomm Atheros"}, {0x1b21, "ASMedia"},
-    {0x144d, "Samsung"},         {0x15b7, "Western Digital"}, {0x1987, "Phison"},      {0x1179, "Toshiba"},
-    {0x1af4, "Red Hat VirtIO"},  {0x1b36, "Red Hat QEMU"},  {0x15ad, "VMware"},        {0x80ee, "VirtualBox"},
-    {0x1414, "Microsoft Hyper-V"}, {0x1106, "VIA"},          {0x1039, "SiS"},           {0x8087, "Intel(R)"},
+    {0x8086, "Intel(R)"},
+    {0x10de, "NVIDIA"},
+    {0x1002, "AMD"},
+    {0x1022, "AMD"},
+    {0x10ec, "Realtek"},
+    {0x14e4, "Broadcom"},
+    {0x168c, "Qualcomm Atheros"},
+    {0x1b21, "ASMedia"},
+    {0x144d, "Samsung"},
+    {0x15b7, "Western Digital"},
+    {0x1987, "Phison"},
+    {0x1179, "Toshiba"},
+    {0x1af4, "Red Hat VirtIO"},
+    {0x1b36, "Red Hat QEMU"},
+    {0x15ad, "VMware"},
+    {0x80ee, "VirtualBox"},
+    {0x1414, "Microsoft Hyper-V"},
+    {0x1106, "VIA"},
+    {0x1039, "SiS"},
+    {0x8087, "Intel(R)"},
 };
 
 static const char *vendor_of(uint16_t id)
@@ -142,7 +205,7 @@ static int class_of(const struct pci_info *p, const char **what, uint32_t *iface
         return C_SCSI;
     case 0x0c:
         if (s == 0x03) {
-            *what = p->prog_if == 0x30 ? "USB eXtensible Host Controller"
+            *what = p->prog_if == 0x30   ? "USB eXtensible Host Controller"
                     : p->prog_if == 0x20 ? "USB Enhanced Host Controller"
                                          : "USB Universal Host Controller";
             *ifaces = 1u << I_USB_HOST;
@@ -154,8 +217,9 @@ static int class_of(const struct pci_info *p, const char **what, uint32_t *iface
         *what = s == 0x03 ? "High Definition Audio Controller" : "Multimedia Device";
         return s == 0x03 ? C_SYSTEM : C_MEDIA;
     case 0x06: {
-        static const char *const bridges[] = {"Host Bridge",     "ISA Bridge",      "EISA Bridge",   "MCA Bridge",
-                                              "PCI-to-PCI Bridge", "PCMCIA Bridge", "NuBus Bridge",  "CardBus Bridge"};
+        static const char *const bridges[] = {"Host Bridge",  "ISA Bridge",        "EISA Bridge",
+                                              "MCA Bridge",   "PCI-to-PCI Bridge", "PCMCIA Bridge",
+                                              "NuBus Bridge", "CardBus Bridge"};
         *what = s < ARRAY_SIZE(bridges) ? bridges[s] : "Bridge";
         return C_SYSTEM;
     }
@@ -174,10 +238,15 @@ static int class_of(const struct pci_info *p, const char **what, uint32_t *iface
     }
 }
 
+static void usb_sync(void);
+static size_t guid_text(char *out, size_t cap, const struct guid *g, bool upper);
+
 static void build(void)
 {
-    if (dev_count >= 0)
+    if (dev_count >= 0) {
+        usb_sync();
         return;
+    }
     static struct pci_info pci[DT_MAX];
     int n = pci_list(pci, DT_MAX);
     int per_class[C_COUNT] = {0};
@@ -193,16 +262,104 @@ static void build(void)
         ksnprintf(d->desc, sizeof(d->desc), "%s%s%s", v ? v : "", v ? " " : "", what);
         /* the parent's part as Windows makes it: a hash of the bus, "3&11583659&0" on the first one */
         uint32_t parent = p->bus ? 0x2b61e1u * (p->bus + 7u) ^ 0x9d1c5au : 0x11583659u;
-        ksnprintf(d->id, sizeof(d->id), "PCI\\VEN_%04X&DEV_%04X&SUBSYS_%04X%04X&REV_%02X\\%u&%X&0&%02X", p->vendor,
-                  p->device, p->subdevice, p->subvendor, p->rev, p->bus ? 4u : 3u, parent,
+        ksnprintf(d->id, sizeof(d->id), "PCI\\VEN_%04X&DEV_%04X&SUBSYS_%04X%04X&REV_%02X\\%u&%X&0&%02X",
+                  p->vendor, p->device, p->subdevice, p->subvendor, p->rev, p->bus ? 4u : 3u, parent,
                   (unsigned)(p->dev << 3 | p->fn));
     }
+    usb_sync();
+}
+
+/* the class an installed driver package gave a USB device, else the one its interfaces suggest */
+static int usb_class(const struct dt_dev *d)
+{
+    char key[160], text[48];
+    ksnprintf(key, sizeof(key), "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\%s", d->id);
+    if (w32_reg_read(key, "ClassGUID", text, sizeof(text)) && text[0] == '{') {
+        for (int c = 0; c < C_COUNT; c++) {
+            char g[40];
+            guid_text(g, sizeof(g), &classes[c].guid, false);
+            if (!str_casecmp(g, text))
+                return c;
+        }
+    }
+    return d->ucls == 3 ? C_HID : d->ucls == 2 ? C_PORTS : C_USB;
+}
+
+/* the USB devices no built-in driver took, as they come and go: a device plugged in again on the same port
+   finds its devnode (and its installed driver) again */
+static void usb_sync(void)
+{
+    static struct usb_free now[32];
+    int n = usb_free_devices(now, ARRAY_SIZE(now));
+    bool seen[32] = {0};
+    for (int i = 0; i < dev_count; i++) {
+        struct dt_dev *d = &devs[i];
+        if (!d->is_usb || !d->usb)
+            continue;
+        int k = 0;
+        while (k < n && (now[k].handle != d->usb || now[k].vendor != d->vid || now[k].product != d->pid))
+            k++;
+        if (k < n) {
+            seen[k] = true;
+            int cls = usb_class(d); /* a driver package installed since may have given it its class */
+            if (cls != d->cls) {
+                d->cls = cls;
+                d->index = 0;
+                for (int j = 0; j < dev_count; j++)
+                    d->index += &devs[j] != d && !devs[j].gone && devs[j].cls == cls;
+            }
+        } else {
+            d->usb = 0;
+            d->gone = true;
+        }
+    }
+    for (int k = 0; k < n; k++) {
+        if (seen[k])
+            continue;
+        const struct usb_free *u = &now[k];
+        char id[96];
+        ksnprintf(id, sizeof(id), "USB\\VID_%04X&PID_%04X\\5&%X&0&%d", u->vendor, u->product,
+                  0x2d1a7f3u ^ (uint32_t)u->root_port * 0x10001u ^ u->route, u->port);
+        struct dt_dev *d = NULL;
+        for (int i = 0; i < dev_count && !d; i++)
+            if (devs[i].is_usb && devs[i].gone && !str_casecmp(devs[i].id, id))
+                d = &devs[i];
+        if (!d) {
+            if (dev_count >= DT_MAX)
+                return;
+            d = &devs[dev_count++];
+            memset(d, 0, sizeof(*d));
+            str_copy(d->id, id, sizeof(d->id));
+            d->is_usb = true;
+        }
+        d->usb = u->handle;
+        d->gone = false;
+        d->vid = u->vendor;
+        d->pid = u->product;
+        d->rev = u->release;
+        d->ucls = u->cls;
+        d->usub = u->subclass;
+        d->uproto = u->protocol;
+        d->port = u->port;
+        str_copy(d->desc, u->name[0] ? u->name : "USB Device", sizeof(d->desc));
+        d->cls = usb_class(d);
+        d->index = 0;
+        for (int i = 0; i < dev_count; i++)
+            d->index += &devs[i] != d && !devs[i].gone && devs[i].cls == d->cls;
+    }
+}
+
+/* for kernel/ntk: the USB device behind a devnode, while it is plugged in */
+uint64_t w32_dev_usb(int i)
+{
+    build();
+    return i >= 0 && i < dev_count && !devs[i].gone ? devs[i].usb : 0;
 }
 
 static struct dt_dev *by_devnode(uint32_t dn)
 {
     build();
-    return dn >= 2 && dn < (uint32_t)dev_count + 2 ? &devs[dn - 2] : NULL;
+    return dn >= 2 && dn < (uint32_t)dev_count + 2 && !devs[dn - 2].gone ? &devs[dn - 2] : NULL;
 }
 
 /* ---- strings ---- */
@@ -251,7 +408,8 @@ static size_t guid_text(char *out, size_t cap, const struct guid *g, bool upper)
     return (size_t)ksnprintf(out, cap,
                              upper ? "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}"
                                    : "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
-                             g->a, g->b, g->c, g->d[0], g->d[1], g->d[2], g->d[3], g->d[4], g->d[5], g->d[6], g->d[7]);
+                             g->a, g->b, g->c, g->d[0], g->d[1], g->d[2], g->d[3], g->d[4], g->d[5], g->d[6],
+                             g->d[7]);
 }
 
 /* ---- properties: an SPDRP_ number gives a registry value of the device ---- */
@@ -293,8 +451,8 @@ static const char *service_of(const struct dt_dev *d)
     }
 }
 
-/* writes the value as REG_SZ/REG_MULTI_SZ text (with '\n' between the strings of a list) or a DWORD; false when the
-   device has no such value */
+/* writes the value as REG_SZ/REG_MULTI_SZ text (with '\n' between the strings of a list) or a DWORD; false
+   when the device has no such value */
 /* a value of the device's key under Enum, where an installed driver package (inf.c) is recorded */
 static bool enum_value(const struct dt_dev *d, const char *name, char *out, size_t cap)
 {
@@ -303,11 +461,213 @@ static bool enum_value(const struct dt_dev *d, const char *name, char *out, size
     return w32_reg_read(key, name, out, cap) && out[0];
 }
 
+static bool root_property(const struct dt_dev *d, DWORD prop, char *text, size_t cap, DWORD *type,
+                          DWORD *number)
+{
+    switch (prop) {
+    case SPDRP_DEVICEDESC:
+    case SPDRP_FRIENDLYNAME:
+        if (!enum_value(d, prop == SPDRP_FRIENDLYNAME ? "FriendlyName" : "DeviceDesc", text, cap) &&
+            !enum_value(d, "DeviceDesc", text, cap))
+            str_copy(text, d->desc, cap);
+        return true;
+    case SPDRP_HARDWAREID:
+    case SPDRP_COMPATIBLEIDS:
+        *type = REG_MULTI_SZ;
+        str_copy(text, prop == SPDRP_HARDWAREID ? d->hwid : d->compat, cap);
+        return text[0] != 0;
+    case SPDRP_SERVICE:
+        return enum_value(d, "Service", text, cap);
+    case SPDRP_MFG:
+        if (!enum_value(d, "Mfg", text, cap))
+            str_copy(text, "(Standard system devices)", cap);
+        return true;
+    case SPDRP_PHYSICAL_DEVICE_OBJECT_NAME:
+        ksnprintf(text, cap, "\\Device\\%08x", (unsigned)(d - devs) + 0x40u);
+        return true;
+    case SPDRP_ENUMERATOR_NAME:
+        str_copy(text, "ROOT", cap);
+        return true;
+    case SPDRP_INSTALL_STATE:
+        *type = REG_DWORD;
+        *number =
+            enum_value(d, "Service", text, cap) ? 0 : 3; /* installed, or CM_INSTALL_STATE_FAILED_INSTALL */
+        text[0] = 0;
+        return true;
+    case SPDRP_CLASS:
+    case SPDRP_CLASSGUID:
+    case SPDRP_DRIVER:
+        return false; /* the shared cases below */
+    default:
+        return false;
+    }
+}
+
+/* a HID collection's values, as Windows' HID class driver gives them; no service (a raw collection) */
+static bool hid_property(const struct dt_dev *d, DWORD prop, char *text, size_t cap, DWORD *type, DWORD *number)
+{
+    switch (prop) {
+    case SPDRP_DEVICEDESC:
+    case SPDRP_FRIENDLYNAME:
+        str_copy(text, d->desc, cap);
+        return true;
+    case SPDRP_HARDWAREID:
+    case SPDRP_COMPATIBLEIDS:
+        *type = REG_MULTI_SZ;
+        str_copy(text, prop == SPDRP_HARDWAREID ? d->hwid : d->compat, cap);
+        return text[0] != 0;
+    case SPDRP_MFG:
+        str_copy(text, "(Standard system devices)", cap);
+        return true;
+    case SPDRP_PHYSICAL_DEVICE_OBJECT_NAME:
+        ksnprintf(text, cap, "\\Device\\_HID%08X", (unsigned)(d - devs) + 1u);
+        return true;
+    case SPDRP_ENUMERATOR_NAME:
+        str_copy(text, "HID", cap);
+        return true;
+    case SPDRP_INSTALL_STATE:
+        *type = REG_DWORD;
+        *number = 0;
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* for kernel/ntk's HID class driver: a collection comes, with the ids Windows gives it */
+int w32_dev_hid_add(const struct ntk_hid_node *n)
+{
+    build();
+    char id[96], parent[96] = "";
+    if (n->parent >= 0 && n->parent < dev_count)
+        str_copy(parent, devs[n->parent].id, sizeof(parent));
+    uint32_t hash = 0x811c9dc5u;
+    for (const char *c = parent; *c; c++)
+        hash = (hash ^ (uint8_t)*c) * 0x01000193u;
+    char col[12] = "";
+    if (n->col >= 0)
+        ksnprintf(col, sizeof(col), "&Col%02d", n->col + 1);
+    ksnprintf(id, sizeof(id), "HID\\VID_%04X&PID_%04X%s\\%u&%X&0&%04X", n->vid, n->pid, col, 7u,
+              hash & 0xfffffffu, n->col >= 0 ? (unsigned)n->col : 0u);
+    struct dt_dev *d = NULL;
+    for (int i = 0; i < dev_count && !d; i++)
+        if (devs[i].is_hid && devs[i].gone && !str_casecmp(devs[i].id, id))
+            d = &devs[i];
+    if (!d) {
+        if (dev_count >= DT_MAX)
+            return -1;
+        d = &devs[dev_count++];
+    }
+    memset(d, 0, sizeof(*d));
+    str_copy(d->id, id, sizeof(d->id));
+    d->is_hid = true;
+    d->vid = n->vid, d->pid = n->pid, d->rev = n->ver;
+    d->hpage = n->page, d->husage = n->usage;
+    d->parent = n->parent;
+    d->cls = C_HID;
+    const char *kind = "HID_DEVICE_UP:%04X_U:%04X";
+    const char *system = NULL;
+    if (n->page == 1 && (n->usage == 4 || n->usage == 5))
+        system = "HID_DEVICE_SYSTEM_GAME", str_copy(d->desc, "HID-compliant game controller", sizeof(d->desc));
+    else if (n->page == 1 && n->usage == 2)
+        system = "HID_DEVICE_SYSTEM_MOUSE", str_copy(d->desc, "HID-compliant mouse", sizeof(d->desc));
+    else if (n->page == 1 && n->usage == 6)
+        system = "HID_DEVICE_SYSTEM_KEYBOARD", str_copy(d->desc, "HID Keyboard Device", sizeof(d->desc));
+    else if (n->page == 0x0c)
+        system = "HID_DEVICE_SYSTEM_CONSUMER", str_copy(d->desc, "HID-compliant consumer control device",
+                                                         sizeof(d->desc));
+    else if (n->page >= 0xff00)
+        str_copy(d->desc, "HID-compliant vendor-defined device", sizeof(d->desc));
+    else
+        str_copy(d->desc, "HID-compliant device", sizeof(d->desc));
+    ksnprintf(d->hwid, sizeof(d->hwid), "HID\\VID_%04X&PID_%04X&REV_%04X%s\nHID\\VID_%04X&PID_%04X%s\n"
+              "HID\\VID_%04X&UP:%04X_U:%04X", n->vid, n->pid, n->ver, col, n->vid, n->pid, col, n->vid,
+              n->page, n->usage);
+    size_t k = 0;
+    if (system)
+        k = (size_t)ksnprintf(d->compat, sizeof(d->compat), "%s\n", system);
+    k += (size_t)ksnprintf(d->compat + k, sizeof(d->compat) - k, kind, n->page, n->usage);
+    ksnprintf(d->compat + k, sizeof(d->compat) - k, "\nHID_DEVICE");
+    d->index = 0;
+    for (int i = 0; i < dev_count; i++)
+        d->index += &devs[i] != d && !devs[i].gone && devs[i].cls == d->cls;
+    return (int)(d - devs);
+}
+
+void w32_dev_hid_remove(int index)
+{
+    if (index >= 0 && index < dev_count && devs[index].is_hid) {
+        devs[index].gone = true;
+        devs[index].ifaces = 0;
+    }
+}
+
+/* a USB device's values, as Windows' USB hub driver gives them */
+static bool usb_property(const struct dt_dev *d, DWORD prop, char *text, size_t cap, DWORD *type, DWORD *number)
+{
+    switch (prop) {
+    case SPDRP_DEVICEDESC:
+    case SPDRP_FRIENDLYNAME:
+        if (!enum_value(d, prop == SPDRP_FRIENDLYNAME ? "FriendlyName" : "DeviceDesc", text, cap) &&
+            !enum_value(d, "DeviceDesc", text, cap))
+            str_copy(text, d->desc, cap);
+        return true;
+    case SPDRP_HARDWAREID:
+        *type = REG_MULTI_SZ;
+        ksnprintf(text, cap, "USB\\VID_%04X&PID_%04X&REV_%04X\nUSB\\VID_%04X&PID_%04X", d->vid, d->pid, d->rev,
+                  d->vid, d->pid);
+        return true;
+    case SPDRP_COMPATIBLEIDS:
+        *type = REG_MULTI_SZ;
+        ksnprintf(text, cap, "USB\\Class_%02X&SubClass_%02X&Prot_%02X\nUSB\\Class_%02X&SubClass_%02X\nUSB\\Class_%02X",
+                  d->ucls, d->usub, d->uproto, d->ucls, d->usub, d->ucls);
+        return true;
+    case SPDRP_SERVICE:
+        return enum_value(d, "Service", text, cap);
+    case SPDRP_MFG:
+        if (!enum_value(d, "Mfg", text, cap))
+            str_copy(text, "(Standard USB Host Controller)", cap);
+        return true;
+    case SPDRP_LOCATION_INFORMATION:
+        ksnprintf(text, cap, "Port_#%04d.Hub_#%04d", d->port, 1);
+        return true;
+    case SPDRP_LOCATION_PATHS:
+        *type = REG_MULTI_SZ;
+        ksnprintf(text, cap, "PCIROOT(0)#USBROOT(0)#USB(%d)", d->port);
+        return true;
+    case SPDRP_PHYSICAL_DEVICE_OBJECT_NAME:
+        ksnprintf(text, cap, "\\Device\\NTPNP_USB%04d", (int)(d - devs));
+        return true;
+    case SPDRP_ENUMERATOR_NAME:
+        str_copy(text, "USB", cap);
+        return true;
+    case SPDRP_ADDRESS:
+        *type = REG_DWORD;
+        *number = (DWORD)d->port;
+        return true;
+    case SPDRP_INSTALL_STATE:
+        *type = REG_DWORD;
+        *number = enum_value(d, "Service", text, cap) ? 0 : 3;
+        text[0] = 0;
+        return true;
+    default:
+        return false;
+    }
+}
+
 static bool property(const struct dt_dev *d, DWORD prop, char *text, size_t cap, DWORD *type, DWORD *number)
 {
     const struct pci_info *p = &d->pci;
     *type = REG_SZ;
     text[0] = 0;
+    if (d->gone)
+        return false;
+    if (d->root && prop != SPDRP_CLASS && prop != SPDRP_CLASSGUID && prop != SPDRP_DRIVER)
+        return root_property(d, prop, text, cap, type, number);
+    if (d->is_usb && prop != SPDRP_CLASS && prop != SPDRP_CLASSGUID && prop != SPDRP_DRIVER)
+        return usb_property(d, prop, text, cap, type, number);
+    if (d->is_hid && prop != SPDRP_CLASS && prop != SPDRP_CLASSGUID && prop != SPDRP_DRIVER)
+        return hid_property(d, prop, text, cap, type, number);
     switch (prop) {
     case SPDRP_DEVICEDESC:
     case SPDRP_FRIENDLYNAME:
@@ -319,9 +679,9 @@ static bool property(const struct dt_dev *d, DWORD prop, char *text, size_t cap,
         ksnprintf(text, cap,
                   "PCI\\VEN_%04X&DEV_%04X&SUBSYS_%04X%04X&REV_%02X\nPCI\\VEN_%04X&DEV_%04X&SUBSYS_%04X%04X\n"
                   "PCI\\VEN_%04X&DEV_%04X&CC_%02X%02X%02X\nPCI\\VEN_%04X&DEV_%04X&CC_%02X%02X",
-                  p->vendor, p->device, p->subdevice, p->subvendor, p->rev, p->vendor, p->device, p->subdevice,
-                  p->subvendor, p->vendor, p->device, p->class_code, p->subclass, p->prog_if, p->vendor, p->device,
-                  p->class_code, p->subclass);
+                  p->vendor, p->device, p->subdevice, p->subvendor, p->rev, p->vendor, p->device,
+                  p->subdevice, p->subvendor, p->vendor, p->device, p->class_code, p->subclass, p->prog_if,
+                  p->vendor, p->device, p->class_code, p->subclass);
         return true;
     case SPDRP_COMPATIBLEIDS:
         *type = REG_MULTI_SZ;
@@ -412,14 +772,14 @@ bool w32_dev_property(int i, uint32_t prop, char *text, size_t cap)
 bool w32_dev_instance(int i, char *out, size_t cap)
 {
     build();
-    if (i < 0 || i >= dev_count)
+    if (i < 0 || i >= dev_count || devs[i].gone)
         return false;
     str_copy(out, devs[i].id, cap);
     return true;
 }
 
-/* the value in the program's form: UTF-16 or ANSI text (a list ends with an extra NUL), or a DWORD; how many bytes it
-   takes, whether or not it fit */
+/* the value in the program's form: UTF-16 or ANSI text (a list ends with an extra NUL), or a DWORD; how many
+   bytes it takes, whether or not it fit */
 static DWORD put_value(const char *text, DWORD type, DWORD number, bool wide, uint8_t *buf, DWORD size)
 {
     if (type == REG_DWORD) {
@@ -476,7 +836,8 @@ static int interface_index(const void *g)
     return -1;
 }
 
-/* a driver turned one of its device's interfaces on or off: SetupDi and CM_Get_Device_Interface_List list it */
+/* a driver turned one of its device's interfaces on or off: SetupDi and CM_Get_Device_Interface_List list it
+ */
 bool w32_dev_interface(int i, const void *guid, bool on)
 {
     build();
@@ -502,8 +863,9 @@ static bool enumerator_matches(const WCHAR *enumerator, const struct dt_dev *d)
 {
     if (!enumerator || !enumerator[0])
         return true;
-    /* an enumerator ("PCI") or a whole instance id */
-    return wide_eq_ascii(enumerator, "PCI") || wide_eq_ascii(enumerator, d->id) || wide_prefix_ascii(enumerator, d->id);
+    /* an enumerator ("PCI", "ROOT") or a whole instance id */
+    return wide_eq_ascii(enumerator, d->root ? "ROOT" : d->is_usb ? "USB" : d->is_hid ? "HID" : "PCI") || wide_eq_ascii(enumerator, d->id) ||
+           wide_prefix_ascii(enumerator, d->id);
 }
 
 static HANDLE make_set(const void *guid, const WCHAR *enumerator, DWORD flags)
@@ -525,7 +887,7 @@ static HANDLE make_set(const void *guid, const WCHAR *enumerator, DWORD flags)
         return s; /* an empty list to be filled by SetupDiOpenDeviceInfo */
     for (int i = 0; i < dev_count; i++) {
         const struct dt_dev *d = &devs[i];
-        if (!enumerator_matches(enumerator, d))
+        if (d->gone || !enumerator_matches(enumerator, d))
             continue;
         if (s->interfaces) {
             if (guid && (iface < 0 || !(d->ifaces >> iface & 1)) && !(flags & DIGCF_ALLCLASSES))
@@ -540,7 +902,8 @@ static HANDLE make_set(const void *guid, const WCHAR *enumerator, DWORD flags)
     return s;
 }
 
-static HANDLE WINAPI SetupDiGetClassDevsW(const void *guid, const WCHAR *enumerator, HANDLE parent, DWORD flags)
+static HANDLE WINAPI SetupDiGetClassDevsW(const void *guid, const WCHAR *enumerator, HANDLE parent,
+                                          DWORD flags)
 {
     UNUSED(parent);
     if (!(flags & (DIGCF_ALLCLASSES | DIGCF_DEVICEINTERFACE)) && !guid)
@@ -550,15 +913,17 @@ static HANDLE WINAPI SetupDiGetClassDevsW(const void *guid, const WCHAR *enumera
     return make_set(guid, enumerator, flags ? flags : DIGCF_PRESENT);
 }
 
-static HANDLE WINAPI SetupDiGetClassDevsA(const void *guid, const char *enumerator, HANDLE parent, DWORD flags)
+static HANDLE WINAPI SetupDiGetClassDevsA(const void *guid, const char *enumerator, HANDLE parent,
+                                          DWORD flags)
 {
     WCHAR w[96];
     ansi_to_wide(w, enumerator, ARRAY_SIZE(w));
     return SetupDiGetClassDevsW(guid, enumerator ? w : NULL, parent, flags);
 }
 
-static HANDLE WINAPI SetupDiGetClassDevsExW(const void *guid, const WCHAR *enumerator, HANDLE parent, DWORD flags,
-                                            HANDLE existing, const WCHAR *machine, void *reserved)
+static HANDLE WINAPI SetupDiGetClassDevsExW(const void *guid, const WCHAR *enumerator, HANDLE parent,
+                                            DWORD flags, HANDLE existing, const WCHAR *machine,
+                                            void *reserved)
 {
     UNUSED(reserved);
     if (machine && machine[0]) {
@@ -582,8 +947,8 @@ static HANDLE WINAPI SetupDiGetClassDevsExW(const void *guid, const WCHAR *enume
     return existing;
 }
 
-static HANDLE WINAPI SetupDiGetClassDevsExA(const void *guid, const char *enumerator, HANDLE parent, DWORD flags,
-                                            HANDLE existing, const char *machine, void *reserved)
+static HANDLE WINAPI SetupDiGetClassDevsExA(const void *guid, const char *enumerator, HANDLE parent,
+                                            DWORD flags, HANDLE existing, const char *machine, void *reserved)
 {
     WCHAR w[96], m[2] = {(WCHAR)(machine ? (uint8_t)machine[0] : 0), 0};
     ansi_to_wide(w, enumerator, ARRAY_SIZE(w));
@@ -598,7 +963,7 @@ static HANDLE WINAPI SetupDiCreateDeviceInfoList(const void *guid, HANDLE parent
 }
 
 static HANDLE WINAPI SetupDiCreateDeviceInfoListExW(const void *guid, HANDLE parent, const WCHAR *machine,
-                                                     void *reserved)
+                                                    void *reserved)
 {
     UNUSED(reserved);
     if (machine && machine[0]) {
@@ -618,7 +983,8 @@ static BOOL WINAPI SetupDiDestroyDeviceInfoList(HANDLE h)
     return TRUE;
 }
 
-/* SP_DEVINFO_DATA: cbSize, ClassGuid, DevInst, Reserved (a ULONG_PTR: 28 bytes for 32-bit programs, 32 for 64-bit) */
+/* SP_DEVINFO_DATA: cbSize, ClassGuid, DevInst, Reserved (a ULONG_PTR: 28 bytes for 32-bit programs, 32 for
+ * 64-bit) */
 static bool fill_devinfo(uint8_t *data, int dev)
 {
     DWORD cb;
@@ -685,18 +1051,20 @@ static BOOL get_instance_id(HANDLE h, const uint8_t *data, void *buf, DWORD size
     return TRUE;
 }
 
-static BOOL WINAPI SetupDiGetDeviceInstanceIdW(HANDLE h, const uint8_t *data, WCHAR *buf, DWORD size, DWORD *required)
+static BOOL WINAPI SetupDiGetDeviceInstanceIdW(HANDLE h, const uint8_t *data, WCHAR *buf, DWORD size,
+                                               DWORD *required)
 {
     return get_instance_id(h, data, buf, size, required, true);
 }
 
-static BOOL WINAPI SetupDiGetDeviceInstanceIdA(HANDLE h, const uint8_t *data, char *buf, DWORD size, DWORD *required)
+static BOOL WINAPI SetupDiGetDeviceInstanceIdA(HANDLE h, const uint8_t *data, char *buf, DWORD size,
+                                               DWORD *required)
 {
     return get_instance_id(h, data, buf, size, required, false);
 }
 
-static BOOL get_registry_property(HANDLE h, const uint8_t *data, DWORD prop, DWORD *type, uint8_t *buf, DWORD size,
-                                  DWORD *required, bool wide)
+static BOOL get_registry_property(HANDLE h, const uint8_t *data, DWORD prop, DWORD *type, uint8_t *buf,
+                                  DWORD size, DWORD *required, bool wide)
 {
     const struct dt_dev *d = dev_of(h, data);
     if (!d)
@@ -781,7 +1149,7 @@ static BOOL open_device_info(HANDLE h, const char *id, uint8_t *data)
         return FALSE;
     build();
     for (int i = 0; i < dev_count; i++) {
-        if (!id_eq(devs[i].id, id))
+        if (devs[i].gone || !id_eq(devs[i].id, id))
             continue;
         bool have = false;
         for (int k = 0; k < s->count; k++)
@@ -794,7 +1162,8 @@ static BOOL open_device_info(HANDLE h, const char *id, uint8_t *data)
     return FALSE;
 }
 
-static BOOL WINAPI SetupDiOpenDeviceInfoW(HANDLE h, const WCHAR *id, HANDLE parent, DWORD flags, uint8_t *data)
+static BOOL WINAPI SetupDiOpenDeviceInfoW(HANDLE h, const WCHAR *id, HANDLE parent, DWORD flags,
+                                          uint8_t *data)
 {
     UNUSED(parent);
     UNUSED(flags);
@@ -810,12 +1179,13 @@ static BOOL WINAPI SetupDiOpenDeviceInfoA(HANDLE h, const char *id, HANDLE paren
     return open_device_info(h, id ? id : "", data);
 }
 
-/* ---- device interfaces: SP_DEVICE_INTERFACE_DATA is cbSize, InterfaceClassGuid, Flags, Reserved (28 or 32 bytes);
-   the n-th interface of the set is a (device, interface class) pair. Its path is the one Windows gives:
+/* ---- device interfaces: SP_DEVICE_INTERFACE_DATA is cbSize, InterfaceClassGuid, Flags, Reserved (28 or 32
+   bytes); the n-th interface of the set is a (device, interface class) pair. Its path is the one Windows
+   gives:
    \\?\pci#ven_10de&dev_2484&subsys_...#3&11583659&0&08#{5b45201d-...} ---- */
 
-static bool nth_interface(const struct devset *s, const struct dt_dev *only, const void *guid, DWORD n, int *dev,
-                          int *iface)
+static bool nth_interface(const struct devset *s, const struct dt_dev *only, const void *guid, DWORD n,
+                          int *dev, int *iface)
 {
     for (int i = 0; i < s->count; i++) {
         const struct dt_dev *d = &devs[s->dev[i]];
@@ -834,8 +1204,8 @@ static bool nth_interface(const struct devset *s, const struct dt_dev *only, con
     return false;
 }
 
-static BOOL WINAPI SetupDiEnumDeviceInterfaces(HANDLE h, const uint8_t *devinfo, const void *guid, DWORD index,
-                                               uint8_t *data)
+static BOOL WINAPI SetupDiEnumDeviceInterfaces(HANDLE h, const uint8_t *devinfo, const void *guid,
+                                               DWORD index, uint8_t *data)
 {
     struct devset *s = set_of(h);
     if (!s)
@@ -901,7 +1271,8 @@ static BOOL interface_detail(HANDLE h, const uint8_t *ifdata, uint8_t *detail, D
         w32_set_error(detail && size < 4 ? ERROR_INVALID_USER_BUFFER : ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    /* cbSize: 6 (W) or 5 (A) for 32-bit programs, 8 for 64-bit ones; the path starts at offset 4 either way */
+    /* cbSize: 6 (W) or 5 (A) for 32-bit programs, 8 for 64-bit ones; the path starts at offset 4 either way
+     */
     DWORD cb;
     memcpy(&cb, detail, 4);
     if (cb != 5 && cb != 6 && cb != 8) {
@@ -915,14 +1286,14 @@ static BOOL interface_detail(HANDLE h, const uint8_t *ifdata, uint8_t *detail, D
     return TRUE;
 }
 
-static BOOL WINAPI SetupDiGetDeviceInterfaceDetailW(HANDLE h, const uint8_t *ifdata, uint8_t *detail, DWORD size,
-                                                    DWORD *required, uint8_t *devinfo)
+static BOOL WINAPI SetupDiGetDeviceInterfaceDetailW(HANDLE h, const uint8_t *ifdata, uint8_t *detail,
+                                                    DWORD size, DWORD *required, uint8_t *devinfo)
 {
     return interface_detail(h, ifdata, detail, size, required, devinfo, true);
 }
 
-static BOOL WINAPI SetupDiGetDeviceInterfaceDetailA(HANDLE h, const uint8_t *ifdata, uint8_t *detail, DWORD size,
-                                                    DWORD *required, uint8_t *devinfo)
+static BOOL WINAPI SetupDiGetDeviceInterfaceDetailA(HANDLE h, const uint8_t *ifdata, uint8_t *detail,
+                                                    DWORD size, DWORD *required, uint8_t *devinfo)
 {
     return interface_detail(h, ifdata, detail, size, required, devinfo, false);
 }
@@ -1023,7 +1394,7 @@ static uint32_t WINAPI CM_Locate_DevNodeW(DWORD *dn, const WCHAR *id, DWORD flag
         return CR_SUCCESS;
     }
     for (int i = 0; i < dev_count; i++)
-        if (wide_eq_ascii(id, devs[i].id)) {
+        if (!devs[i].gone && wide_eq_ascii(id, devs[i].id)) {
             *dn = (DWORD)i + 2;
             return CR_SUCCESS;
         }
@@ -1137,10 +1508,12 @@ static uint32_t WINAPI CM_Get_Child(DWORD *out, DWORD dn, DWORD flags)
     build();
     if (dn != 1)
         return by_devnode(dn) ? CR_NO_SUCH_DEVNODE : CR_INVALID_DEVNODE;
-    if (dev_count == 0)
-        return CR_NO_SUCH_DEVNODE;
-    *out = 2;
-    return CR_SUCCESS;
+    for (DWORD k = 2; k < (DWORD)dev_count + 2; k++)
+        if (by_devnode(k)) {
+            *out = k;
+            return CR_SUCCESS;
+        }
+    return CR_NO_SUCH_DEVNODE;
 }
 
 static uint32_t WINAPI CM_Get_Sibling(DWORD *out, DWORD dn, DWORD flags)
@@ -1153,10 +1526,12 @@ static uint32_t WINAPI CM_Get_Sibling(DWORD *out, DWORD dn, DWORD flags)
         return CR_NO_SUCH_DEVNODE;
     if (!by_devnode(dn))
         return CR_INVALID_DEVNODE;
-    if (!by_devnode(dn + 1))
-        return CR_NO_SUCH_DEVNODE;
-    *out = dn + 1;
-    return CR_SUCCESS;
+    for (DWORD k = dn + 1; k < (DWORD)dev_count + 2; k++)
+        if (by_devnode(k)) {
+            *out = k;
+            return CR_SUCCESS;
+        }
+    return CR_NO_SUCH_DEVNODE;
 }
 
 static uint32_t WINAPI CM_Get_DevNode_Status(DWORD *status, DWORD *problem, DWORD dn, DWORD flags)
@@ -1193,21 +1568,22 @@ static uint32_t devnode_property(DWORD dn, DWORD prop, DWORD *type, uint8_t *buf
     return fit ? CR_SUCCESS : CR_BUFFER_SMALL;
 }
 
-static uint32_t WINAPI CM_Get_DevNode_Registry_PropertyW(DWORD dn, DWORD prop, DWORD *type, uint8_t *buf, DWORD *len,
-                                                         DWORD flags)
+static uint32_t WINAPI CM_Get_DevNode_Registry_PropertyW(DWORD dn, DWORD prop, DWORD *type, uint8_t *buf,
+                                                         DWORD *len, DWORD flags)
 {
     UNUSED(flags);
     return devnode_property(dn, prop, type, buf, len, true);
 }
 
-static uint32_t WINAPI CM_Get_DevNode_Registry_PropertyA(DWORD dn, DWORD prop, DWORD *type, uint8_t *buf, DWORD *len,
-                                                         DWORD flags)
+static uint32_t WINAPI CM_Get_DevNode_Registry_PropertyA(DWORD dn, DWORD prop, DWORD *type, uint8_t *buf,
+                                                         DWORD *len, DWORD flags)
 {
     UNUSED(flags);
     return devnode_property(dn, prop, type, buf, len, false);
 }
 
-/* CM_GETIDLIST_FILTER_ENUMERATOR 1: filter is "PCI"; FILTER_SERVICE 2; FILTER_CLASS 0x200: a class GUID's text */
+/* CM_GETIDLIST_FILTER_ENUMERATOR 1: filter is "PCI"; FILTER_SERVICE 2; FILTER_CLASS 0x200: a class GUID's
+ * text */
 static bool id_listed(const struct dt_dev *d, const char *filter, DWORD flags)
 {
     if (!filter || !filter[0])
@@ -1235,7 +1611,7 @@ static uint32_t id_list(const char *filter, void *buf, DWORD *len, DWORD cap, DW
     build();
     DWORD n = 0;
     for (int i = 0; i < dev_count; i++) {
-        if (!id_listed(&devs[i], filter, flags))
+        if (devs[i].gone || !id_listed(&devs[i], filter, flags))
             continue;
         const char *id = devs[i].id;
         size_t k = strlen(id) + 1;
@@ -1303,7 +1679,7 @@ static uint32_t interface_list(const void *guid, const char *id, void *buf, DWOR
     build();
     DWORD n = 0;
     for (int i = 0; i < dev_count; i++) {
-        if (id && id[0] && !id_eq(devs[i].id, id))
+        if (devs[i].gone || (id && id[0] && !id_eq(devs[i].id, id)))
             continue;
         for (int k = 0; k < iface_count; k++) {
             if (!(devs[i].ifaces >> k & 1) || !guid || !guid_eq(guid, &interfaces[k]))
@@ -1334,7 +1710,8 @@ static uint32_t interface_list(const void *guid, const char *id, void *buf, DWOR
     return CR_SUCCESS;
 }
 
-static uint32_t WINAPI CM_Get_Device_Interface_List_SizeW(DWORD *len, const void *guid, const WCHAR *id, DWORD flags)
+static uint32_t WINAPI CM_Get_Device_Interface_List_SizeW(DWORD *len, const void *guid, const WCHAR *id,
+                                                          DWORD flags)
 {
     UNUSED(flags);
     if (!len)
@@ -1344,7 +1721,8 @@ static uint32_t WINAPI CM_Get_Device_Interface_List_SizeW(DWORD *len, const void
     return interface_list(guid, a, NULL, 0, len, true);
 }
 
-static uint32_t WINAPI CM_Get_Device_Interface_List_SizeA(DWORD *len, const void *guid, const char *id, DWORD flags)
+static uint32_t WINAPI CM_Get_Device_Interface_List_SizeA(DWORD *len, const void *guid, const char *id,
+                                                          DWORD flags)
 {
     UNUSED(flags);
     if (!len)
@@ -1374,7 +1752,184 @@ static uint32_t WINAPI CM_Get_Device_Interface_ListA(const void *guid, const cha
     return interface_list(guid, id, buf, len, &need, false);
 }
 
+/* ---- software devices: installers of VPN adapters, virtual audio and game controllers and the like make a
+   root-enumerated device (devcon install, tapctl, SetupDiCreateDeviceInfo + DIF_REGISTERDEVICE), give it a
+   hardware id, then install their INF on it (UpdateDriverForPlugAndPlayDevices, inf.c), which starts the
+   driver on it (kernel/ntk). Removing it (DIF_REMOVE) takes the driver off it. ---- */
+
+#define DICD_GENERATE_ID 1u
+#define DIF_INSTALLDEVICE 2u
+#define DIF_REMOVE 5u
+#define DIF_PROPERTYCHANGE 0x12u
+#define DIF_SELECTBESTCOMPATDRV 0x17u
+#define DIF_REGISTERDEVICE 0x19u
+#define ERROR_DEVINST_ALREADY_EXISTS 0xe0000207u
+#define ERROR_INVALID_DEVINST_NAME 0xe0000205u
+
+static BOOL create_device(HANDLE h, const char *name, const void *guid, const char *desc, DWORD flags,
+                          uint8_t *data)
+{
+    struct devset *s = set_of(h);
+    if (!s)
+        return FALSE;
+    build();
+    int cls = class_by_guid(guid);
+    if (!guid || !name || !name[0] || (strchr(name, '\\') && (flags & DICD_GENERATE_ID))) {
+        w32_set_error(!guid ? ERROR_INVALID_CLASS : ERROR_INVALID_DEVINST_NAME);
+        return FALSE;
+    }
+    if (dev_count >= DT_MAX || s->count >= SET_MAX) {
+        w32_set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    char id[96];
+    if (flags & DICD_GENERATE_ID) { /* ROOT\NET\0000: the first number no device has */
+        for (int n = 0; n < 10000; n++) {
+            ksnprintf(id, sizeof(id), "ROOT\\%s\\%04d", name, n);
+            for (char *c = id + 5; *c && *c != '\\'; c++)
+                *c = (char)(*c >= 'a' && *c <= 'z' ? *c - 32 : *c);
+            bool taken = false;
+            for (int i = 0; i < dev_count && !taken; i++)
+                taken = !devs[i].gone && id_eq(devs[i].id, id);
+            if (!taken)
+                break;
+        }
+    } else {
+        ksnprintf(id, sizeof(id), "%s%s", strchr(name, '\\') ? "" : "ROOT\\", name);
+        for (int i = 0; i < dev_count; i++)
+            if (!devs[i].gone && id_eq(devs[i].id, id)) {
+                w32_set_error(ERROR_DEVINST_ALREADY_EXISTS);
+                return FALSE;
+            }
+    }
+    struct dt_dev *d = &devs[dev_count];
+    memset(d, 0, sizeof(*d));
+    d->root = true;
+    d->cls = cls >= 0 ? cls : C_SYSTEM;
+    for (int i = 0; i < dev_count; i++)
+        d->index += !devs[i].gone && devs[i].cls == d->cls;
+    str_copy(d->id, id, sizeof(d->id));
+    str_copy(d->desc, desc && desc[0] ? desc : classes[d->cls].desc, sizeof(d->desc));
+    int i = dev_count++;
+    s->dev[s->count++] = (uint8_t)i;
+    char key[160];
+    ksnprintf(key, sizeof(key), "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\%s", d->id);
+    w32_reg_write(key, "DeviceDesc", d->desc);
+    return data ? fill_devinfo(data, i) : TRUE;
+}
+
+static BOOL WINAPI SetupDiCreateDeviceInfoW(HANDLE h, const WCHAR *name, const void *guid, const WCHAR *desc,
+                                            HANDLE parent, DWORD flags, uint8_t *data)
+{
+    UNUSED(parent);
+    char n[96], t[80];
+    if (name)
+        wide_to_ansi(n, name, sizeof(n));
+    if (desc)
+        wide_to_ansi(t, desc, sizeof(t));
+    return create_device(h, name ? n : NULL, guid, desc ? t : NULL, flags, data);
+}
+
+static BOOL WINAPI SetupDiCreateDeviceInfoA(HANDLE h, const char *name, const void *guid, const char *desc,
+                                            HANDLE parent, DWORD flags, uint8_t *data)
+{
+    UNUSED(parent);
+    return create_device(h, name, guid, desc, flags, data);
+}
+
+/* a root device's ids (REG_MULTI_SZ) or name; other properties are the system's */
+static BOOL set_property(HANDLE h, const uint8_t *data, DWORD prop, const uint8_t *buf, DWORD size, bool wide)
+{
+    struct dt_dev *d = dev_of(h, data);
+    if (!d)
+        return FALSE;
+    char text[160];
+    size_t n = 0, unit = wide ? 2 : 1;
+    for (DWORD i = 0; buf && i + unit <= size && n + 1 < sizeof(text); i += unit) {
+        uint16_t c = wide ? (uint16_t)(buf[i] | buf[i + 1] << 8) : buf[i];
+        if (!c && (!n || text[n - 1] == '\n'))
+            break;
+        text[n++] = c ? (char)(c < 0x80 ? c : '?') : '\n';
+    }
+    while (n && text[n - 1] == '\n')
+        n--;
+    text[n] = 0;
+    char key[160];
+    ksnprintf(key, sizeof(key), "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\%s", d->id);
+    switch (prop) {
+    case SPDRP_HARDWAREID:
+    case SPDRP_COMPATIBLEIDS:
+        if (!d->root)
+            break;
+        str_copy(prop == SPDRP_HARDWAREID ? d->hwid : d->compat, text, sizeof(d->hwid));
+        return TRUE;
+    case SPDRP_FRIENDLYNAME:
+        return w32_reg_write(key, "FriendlyName", text);
+    case SPDRP_DEVICEDESC:
+        if (d->root)
+            str_copy(d->desc, text, sizeof(d->desc));
+        return w32_reg_write(key, "DeviceDesc", text);
+    default:
+        break;
+    }
+    w32_set_error(ERROR_INVALID_REG_PROPERTY);
+    return FALSE;
+}
+
+static BOOL WINAPI SetupDiSetDeviceRegistryPropertyW(HANDLE h, uint8_t *data, DWORD prop, const uint8_t *buf,
+                                                     DWORD size)
+{
+    return set_property(h, data, prop, buf, size, true);
+}
+
+static BOOL WINAPI SetupDiSetDeviceRegistryPropertyA(HANDLE h, uint8_t *data, DWORD prop, const uint8_t *buf,
+                                                     DWORD size)
+{
+    return set_property(h, data, prop, buf, size, false);
+}
+
+static BOOL remove_device(HANDLE h, const uint8_t *data)
+{
+    struct dt_dev *d = dev_of(h, data);
+    if (!d)
+        return FALSE;
+    if (!d->root)
+        return TRUE; /* a PCI function comes back at the next scan, as on Windows */
+    ntk_pnp_remove_index((int)(d - devs));
+    d->gone = true;
+    return TRUE;
+}
+
+static BOOL WINAPI SetupDiCallClassInstaller(DWORD dif, HANDLE h, uint8_t *data)
+{
+    if (dif == DIF_REMOVE)
+        return remove_device(h, data);
+    if (!set_of(h) || (data && !dev_of(h, data)))
+        return FALSE;
+    switch (dif) {
+    case DIF_REGISTERDEVICE:
+    case DIF_INSTALLDEVICE:
+    case DIF_PROPERTYCHANGE:
+    case DIF_SELECTBESTCOMPATDRV:
+        return TRUE;
+    default:
+        w32_set_error(0xe000020eu); /* ERROR_DI_DO_DEFAULT: nothing more to do */
+        return FALSE;
+    }
+}
+
+static BOOL WINAPI SetupDiRemoveDevice(HANDLE h, uint8_t *data)
+{
+    return remove_device(h, data);
+}
+
 static const struct w32_export devtree_setupapi_exports[] = {
+    W32_FN(SetupDiCreateDeviceInfoW),
+    W32_FN(SetupDiCreateDeviceInfoA),
+    W32_FN(SetupDiSetDeviceRegistryPropertyW),
+    W32_FN(SetupDiSetDeviceRegistryPropertyA),
+    W32_FN(SetupDiCallClassInstaller),
+    W32_FN(SetupDiRemoveDevice),
     W32_FN(SetupDiGetClassDevsW),
     W32_FN(SetupDiGetClassDevsA),
     W32_FN(SetupDiGetClassDevsExW),
