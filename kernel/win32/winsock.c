@@ -176,6 +176,10 @@ static struct wsock *sock_of(UINT s)
    connection at an ALE layer. Addresses and ports in host order; WSAEACCES when they do. */
 static bool filtered(const struct wsock *w, int sock, const uint8_t *layer, uint32_t remote_ip, uint16_t remote_port)
 {
+#if !defined(SYNTH_X32) && !defined(SYNTH_W32SIG) /* the 32-bit kernel has no fwpuclnt.dll, so no filters */
+    (void)w, (void)sock, (void)layer, (void)remote_ip, (void)remote_port;
+    return false;
+#else
     struct wfp_values v;
     memset(&v, 0, sizeof(v));
     memcpy(v.layer, layer, 16);
@@ -194,6 +198,7 @@ static bool filtered(const struct wsock *w, int sock, const uint8_t *layer, uint
         return false;
     w32_set_error(10013);
     return true;
+#endif
 }
 
 static UINT handle_of(int id)

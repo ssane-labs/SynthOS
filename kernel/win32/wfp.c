@@ -10,6 +10,10 @@
 
 #include "win32.h"
 
+/* the 32-bit kernel leaves fwpuclnt.dll out: it must stay below 3.5 MiB, and firewall and VPN clients are 64-bit
+   programs or run on the 64-bit kernel */
+#if defined(SYNTH_X32) || defined(SYNTH_W32SIG)
+
 #ifdef __x86_64__
 #include "win64.h"
 #define X64 (w32->win64)
@@ -642,3 +646,5 @@ static const struct w32_export fwpuclnt_exports[] = {
 };
 
 W32_EXPORTS(fwpuclnt_module, "fwpuclnt.dll", fwpuclnt_exports);
+
+#endif
