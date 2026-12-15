@@ -463,6 +463,7 @@ $(BUILD)/rootfs/apps/knet64.exe: $(BUILD)/rootfs/apps/synthvnet.sys $(BUILD)/roo
 $(BUILD)/rootfs/apps/kwfp64.exe: $(BUILD)/rootfs/apps/synthwfp.sys
 $(BUILD)/rootfs/apps/kvio64.exe: $(BUILD)/rootfs/apps/synthvio.sys
 $(BUILD)/rootfs/apps/kusb64.exe: $(BUILD)/rootfs/apps/synthusb.sys
+$(BUILD)/rootfs/apps/khid64.exe: $(BUILD)/rootfs/apps/synthhid.sys
 
 # Windows kernel drivers for the driver host (kernel/ntk)
 $(BUILD)/rootfs/apps/synthtst.sys $(BUILD)/rootfs/apps/synthhw.sys $(BUILD)/rootfs/apps/synthpnp.sys $(BUILD)/rootfs/apps/synthsys.sys: $(BUILD)/rootfs/apps/%.sys: programs/win64/drv/%.c
@@ -484,6 +485,19 @@ ifneq ($(W64CC),)
 	@echo "  W64CC   $< (USB driver)"
 	@$(W64CC) -I/usr/share/mingw-w64/include/ddk -O2 -s -nostdlib -shared -Wl,--subsystem,native \
 		-Wl,--entry,DriverEntry -o $@ $< -lusbd -lntoskrnl -lhal
+	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
+else
+	@echo "  COPY    programs/win64/prebuilt/$(@F)"
+	@cp programs/win64/prebuilt/$(@F) $@
+endif
+
+# a HID minidriver: registers with HIDCLASS.SYS, from mingw's import library
+$(BUILD)/rootfs/apps/synthhid.sys: programs/win64/drv/synthhid.c
+	@mkdir -p $(@D)
+ifneq ($(W64CC),)
+	@echo "  W64CC   $< (HID minidriver)"
+	@$(W64CC) -I/usr/share/mingw-w64/include/ddk -O2 -s -nostdlib -shared -Wl,--subsystem,native \
+		-Wl,--entry,DriverEntry -o $@ $< -lhidclass -lntoskrnl -lhal
 	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
 else
 	@echo "  COPY    programs/win64/prebuilt/$(@F)"
@@ -564,7 +578,7 @@ $(BUILD)/rootfs/apps/%.exe: programs/win64/%.c
 	@mkdir -p $(@D)
 ifneq ($(W64CC),)
 	@echo "  W64CC   $<"
-	@$(W64CC) -O2 -s -o $@ $< -lgdi32 -lws2_32 -lwininet -lwinhttp -lurlmon -lwinmm -lcrypt32 -lfltlib -lfwpuclnt
+	@$(W64CC) -O2 -s -o $@ $< -lgdi32 -lws2_32 -lwininet -lwinhttp -lurlmon -lwinmm -lcrypt32 -lfltlib -lfwpuclnt -lsetupapi
 	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
 else
 	@echo "  COPY    programs/win64/prebuilt/$(@F)"

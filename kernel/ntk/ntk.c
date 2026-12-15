@@ -3043,6 +3043,18 @@ static MS uint8_t IoCancelIrp(struct irp *irp)
     return 1;
 }
 
+/* the cancel spin lock: requests run one at a time here, so it guards nothing; a cancel routine releases it */
+static MS void IoAcquireCancelSpinLock(uint8_t *irql)
+{
+    if (irql)
+        *irql = 0;
+}
+
+static MS void IoReleaseCancelSpinLock(uint8_t irql)
+{
+    (void)irql;
+}
+
 /* IoBuildDeviceIoControlRequest: a request for another driver's device, buffers as the code's method says */
 static MS struct irp *IoBuildDeviceIoControlRequest(uint32_t code, struct dev_obj *dev, void *in, uint32_t in_len,
                                                     void *out, uint32_t out_len, uint8_t internal, void *event,
@@ -4087,6 +4099,7 @@ struct ntk_export {
 #include "ndisprot.inc"
 #include "wfpk.inc"
 #include "usbk.inc"
+#include "hidk.inc"
 
 #define E(n)                                                                                                 \
     {                                                                                                        \
@@ -4339,6 +4352,8 @@ static const struct ntk_export ntk_exports[] = {
     E(IoReuseIrp),
     E(IoSetCompletionRoutineEx),
     E(IoCancelIrp),
+    E(IoAcquireCancelSpinLock),
+    E(IoReleaseCancelSpinLock),
     E(IoBuildDeviceIoControlRequest),
     E(IoBuildSynchronousFsdRequest),
     E(IoBuildAsynchronousFsdRequest),
@@ -4408,7 +4423,7 @@ static const struct ntk_export ntk_exports[] = {
     A("IoDriverObjectType", &v_type_ptr),
     A("SeExports", &v_se_exports_ptr),
     NTMORE_EXPORTS, NTPROC_EXPORTS, NTSEH_EXPORTS, NTEXTRA_EXPORTS, NTFLT_EXPORTS, NDIS_EXPORTS, NDISFLT_EXPORTS,
-    NDISPROT_EXPORTS, WFPK_EXPORTS, NDISHW_EXPORTS, USBK_EXPORTS,
+    NDISPROT_EXPORTS, WFPK_EXPORTS, NDISHW_EXPORTS, USBK_EXPORTS, HIDK_EXPORTS,
 };
 
 static void *pe_export_unused __attribute__((used)) =
@@ -4462,7 +4477,7 @@ static bool known_dll(const char *dll)
            !str_ncasecmp(dll, "api-ms-win-", 11) || !str_casecmp(dll, "wdfldr.sys") ||
            !str_casecmp(dll, "wpprecorder.sys") ||
            !str_casecmp(dll, "fltmgr.sys") || !str_casecmp(dll, "ndis.sys") || !str_casecmp(dll, "fwpkclnt.sys") ||
-           !str_casecmp(dll, "usbd.sys");
+           !str_casecmp(dll, "usbd.sys") || !str_casecmp(dll, "hidclass.sys");
 }
 
 int ntk_load(const char *service, const char *path)
@@ -4594,6 +4609,7 @@ int ntk_unload(const char *service)
         if (!filter && !d->obj->unload)
             return STATUS_INVALID_DEVICE_REQUEST; /* a driver with no unload routine stays */
         pnp_remove(d->obj);
+        hidk_drop(d->obj);
         typedef void(MS * unload_fn)(struct drv_obj *);
         if (!filter)
             DRIVER_CALL((((unload_fn)d->obj->unload)(d->obj), 0));
@@ -4681,7 +4697,15 @@ static NTSTATUS send(struct dev_obj *dev, struct file_obj *file, uint8_t major, 
             if (!done.signal)
                 hal_sleep_ms(1);
         }
-        if (!done.signal) { /* the driver still holds it: it stays, and nothing waits for it */
+        if (!done.signal) { /* asked back; a driver with no cancel routine keeps it, and nothing waits for it */
+            DRIVER_CALL((IoCancelIrp(irp), 0));
+            for (int i = 0; i < 100 && !done.signal; i++) {
+                ntk_service();
+                if (!done.signal)
+                    hal_sleep_ms(1);
+            }
+        }
+        if (!done.signal) {
             irp->user_event = NULL;
             return STATUS_TIMEOUT;
         }

@@ -1880,6 +1880,50 @@ grep "usb list" /tmp/kusb.txt
 usb list 0
 grep "usb stop" /tmp/kusb.txt
 usb stop 1 state 1 removed 1 gone 1
+khid64 > /tmp/khid.txt; grep "hid install" /tmp/khid.txt
+hid install created 1 registered 1 installed 1 copied 1 err 0
+grep "hid collections" /tmp/khid.txt
+hid collections 1 new 1
+grep "hid instance" /tmp/khid.txt
+hid instance HID\VID_1209&PID_5348\ desc "HID-compliant game controller"
+grep "hid open" /tmp/khid.txt
+hid open 1
+grep "hid attributes" /tmp/khid.txt
+hid attributes 1 vid 1209 pid 5348 version 0102
+grep "hid strings" /tmp/khid.txt
+hid strings "SynthOS Gamepad" "SynthOS Labs" "SH-0001"
+grep "hid caps 110000" /tmp/khid.txt
+hid caps 110000 usage 1:5 lengths 5 3 5
+grep "hid caps buttons" /tmp/khid.txt
+hid caps buttons 1 values 3 indices 11 output values 1 feature values 1 nodes 1
+grep "hid button" /tmp/khid.txt
+hid button caps 110000 n 1 page 9 range 1 1-8 id 1 indices 0-7
+grep "hid value" /tmp/khid.txt
+hid value caps 110000 n 3 x -127..127 bits 8 hat 1 null 1 physical 0..315 units 14
+grep "hid nodes" /tmp/khid.txt
+hid nodes 110000 n 1 usage 1:5 type 1 max usages 8
+grep "hid write" /tmp/khid.txt
+hid write 1 bytes 3
+grep "hid read" /tmp/khid.txt
+hid read 1 bytes 5 id 1
+grep "hid buttons" /tmp/khid.txt
+hid buttons 110000 n 2 1 3 x 110000 32 y 110000 -32 hat 110000 135
+grep "hid data" /tmp/khid.txt
+hid data 110000 n 5
+grep "hid output" /tmp/khid.txt
+hid output report 110000 110000 sent 1 read 1 button 8 released 1 3 pressed 8
+grep "hid input" /tmp/khid.txt
+hid input report 1 same 1
+grep "hid feature 1" /tmp/khid.txt
+hid feature 1 11 22 33 44
+grep "hid feature set" /tmp/khid.txt
+hid feature set 1 read 1 01 02 03 04
+grep "hid buffers" /tmp/khid.txt
+hid buffers 1 32 set 1 64
+grep "hid queued" /tmp/khid.txt
+hid queued read 1 bytes 15 buttons 1 2 4
+grep "hid removed" /tmp/khid.txt
+hid removed 1 collections 0 gone 1
 wfp32 > /tmp/wfp32.txt; grep "wfp32 open" /tmp/wfp32.txt
 wfp32 open 0x0
 grep "wfp32 setup" /tmp/wfp32.txt
@@ -2288,12 +2332,12 @@ left-0-0
 EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
         "$work/cases" | sed -e 's|^1  /tmp/auto.txt$|  /tmp/auto.txt|' > "$work/cases.native" &&
         mv "$work/cases.native" "$work/cases"
 elif [ "$NO_WIN64" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
         "$work/cases" > "$work/cases.native" && mv "$work/cases.native" "$work/cases"
 fi
 
