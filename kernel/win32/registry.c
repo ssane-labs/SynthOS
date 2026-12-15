@@ -1961,8 +1961,11 @@ bool w32_reg_read(const char *path, const char *name, char *out, size_t cap)
     if (!v)
         return false;
     if (string_type(v->type)) {
+        if (!cap)
+            return true;
+        /* the count is what the whole value needs: a longer value is cut to the buffer, not ended past it */
         size_t n = w32_wide_to_cp((const WCHAR *)v->data, (int)(v->size / 2), out, cap - 1, CP_UTF8);
-        out[n] = 0;
+        out[MIN(n, cap - 1)] = 0;
     } else if (v->type == REG_DWORD && v->size >= 4) {
         ksnprintf(out, cap, "%u", *(const uint32_t *)v->data);
     } else {
@@ -2121,7 +2124,8 @@ static void show_value(struct shell *sh, const struct reg_value *v)
 {
     char text[512];
     if (string_type(v->type)) {
-        size_t n = w32_wide_to_cp((const WCHAR *)v->data, (int)(v->size / 2), text, sizeof(text) - 1, CP_UTF8);
+        size_t n = MIN(w32_wide_to_cp((const WCHAR *)v->data, (int)(v->size / 2), text, sizeof(text) - 1, CP_UTF8),
+                       sizeof(text) - 1);
         text[n] = 0;
         for (size_t i = 0; i + 1 < n; i++)
             if (!text[i])

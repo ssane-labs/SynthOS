@@ -17,6 +17,11 @@ void ntk_close(int h);
 int ntk_ioctl(int h, uint32_t code, uint64_t in, uint32_t in_len, uint64_t out, uint32_t out_len,
               uint32_t *done);
 void ntk_service(void); /* fires the timers drivers set; called from the kernel's waits */
+/* NDIS lightweight filters (Npcap, frame-level firewalls) sit on every network card: the network core says
+   when a card comes and before one goes, and ntk puts the card's sends and receives through them */
+struct netdev;
+void ntk_net_added(struct netdev *dev);
+void ntk_net_removed(struct netdev *dev);
 int ntk_seek(int h, int64_t distance, uint32_t method, uint64_t *pos); /* the new file pointer */
 int ntk_rw(int h, bool write, uint64_t buf, uint32_t len, uint32_t *done);
 /* RTL_PROCESS_MODULES (SystemModuleInformation) for a 64-bit (wide) or 32-bit caller: the size it needs */
@@ -51,5 +56,16 @@ void ntk_port_close(int h);
 int ntk_port_send(int h, uint64_t in, uint32_t in_len, uint64_t out, uint32_t out_len, uint32_t *ret);
 int ntk_port_get(int h, uint64_t buf, uint32_t size); /* STATUS_PENDING (0x103): nothing yet */
 int ntk_port_reply(int h, uint64_t buf, uint32_t size);
+
+/* A HID top-level collection the class driver (kernel/ntk/hidk.inc) found on a minidriver's device: its devnode
+   in the device tree (kernel/win32/devtree.c, x32 code), HID\VID_xxxx&PID_xxxx\..., an index or -1 */
+struct ntk_hid_node {
+    uint16_t vid, pid, ver, page, usage;
+    int16_t col;    /* 0.. when the device has several (&Col01), -1 for its only one */
+    int32_t parent; /* the device's own devnode index */
+    char product[64];
+};
+int w32_dev_hid_add(const struct ntk_hid_node *n);
+void w32_dev_hid_remove(int index);
 
 #endif

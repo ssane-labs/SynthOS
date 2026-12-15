@@ -1752,10 +1752,210 @@ grep "knet driver" /tmp/knet.txt
 knet driver read 1 inits 1 restarts 1 link 1 filter 0xb pdo 1 opens 1
 grep "knet traffic" /tmp/knet.txt
 knet traffic arps 1 echoes 1 indicated 1 returned 1 reshaped 1
+grep "knet netcfg staged" /tmp/knet.txt
+knet netcfg staged 1 locked 1 init 1 install 0x0 apply 0x0 component 1
+grep "knet netcfg find" /tmp/knet.txt
+knet netcfg find 1 id 1 name 1 class 1 chars 0x40000 hkr compression cards 1
+grep "knet filter started" /tmp/knet.txt
+knet filter started 1 vnet 1 cards 1 restarted 1 named 1
+grep "knet filter ping" /tmp/knet.txt
+knet filter ping answered 3 out 3 in 3
+grep "knet filter drop" /tmp/knet.txt
+knet filter drop answered 0 dropped 2
+grep "knet filter pass" /tmp/knet.txt
+knet filter pass answered 1
+grep "knet filter inject" /tmp/knet.txt
+knet filter inject sent 1 completed 1 driver 1 answer 1
+grep "knet filter oid" /tmp/knet.txt
+knet filter oid 1 address 0 mac 1 frame 0 1500 set 0 filter 0x2b link 1
+grep "knet filter gateway" /tmp/knet.txt
+knet filter gateway 1 sends 2 receives 2
+grep "knet filter stopped" /tmp/knet.txt
+knet filter stopped 1 control gone 1 ping 1
+grep "knet netcfg removed" /tmp/knet.txt
+knet netcfg removed 1 apply 0x0 absent 1 service gone 1 unlocked 1 unstaged 1
+grep "knet protocol installed" /tmp/knet.txt
+knet protocol installed 1 staged 1 bound 1 vnet 1 cards 1 named 1 control 1
+grep "knet protocol ping" /tmp/knet.txt
+knet protocol ping answered 3 seen 1
+grep "knet protocol arp" /tmp/knet.txt
+knet protocol arp sent 1 completed 1 driver 1 answer 1
+grep "knet protocol mute" /tmp/knet.txt
+knet protocol mute set 1 status 0x0 back 0x0 answered 1 seen 0
+grep "knet protocol filter" /tmp/knet.txt
+knet protocol filter restored 0x9
+grep "knet protocol oid" /tmp/knet.txt
+knet protocol oid 1 status 0x0 bytes 6 mac 1
+grep "knet protocol unbind" /tmp/knet.txt
+knet protocol unbind 1 unbound 1 paused 1 vnet 0 others 1 ping 1
+grep "knet protocol removed" /tmp/knet.txt
+knet protocol removed 1 find 1 apply 0x0 control gone 1 ping 1 unstaged 1
 grep "knet address deleted" /tmp/knet.txt
 knet address deleted 0 up 0
 grep "knet removed" /tmp/knet.txt
 knet removed 1 adapter gone 1 control gone 1
+wfp64 > /tmp/wfp64.txt; grep "wfp64 open" /tmp/wfp64.txt
+wfp64 open 0x0
+grep "wfp64 setup" /tmp/wfp64.txt
+wfp64 setup txn 0x0 provider 0x0 sublayer 0x0 again 0x80320009 commit 0x0
+grep "wfp64 baseline" /tmp/wfp64.txt
+wfp64 baseline connect 0 other 0 udp 0
+grep "wfp64 block" /tmp/wfp64.txt
+wfp64 block add 0x0 id 1 connect 10013 other 0
+grep "wfp64 udp" /tmp/wfp64.txt
+wfp64 udp add 0x0 sendto 10013 10013 0
+grep "wfp64 permit" /tmp/wfp64.txt
+wfp64 permit app 0x0 id 1 add 0x0 connect 0
+grep "wfp64 sublayer" /tmp/wfp64.txt
+wfp64 sublayer add 0x0 filter 0x0 connect 10013 inuse 0x8032000a delete 0x0 0x0 connect 0
+grep "wfp64 get 0x" /tmp/wfp64.txt
+wfp64 get 0x0 keys 1 name 1 conds 2 port 47001 proto 6 action 0x1001 weight 5 effective 1 id 1
+grep "wfp64 get permit" /tmp/wfp64.txt
+wfp64 get permit app 1 mask 0x7f000000 0xff000000 freed 1
+grep "wfp64 enum" /tmp/wfp64.txt
+wfp64 enum 3 named 3 accept 0
+grep "wfp64 deleted" /tmp/wfp64.txt
+wfp64 deleted 0x0 0x0 0x0 again 0x80320003 connect 0 sendto 0
+grep "wfp64 listen" /tmp/wfp64.txt
+wfp64 listen add 0x0 listen 10013 after 0
+grep "wfp64 accept" /tmp/wfp64.txt
+wfp64 accept add 0x0 connect 0 accepted 0 after 0 1
+grep "wfp64 txn" /tmp/wfp64.txt
+wfp64 txn 0x0 again 0x8032000e add 0x0 connect 10013 abort 0x0 get 0x80320003 connect 0
+grep "wfp64 persistent" /tmp/wfp64.txt
+wfp64 persistent 0x8032000b
+grep "wfp64 close" /tmp/wfp64.txt
+wfp64 close 0x0 connect 10013 reopen 0x0 sublayer 0x80320007 mine 0 connect 0
+kwfp64 > /tmp/kwfp.txt; grep "kwfp start" /tmp/kwfp.txt
+kwfp start 1 err 0
+grep "kwfp setup" /tmp/kwfp.txt
+kwfp setup 1 bfe 3 inject 0x0 register 0x0 id 1 open 0x0 txn 0x0 sublayer 0x0 callout 0x0 same 1 absent 0x0 filters 0x0 0x0 commit 0x0 adds 1
+grep "kwfp connect" /tmp/kwfp.txt
+kwfp connect 47101 10013 47102 0 47103 0 47105 10013 47106 0 47107 0 calls 4
+grep "kwfp classify" /tmp/kwfp.txt
+kwfp classify layer 48 count 41 protocol 6 addr 1 port 47107 app 1 pid 1 rights 1 context 1 callout 1 filter 1
+grep "kwfp callout" /tmp/kwfp.txt
+kwfp callout open 0x0 get 0x0 id 1
+grep "kwfp mine" /tmp/kwfp.txt
+kwfp mine 0x0 0x0 0x0 0x0 notified 1 connect 47102 0 47103 10013 47104 10013
+grep "kwfp closed" /tmp/kwfp.txt
+kwfp closed deleted 1 connect 47104 0
+grep "kwfp stopped" /tmp/kwfp.txt
+kwfp stopped 1 connect 47101 0 callout 0x80320001
+kvio64 > /tmp/kvio.txt; grep "kvio install" /tmp/kvio.txt
+kvio install 1 copied 1 err 0
+grep "kvio adapter" /tmp/kvio.txt
+kvio adapter found "SynthOS Virtio Network Adapter"
+grep "kvio dhcp" /tmp/kvio.txt
+kvio dhcp 10.0.3.15
+grep "kvio ping" /tmp/kvio.txt
+kvio ping answered 3 matched 3
+grep "kvio card" /tmp/kvio.txt
+kvio card read 1 inits 1 ports 1 irq 1 vendor 1af4 device 1000 queue 1 mac 1 below4g 2
+grep "kvio traffic" /tmp/kvio.txt
+kvio traffic interrupts 1 dpcs 1 sent 1 done 1 received 1 returned 1 pieces 1 restarts 1
+grep "kvio stopped" /tmp/kvio.txt
+kvio stopped 1 adapter gone 1 control gone 1
+kusb64 > /tmp/kusb.txt; grep "usb device" /tmp/kusb.txt
+usb device USB\VID_0403&PID_6001&REV_0400 compat USB\Class_FF&SubClass_FF&Prot_FF class USB service -
+grep "usb install" /tmp/kusb.txt
+usb install 1 copied 1 err 0 reboot 0
+grep "usb device" /tmp/kusb.txt
+usb device USB\VID_0403&PID_6001&REV_0400 compat USB\Class_FF&SubClass_FF&Prot_FF class Ports service SynthUsb
+grep "usb service" /tmp/kusb.txt
+usb service 1 state 4
+grep "usb state" /tmp/kusb.txt
+usb state 1 started 1 ids 1 select 0 pipes 2 vendor 6 high 0 port 3 product 1
+grep "usb bus" /tmp/kusb.txt
+usb bus 0 frame 1 hwid 1 type 1
+grep "usb echo" /tmp/kusb.txt
+usb echo 1 bytes 77 same 1
+grep "usb reads" /tmp/kusb.txt
+usb reads 1 timeouts 0 status bytes 1
+grep "usb idle" /tmp/kusb.txt
+usb idle 1 status c0000120 length 0 cancelled 1
+grep "usb unplug" /tmp/kusb.txt
+usb unplug echo 0 error 1 gone 1
+grep "usb list" /tmp/kusb.txt
+usb list 0
+grep "usb stop" /tmp/kusb.txt
+usb stop 1 state 1 removed 1 gone 1
+khid64 > /tmp/khid.txt; grep "hid install" /tmp/khid.txt
+hid install created 1 registered 1 installed 1 copied 1 err 0
+grep "hid collections" /tmp/khid.txt
+hid collections 1 new 1
+grep "hid instance" /tmp/khid.txt
+hid instance HID\VID_1209&PID_5348\ desc "HID-compliant game controller"
+grep "hid open" /tmp/khid.txt
+hid open 1
+grep "hid attributes" /tmp/khid.txt
+hid attributes 1 vid 1209 pid 5348 version 0102
+grep "hid strings" /tmp/khid.txt
+hid strings "SynthOS Gamepad" "SynthOS Labs" "SH-0001"
+grep "hid caps 110000" /tmp/khid.txt
+hid caps 110000 usage 1:5 lengths 5 3 5
+grep "hid caps buttons" /tmp/khid.txt
+hid caps buttons 1 values 3 indices 11 output values 1 feature values 1 nodes 1
+grep "hid button" /tmp/khid.txt
+hid button caps 110000 n 1 page 9 range 1 1-8 id 1 indices 0-7
+grep "hid value" /tmp/khid.txt
+hid value caps 110000 n 3 x -127..127 bits 8 hat 1 null 1 physical 0..315 units 14
+grep "hid nodes" /tmp/khid.txt
+hid nodes 110000 n 1 usage 1:5 type 1 max usages 8
+grep "hid write" /tmp/khid.txt
+hid write 1 bytes 3
+grep "hid read" /tmp/khid.txt
+hid read 1 bytes 5 id 1
+grep "hid buttons" /tmp/khid.txt
+hid buttons 110000 n 2 1 3 x 110000 32 y 110000 -32 hat 110000 135
+grep "hid data" /tmp/khid.txt
+hid data 110000 n 5
+grep "hid output" /tmp/khid.txt
+hid output report 110000 110000 sent 1 read 1 button 8 released 1 3 pressed 8
+grep "hid input" /tmp/khid.txt
+hid input report 1 same 1
+grep "hid feature 1" /tmp/khid.txt
+hid feature 1 11 22 33 44
+grep "hid feature set" /tmp/khid.txt
+hid feature set 1 read 1 01 02 03 04
+grep "hid buffers" /tmp/khid.txt
+hid buffers 1 32 set 1 64
+grep "hid queued" /tmp/khid.txt
+hid queued read 1 bytes 15 buttons 1 2 4
+grep "hid removed" /tmp/khid.txt
+hid removed 1 collections 0 gone 1
+wfp32 > /tmp/wfp32.txt; grep "wfp32 open" /tmp/wfp32.txt
+wfp32 open 0x0
+grep "wfp32 setup" /tmp/wfp32.txt
+wfp32 setup txn 0x0 provider 0x0 sublayer 0x0 again 0x80320009 commit 0x0
+grep "wfp32 baseline" /tmp/wfp32.txt
+wfp32 baseline connect 0 other 0 udp 0
+grep "wfp32 block" /tmp/wfp32.txt
+wfp32 block add 0x0 id 1 connect 10013 other 0
+grep "wfp32 udp" /tmp/wfp32.txt
+wfp32 udp add 0x0 sendto 10013 10013 0
+grep "wfp32 permit" /tmp/wfp32.txt
+wfp32 permit app 0x0 id 1 add 0x0 connect 0
+grep "wfp32 sublayer" /tmp/wfp32.txt
+wfp32 sublayer add 0x0 filter 0x0 connect 10013 inuse 0x8032000a delete 0x0 0x0 connect 0
+grep "wfp32 get 0x" /tmp/wfp32.txt
+wfp32 get 0x0 keys 1 name 1 conds 2 port 47001 proto 6 action 0x1001 weight 5 effective 1 id 1
+grep "wfp32 get permit" /tmp/wfp32.txt
+wfp32 get permit app 1 mask 0x7f000000 0xff000000 freed 1
+grep "wfp32 enum" /tmp/wfp32.txt
+wfp32 enum 3 named 3 accept 0
+grep "wfp32 deleted" /tmp/wfp32.txt
+wfp32 deleted 0x0 0x0 0x0 again 0x80320003 connect 0 sendto 0
+grep "wfp32 listen" /tmp/wfp32.txt
+wfp32 listen add 0x0 listen 10013 after 0
+grep "wfp32 accept" /tmp/wfp32.txt
+wfp32 accept add 0x0 connect 0 accepted 0 after 0 1
+grep "wfp32 txn" /tmp/wfp32.txt
+wfp32 txn 0x0 again 0x8032000e add 0x0 connect 10013 abort 0x0 get 0x80320003 connect 0
+grep "wfp32 persistent" /tmp/wfp32.txt
+wfp32 persistent 0x8032000b
+grep "wfp32 close" /tmp/wfp32.txt
+wfp32 close 0x0 connect 10013 reopen 0x0 sublayer 0x80320007 mine 0 connect 0
 wincompat driver
 driver start=1/0 open=1 global=1 thread=1/1/3 work=1/37 stop=1/1 ntload=0/1/0
 EOF
@@ -2132,12 +2332,12 @@ left-0-0
 EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
         "$work/cases" | sed -e 's|^1  /tmp/auto.txt$|  /tmp/auto.txt|' > "$work/cases.native" &&
         mv "$work/cases.native" "$work/cases"
 elif [ "$NO_WIN64" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
         "$work/cases" > "$work/cases.native" && mv "$work/cases.native" "$work/cases"
 fi
 
@@ -2156,10 +2356,18 @@ python3 -I tests/davserver.py "$((mailport + 2))" >/dev/null 2>&1 &
 v6peer="$v6peer $!"
 python3 -I tests/smbserver.py "$smbport" >/dev/null 2>&1 &
 v6peer="$v6peer $!"
+# a USB serial adapter (QEMU's usb-serial, an FTDI FT232) with a loopback plug: tests/usbecho.py, listening before
+# QEMU connects to it
+usbport=$((mailport + 5))
+python3 -I tests/usbecho.py "$usbport" "$work/usbecho.ready" >/dev/null 2>&1 &
+v6peer="$v6peer $!"
+for i in $(seq 50); do [ -e "$work/usbecho.ready" ] && break; sleep 0.1; done
 timeout 300 "$qemu" -drive format=raw,file="$work/disk.img" -drive format=raw,file="$work/fat.img" $foreign -m 64 \
     -device qemu-xhci,id=usb -device usb-kbd,bus=usb.0 -nic user,model=e1000 -display none -serial stdio \
+    -chardev socket,id=us,host=127.0.0.1,port=$usbport -device usb-serial,bus=usb.0,chardev=us \
     -netdev socket,id=v6,udp=127.0.0.1:$v6port,localaddr=127.0.0.1:$((v6port + 1)) \
-    -device e1000,netdev=v6,mac=52:54:00:12:34:57 -device edu < "$work/input" > "$work/output" 2>&1
+    -device e1000,netdev=v6,mac=52:54:00:12:34:57 -device edu \
+    -netdev user,id=vn,net=10.0.3.0/24 -device virtio-net-pci,netdev=vn,mac=52:54:00:12:34:58 < "$work/input" > "$work/output" 2>&1
 kill $v6peer 2>/dev/null
 
 [ -n "$server" ] && kill $server 2>/dev/null

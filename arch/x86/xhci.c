@@ -81,11 +81,15 @@ struct endpoint {
     volatile uint8_t code;
     volatile uint32_t residue;
     volatile uint32_t wait;
+    uint32_t data_trb;              /* a control transfer's data stage, */
+    volatile uint32_t data_residue; /* and what it left unfilled when the device sent less */
     uint8_t *buffer;
     uint16_t length;
     usb_complete complete;
     void *ctx;
     bool periodic;
+    bool once;   /* a submitted transfer: completed once, not queued again */
+    bool halted; /* it ended in an error: the endpoint is reset before the next one */
     /* an isochronous stream: its packets' buffers, completed in order from `head` */
     usb_iso iso;
     void *iso_ctx;
@@ -202,9 +206,19 @@ static void endpoint_done(struct xhci *x, struct endpoint *ep, struct xdev *d, i
         ep->done = true;
         return;
     }
-    if (code != CC_SUCCESS && code != CC_SHORT)
-        return;
+    bool ok = code == CC_SUCCESS || code == CC_SHORT;
     int length = (int)ep->length - (int)MIN(residue, ep->length);
+    if (ep->once) {
+        usb_complete done = ep->complete;
+        ep->once = ep->periodic = false;
+        ep->complete = NULL;
+        ep->halted = !ok;
+        if (done && d->dev && !d->dev->gone)
+            done(d->dev, ep->ctx, ep->buffer, ok ? length : code == CC_STALL ? E_PIPE : E_IO);
+        return;
+    }
+    if (!ok)
+        return;
     if (ep->complete && d->dev && !d->dev->gone)
         ep->complete(d->dev, ep->ctx, ep->buffer, length);
     ep->wait = ring_push(&ep->ring, vmm_phys(ep->buffer), 0, ep->length, TRB_NORMAL << 10 | TRB_IOC | TRB_ISP);
@@ -259,6 +273,10 @@ static void handle_event(struct xhci *x, volatile uint32_t *e)
             return;
         }
 #endif
+        if (ep && dci == 1 && code == CC_SHORT && e[0] == ep->data_trb && e[0] != ep->wait) {
+            ep->data_residue = e[2] & 0xffffff;
+            return;
+        }
         if (ep && (e[0] == ep->wait || (code != CC_SUCCESS)))
             endpoint_done(x, ep, d, dci, code, e[2] & 0xffffff);
     } else if (type == TRB_PORT_EVENT) {
@@ -394,15 +412,19 @@ static int control_raw(struct xhci *x, struct xdev *d, uint8_t type, uint8_t req
     ep->done = false;
     ring_push(&ep->ring, type | (uint32_t)request << 8 | (uint32_t)value << 16, index | (uint32_t)length << 16, 8,
               TRB_SETUP << 10 | TRB_IDT | transfer << 16);
+    ep->data_trb = 0;
+    ep->data_residue = 0;
     if (length)
-        ring_push(&ep->ring, vmm_phys(d->dma), 0, length, TRB_DATA << 10 | (in ? 1u << 16 : 0));
+        ep->data_trb = ring_push(&ep->ring, vmm_phys(d->dma), 0, length,
+                                 TRB_DATA << 10 | (in ? 1u << 16 | TRB_ISP : 0));
     ep->wait = ring_push(&ep->ring, 0, 0, 0, TRB_STATUS << 10 | TRB_IOC | (length && in ? 0 : 1u << 16));
     x->doorbell[d->slot] = 1;
     return wait_endpoint(x, d, 1, 2000);
 }
 
-static int xhci_control(struct usb_device *dev, uint8_t type, uint8_t request, uint16_t value, uint16_t index,
-                        void *data, uint16_t length)
+/* the bytes the data stage moved, or an error */
+static int xhci_control_len(struct usb_device *dev, uint8_t type, uint8_t request, uint16_t value, uint16_t index,
+                            void *data, uint16_t length)
 {
     struct xhci *x = dev->host->priv;
     struct xdev *d = dev->hc;
@@ -413,9 +435,19 @@ static int xhci_control(struct usb_device *dev, uint8_t type, uint8_t request, u
     if (!(type & USB_DIR_IN) && length)
         memcpy(d->dma, data, length);
     int err = control_raw(x, d, type, request, value, index, length);
-    if (!err && (type & USB_DIR_IN) && length)
-        memcpy(data, d->dma, length);
-    return err;
+    if (err)
+        return err;
+    int got = length - (int)MIN(d->ep[1]->data_residue, (uint32_t)length);
+    if ((type & USB_DIR_IN) && got > 0)
+        memcpy(data, d->dma, (size_t)got);
+    return got;
+}
+
+static int xhci_control(struct usb_device *dev, uint8_t type, uint8_t request, uint16_t value, uint16_t index,
+                        void *data, uint16_t length)
+{
+    int n = xhci_control_len(dev, type, request, value, index, data, length);
+    return n < 0 ? n : 0;
 }
 
 static uint16_t default_packet(int speed)
@@ -635,6 +667,56 @@ static int xhci_interrupt(struct usb_device *dev, uint8_t endpoint, uint16_t len
     return 0;
 }
 
+#ifdef __x86_64__
+static void xhci_abort(struct usb_device *dev, uint8_t endpoint)
+{
+    struct xhci *x = dev->host->priv;
+    struct xdev *d = dev->hc;
+    int dci = endpoint_index(endpoint);
+    struct endpoint *ep = d ? d->ep[dci] : NULL;
+    if (!ep || ep->iso)
+        return;
+    uint32_t flags = cpu_irq_save();
+    bool busy = ep->once || ep->periodic;
+    ep->once = ep->periodic = false;
+    ep->complete = NULL;
+    cpu_irq_restore(flags);
+    if (busy || ep->halted)
+        recover(x, d, dci);
+    ep->halted = false;
+}
+
+static int xhci_submit(struct usb_device *dev, uint8_t endpoint, const void *out, uint16_t length, usb_complete done,
+                       void *ctx)
+{
+    struct xhci *x = dev->host->priv;
+    struct xdev *d = dev->hc;
+    int dci = endpoint_index(endpoint);
+    struct endpoint *ep = d && !dev->gone ? d->ep[dci] : NULL;
+    if (!ep || ep->iso || length > PAGE)
+        return E_INVAL;
+    if (ep->once || ep->periodic)
+        return E_BUSY;
+    if (!ep->buffer && !(ep->buffer = dma_page()))
+        return E_NOMEM;
+    if (ep->halted) {
+        recover(x, d, dci);
+        ep->halted = false;
+    }
+    if (out && length)
+        memcpy(ep->buffer, out, length);
+    uint32_t flags = cpu_irq_save();
+    ep->length = length;
+    ep->complete = done;
+    ep->ctx = ctx;
+    ep->once = ep->periodic = true;
+    ep->wait = ring_push(&ep->ring, vmm_phys(ep->buffer), 0, length, TRB_NORMAL << 10 | TRB_IOC | TRB_ISP);
+    x->doorbell[d->slot] = (uint32_t)dci;
+    cpu_irq_restore(flags);
+    return 0;
+}
+#endif
+
 static int xhci_clear_halt(struct usb_device *dev, uint8_t endpoint)
 {
     return xhci_control(dev, USB_REQ_ENDPOINT, USB_CLEAR_FEATURE, 0, endpoint, NULL, 0);
@@ -819,6 +901,9 @@ static const struct usb_host_ops xhci_ops = {
 #ifdef __x86_64__
     .iso_start = xhci_iso_start,
     .iso_stop = xhci_iso_stop,
+    .submit = xhci_submit,
+    .control_len = xhci_control_len,
+    .abort = xhci_abort,
 #endif
 };
 

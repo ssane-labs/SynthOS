@@ -102,6 +102,8 @@ struct ndis_adapter {
 static struct ndis_adapter *ndis_adapters[MAX_ADAPTERS];
 /* ndis_returns_waiting (declared before ntk_service): adapters holding lists to give back */
 static uint8_t ndis_tx_pool; /* the pool handle of the lists the network stack sends */
+static void ndis_stack_status_card(struct netdev *dev, const uint8_t *ind); /* ndisflt.inc */
+static void ndis_stacks_service(void);
 
 static struct ndis_driver *ndis_driver_of(const struct drv_obj *obj)
 {
@@ -692,6 +694,7 @@ static void ndis_service(void)
     for (int i = 0; ndis_returns_waiting && i < MAX_ADAPTERS; i++)
         if (ndis_adapters[i])
             ndis_give_back(ndis_adapters[i]);
+    ndis_stacks_service(); /* the filter stacks' lists, and filters waiting to attach */
 }
 
 struct ndis_tx { /* a frame the network stack sends: the list, its buffer, an MDL over the data */
@@ -702,15 +705,12 @@ struct ndis_tx { /* a frame the network stack sends: the list, its buffer, an MD
     uint8_t data[NET_FRAME + 2];
 };
 
-static int ndis_net_send(struct netdev *dev, const void *frame, size_t length)
+/* a list of one buffer holding a copy of the frame; freed with kfree on the list */
+static struct ndis_tx *ndis_tx_new(const void *frame, size_t length, void *pool, void *source)
 {
-    struct ndis_adapter *a = dev->priv;
-    if (!a->running || length > NET_FRAME)
-        return E_UNREACH;
-    ndis_give_back(a);
     struct ndis_tx *t = kzalloc(sizeof(*t));
     if (!t)
-        return E_NOMEM;
+        return NULL;
     memcpy(t->data, frame, length);
     t->mdl.size = (int16_t)(sizeof(t->mdl) + sizeof(t->pfn));
     t->mdl.flags = MDL_SOURCE_IS_NONPAGED_POOL;
@@ -719,11 +719,23 @@ static int ndis_net_send(struct netdev *dev, const void *frame, size_t length)
     t->mdl.mapped = t->data;
     t->mdl.count = (uint32_t)length;
     mdl_pages(&t->mdl, false, false);
-    nb_init(t->nb, &t->mdl, 0, (uint32_t)length, &ndis_tx_pool);
+    nb_init(t->nb, &t->mdl, 0, (uint32_t)length, pool);
     *(uint64_t *)(t->nb + NB_PHYSICAL) = vmm_phys(t->data);
     P64(t->nbl, NBL_FIRST_NB) = t->nb;
-    P64(t->nbl, NBL_POOL) = &ndis_tx_pool;
-    P64(t->nbl, NBL_SOURCE) = a;
+    P64(t->nbl, NBL_POOL) = pool;
+    P64(t->nbl, NBL_SOURCE) = source;
+    return t;
+}
+
+static int ndis_net_send(struct netdev *dev, const void *frame, size_t length)
+{
+    struct ndis_adapter *a = dev->priv;
+    if (!a->running || length > NET_FRAME)
+        return E_UNREACH;
+    ndis_give_back(a);
+    struct ndis_tx *t = ndis_tx_new(frame, length, &ndis_tx_pool, a);
+    if (!t)
+        return E_NOMEM;
     a->sends_out++;
     a->tx_frames++;
     typedef void(MS * send_fn)(void *, uint8_t *, uint32_t, uint32_t);
@@ -802,6 +814,7 @@ static MS void NdisMIndicateStatusEx(struct ndis_adapter *a, const uint8_t *s)
     const uint8_t *buf = P64(s, 0x30);
     if (code == NDIS_STATUS_LINK_STATE && buf && U32(s, 0x38) >= 8)
         a->connect = U32(buf, 4);
+    ndis_stack_status_card(&a->net, s); /* and up through the card's filters */
 }
 
 static MS void NdisMOidRequestComplete(struct ndis_adapter *a, void *request, NDIS_STATUS status)
@@ -827,16 +840,25 @@ static MS void NdisMResetComplete(struct ndis_adapter *a, NDIS_STATUS status, ui
     (void)a, (void)status, (void)addressing;
 }
 
-/* NDIS_OID_REQUEST to the miniport, waited for */
-static NDIS_STATUS ndis_oid(struct ndis_adapter *a, uint32_t type, uint32_t oid, void *buf, uint32_t length)
+/* an NDIS_OID_REQUEST to the miniport, waited for if it answers PENDING */
+static NDIS_STATUS ndis_oid_call(struct ndis_adapter *a, uint8_t *r)
 {
     typedef NDIS_STATUS(MS * oid_fn)(void *, uint8_t *);
     oid_fn fn = mc(a->drv, MC_OID);
-    uint8_t *r = kzalloc(0x100);
-    if (!fn || !r) {
-        kfree(r);
+    if (!fn || !a->initialized)
         return (NDIS_STATUS)NDIS_STATUS_NOT_SUPPORTED;
-    }
+    a->oid_done = false;
+    NDIS_STATUS st = DRIVER_CALL(fn(a->ctx, r));
+    if (st == NDIS_STATUS_PENDING)
+        st = ndis_wait(&a->oid_done, 5000) ? a->oid_status : (NDIS_STATUS)NDIS_STATUS_PENDING;
+    return st;
+}
+
+static NDIS_STATUS ndis_oid(struct ndis_adapter *a, uint32_t type, uint32_t oid, void *buf, uint32_t length)
+{
+    uint8_t *r = kzalloc(0x100);
+    if (!r)
+        return (NDIS_STATUS)NDIS_STATUS_RESOURCES;
     r[0] = 0x96; /* NDIS_OBJECT_TYPE_OID_REQUEST */
     r[1] = 1;
     *(uint16_t *)(r + 2) = 0xec;
@@ -844,13 +866,10 @@ static NDIS_STATUS ndis_oid(struct ndis_adapter *a, uint32_t type, uint32_t oid,
     U32(r, 0x20) = oid;
     P64(r, 0x28) = buf;
     U32(r, 0x30) = length;
-    a->oid_done = false;
-    NDIS_STATUS st = fn(a->ctx, r);
-    if (st == NDIS_STATUS_PENDING)
-        st = ndis_wait(&a->oid_done, 5000) ? a->oid_status : (NDIS_STATUS)NDIS_STATUS_FAILURE;
-    if (st != NDIS_STATUS_PENDING)
+    NDIS_STATUS st = ndis_oid_call(a, r);
+    if (st != NDIS_STATUS_PENDING) /* one never finished stays the miniport's */
         kfree(r);
-    return st;
+    return st == NDIS_STATUS_PENDING ? (NDIS_STATUS)NDIS_STATUS_FAILURE : st;
 }
 
 static MS NDIS_STATUS NdisMSetMiniportAttributes(struct ndis_adapter *a, const uint8_t *attrs)
@@ -940,6 +959,8 @@ static NDIS_STATUS ndis_start(struct ndis_adapter *a)
             a->net.description = a->desc;
         a->registered = true;
         net_register(&a->net);
+        if (p && !p->root)
+            net_autoconfig(&a->net); /* a card on the bus gets its address from the network, as on Windows */
     }
     return NDIS_STATUS_SUCCESS;
 }
@@ -1037,8 +1058,11 @@ static struct ndis_adapter *ndis_adapter_of(const struct dev_obj *dev)
     return NULL;
 }
 
+static void ndishw_drop(struct ndis_adapter *a); /* ndishw.inc */
+
 static void ndis_adapter_free(struct ndis_adapter *a)
 {
+    ndishw_drop(a);
     for (int i = 0; i < MAX_ADAPTERS; i++)
         if (ndis_adapters[i] == a)
             ndis_adapters[i] = NULL;
@@ -1105,6 +1129,7 @@ static struct ndis_control *ndis_control_of(const struct dev_obj *dev)
     return NULL;
 }
 
+/* the handle is a miniport's or a filter's driver handle: both start with the driver object */
 static MS NDIS_STATUS NdisRegisterDeviceEx(struct ndis_driver *d, const uint8_t *attrs, struct dev_obj **out,
                                            struct ndis_control **handle)
 {

@@ -29,6 +29,7 @@
 #include <synth/error.h>
 
 #include "../../arch/x86/io.h"
+#include "../../arch/x86/usb.h"
 #include "../win32/pe_parse.h"
 #include "rawdisk.h"
 
@@ -1748,6 +1749,42 @@ static bool take(struct dispatcher_header *h)
 static volatile int dpcs_queued; /* DPCs that interrupts queued (below) */
 static int interrupts_live;       /* ISRs connected (below): a DPC of theirs can set what a driver waits for */
 
+static volatile bool usb_due; /* usbk.inc: a transfer came back, or a USB device came or went */
+static bool usb_hooked;     /* usbk.inc: a USB driver was loaded */
+static bool usb_waiting(void);
+static int polling_waits; /* driver code waiting outside a driver thread, the service running under it */
+
+/* a wait outside any driver thread: in a request's dispatch routine, or DriverEntry; the service runs meanwhile,
+   so what the object waits for can happen */
+static NTSTATUS wait_polling(struct dispatcher_header *h, uint64_t start, uint64_t limit)
+{
+    for (;;) {
+        if (take(h))
+            return STATUS_SUCCESS;
+        if (hal_ticks_ms() - start >= limit)
+            return STATUS_TIMEOUT;
+        /* a timer, a driver thread or an interrupt's DPC */
+        if ((timers_set && h->type >= 8 && h->type <= 9) || threads_live || interrupts_live || dpcs_queued ||
+            usb_due || usb_waiting()) {
+            ntk_service();
+            if (take(h))
+                return STATUS_SUCCESS;
+            bool usb = usb_waiting();
+            if ((threads_live || interrupts_live || usb) && hal_ticks_ms() - start <= 60000) {
+                hal_sleep_ms(1);
+                continue;
+            }
+            if (!threads_live && !interrupts_live && !usb)
+                continue;
+        }
+        if (hal_ticks_ms() - start > 10000) { /* nothing else can set it while this thread waits */
+            klog("ntk: a driver waits for an object nobody signals; giving up");
+            return STATUS_TIMEOUT;
+        }
+        hal_sleep_ms(1);
+    }
+}
+
 static MS NTSTATUS KeWaitForSingleObject(void *obj, int reason, int8_t mode, uint8_t alertable,
                                          const int64_t *timeout)
 {
@@ -1763,29 +1800,10 @@ static MS NTSTATUS KeWaitForSingleObject(void *obj, int reason, int8_t mode, uin
             return STATUS_TIMEOUT;
         return thread_wait(h, limit == ~0ull ? NO_WAKE : limit);
     }
-    for (;;) {
-        if (take(h))
-            return STATUS_SUCCESS;
-        if (hal_ticks_ms() - start >= limit)
-            return STATUS_TIMEOUT;
-        /* a timer, a driver thread or an interrupt's DPC */
-        if ((timers_set && h->type >= 8 && h->type <= 9) || threads_live || interrupts_live || dpcs_queued) {
-            ntk_service();
-            if (take(h))
-                return STATUS_SUCCESS;
-            if ((threads_live || interrupts_live) && hal_ticks_ms() - start <= 60000) {
-                hal_sleep_ms(1);
-                continue;
-            }
-            if (!threads_live && !interrupts_live)
-                continue;
-        }
-        if (hal_ticks_ms() - start > 10000) { /* nothing else can set it while this thread waits */
-            klog("ntk: a driver waits for an object nobody signals; giving up");
-            return STATUS_TIMEOUT;
-        }
-        hal_sleep_ms(1);
-    }
+    polling_waits++;
+    NTSTATUS st = wait_polling(h, start, limit);
+    polling_waits--;
+    return st;
 }
 
 static MS NTSTATUS KeWaitForMultipleObjects(uint32_t count, void **objs, int type, int reason, int8_t mode,
@@ -2091,16 +2109,24 @@ static int run_dpc(struct kdpc *d)
 }
 
 static int ndis_returns_waiting; /* ndis.inc */
+static bool ndis_attach_due;     /* ndisflt.inc: a filter or protocol driver registered, or a card came */
+static int ndis_modules_running; /* ndisflt.inc: filter modules in a card's data path */
 static void ndis_service(void);
+static void usbk_service(void);
 
 void ntk_service(void)
 {
     static bool busy;
-    if ((!timers_set && !threads_live && !dpcs_queued && !ndis_returns_waiting) || busy || running ||
+    if (usb_hooked && !running && !hal_in_interrupt())
+        usb_service(); /* devices plugged in or out while a program or a driver waits: the shell is not reading keys */
+    if ((!timers_set && !threads_live && !dpcs_queued && !ndis_returns_waiting && !ndis_attach_due &&
+         !ndis_modules_running && !usb_due) ||
+        busy || running ||
         hal_in_interrupt())
         return;
     busy = true;
     ndis_service();
+    usbk_service();
     run_dpcs();
     uint64_t now = hal_ticks_ms();
     for (int i = 0; i < MAX_TIMERS; i++) {
@@ -3017,6 +3043,18 @@ static MS uint8_t IoCancelIrp(struct irp *irp)
     return 1;
 }
 
+/* the cancel spin lock: requests run one at a time here, so it guards nothing; a cancel routine releases it */
+static MS void IoAcquireCancelSpinLock(uint8_t *irql)
+{
+    if (irql)
+        *irql = 0;
+}
+
+static MS void IoReleaseCancelSpinLock(uint8_t irql)
+{
+    (void)irql;
+}
+
 /* IoBuildDeviceIoControlRequest: a request for another driver's device, buffers as the code's method says */
 static MS struct irp *IoBuildDeviceIoControlRequest(uint32_t code, struct dev_obj *dev, void *in, uint32_t in_len,
                                                     void *out, uint32_t out_len, uint8_t internal, void *event,
@@ -3224,6 +3262,7 @@ int w32_dev_count(void);
 bool w32_dev_property(int i, uint32_t spdrp, char *text, size_t cap);
 bool w32_dev_instance(int i, char *out, size_t cap);
 bool w32_dev_interface(int i, const void *guid, bool on);
+uint64_t w32_dev_usb(int i); /* devtree.c (x32 code): its struct usb_device */
 
 static struct pnp_dev {
     struct dev_obj *pdo;
@@ -3233,6 +3272,10 @@ static struct pnp_dev {
     uint8_t line;
     bool started;
     bool root; /* a root-enumerated device (ROOT\\...): no bus, no resources */
+    bool is_usb;            /* a USB device (usbk.inc): URBs, no resources */
+    bool usb_gone;          /* unplugged, its stack to be removed */
+    struct usb_device *usb; /* while plugged in */
+    void *pipes;
 } pnp[MAX_PNP];
 static struct drv_obj *bus_driver; /* the PCI bus driver: the owner of the physical device objects */
 
@@ -3246,7 +3289,11 @@ static struct pnp_dev *pnp_of(const struct dev_obj *pdo)
 
 static void pdo_name(const struct pnp_dev *p, char *out, size_t cap)
 {
-    ksnprintf(out, cap, p->root ? "\\Device\\NTPNP_ROOT%04d" : "\\Device\\NTPNP_PCI%04d", p->index);
+    ksnprintf(out, cap,
+              p->root     ? "\\Device\\NTPNP_ROOT%04d"
+              : p->is_usb ? "\\Device\\NTPNP_USB%04d"
+                          : "\\Device\\NTPNP_PCI%04d",
+              p->index);
 }
 
 static int pdo_line(const void *pdo)
@@ -3526,14 +3573,14 @@ static MS uint32_t bus_get(void *ctx, uint32_t type, void *buf, uint32_t offset,
 {
     struct pnp_dev *p = pnp_of(ctx);
     (void)type;
-    return p && !p->root ? HalGetBusDataByOffset(4, p->pci.bus, (uint32_t)p->pci.fn << 5 | p->pci.dev, buf, offset, len) : 0;
+    return p && !p->root && !p->is_usb ? HalGetBusDataByOffset(4, p->pci.bus, (uint32_t)p->pci.fn << 5 | p->pci.dev, buf, offset, len) : 0;
 }
 
 static MS uint32_t bus_set(void *ctx, uint32_t type, const void *buf, uint32_t offset, uint32_t len)
 {
     struct pnp_dev *p = pnp_of(ctx);
     (void)type;
-    return p && !p->root ? HalSetBusDataByOffset(4, p->pci.bus, (uint32_t)p->pci.fn << 5 | p->pci.dev, buf, offset, len) : 0;
+    return p && !p->root && !p->is_usb ? HalSetBusDataByOffset(4, p->pci.bus, (uint32_t)p->pci.fn << 5 | p->pci.dev, buf, offset, len) : 0;
 }
 
 /* GUID_BUS_INTERFACE_STANDARD {496b8280-6f25-11d0-beaf-08002be2092f} */
@@ -3547,7 +3594,7 @@ static NTSTATUS bus_interface(struct dev_obj *pdo, const struct stack_loc *s)
     uint16_t size = (uint16_t)s->params[1];
     uint8_t *out = (uint8_t *)(uintptr_t)s->params[2];
     struct pnp_dev *p = pnp_of(pdo);
-    if (!guid || !out || memcmp(guid, guid_bus_standard, 16) || !p || p->root)
+    if (!guid || !out || memcmp(guid, guid_bus_standard, 16) || !p || p->root || p->is_usb)
         return STATUS_NOT_SUPPORTED;
     if (size < 64)
         return STATUS_INVALID_PARAMETER;
@@ -3559,6 +3606,11 @@ static NTSTATUS bus_interface(struct dev_obj *pdo, const struct stack_loc *s)
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS usb_interface(struct dev_obj *pdo, const struct stack_loc *s); /* usbk.inc */
+static MS NTSTATUS pdo_internal(struct dev_obj *d, struct irp *irp);
+static void usbk_release(struct pnp_dev *p);
+static void usbk_init(void);
+
 /* the bus driver's answers: start, stop and remove succeed, capabilities and the target relation are given, the
    rest keep the status the request came with */
 static MS NTSTATUS pdo_pnp(struct dev_obj *d, struct irp *irp)
@@ -3568,7 +3620,7 @@ static MS NTSTATUS pdo_pnp(struct dev_obj *d, struct irp *irp)
     NTSTATUS st = irp->status;
     switch (s->minor) {
     case IRP_MN_START_DEVICE: /* as Windows' PCI driver does: decoding and bus mastering on, so DMA reaches memory */
-        if (p && !p->root) {
+        if (p && !p->root && !p->is_usb) {
             uint32_t cmd = pci_read(&p->pci, 4);
             pci_write(&p->pci, 4, (cmd & 0xffff) | 0x7);
         }
@@ -3582,6 +3634,10 @@ static MS NTSTATUS pdo_pnp(struct dev_obj *d, struct irp *irp)
         if (caps && p) {
             *(uint32_t *)(caps + 4) |= 1u << 6;                                 /* UniqueID */
             *(uint32_t *)(caps + 8) = p->root ? 0xffffffffu : (uint32_t)p->pci.dev << 16 | p->pci.fn; /* Address */
+            if (p->is_usb) {
+                *(uint32_t *)(caps + 4) |= 1u << 4 | 1u << 9; /* Removable, SurpriseRemovalOK */
+                *(uint32_t *)(caps + 8) = p->usb ? (uint32_t)p->usb->port : 0;
+            }
             *(uint32_t *)(caps + 0x0c) = 0xffffffffu;                           /* UINumber */
             for (int i = 0; i < 7; i++)                                         /* DeviceState: D0 when working */
                 *(uint32_t *)(caps + 0x10 + 4 * i) = i == 1 ? 1 : 4;
@@ -3590,7 +3646,7 @@ static MS NTSTATUS pdo_pnp(struct dev_obj *d, struct irp *irp)
         break;
     }
     case 0x08: /* IRP_MN_QUERY_INTERFACE */
-        if (bus_interface(d, s) == STATUS_SUCCESS)
+        if (bus_interface(d, s) == STATUS_SUCCESS || usb_interface(d, s) == STATUS_SUCCESS)
             st = STATUS_SUCCESS;
         break;
     case IRP_MN_QUERY_DEVICE_RELATIONS:
@@ -3644,6 +3700,7 @@ static bool bus_init(void)
         bus_driver->major[i] = (void *)pdo_other;
     bus_driver->major[IRP_MJ_PNP] = (void *)pdo_pnp;
     bus_driver->major[IRP_MJ_POWER] = (void *)pdo_power;
+    bus_driver->major[0x0f] = (void *)pdo_internal; /* IRP_MJ_INTERNAL_DEVICE_CONTROL: URBs */
     return true;
 }
 
@@ -3783,14 +3840,15 @@ void ntk_pnp_add(const char *service)
                 p = &pnp[k];
         if (!p)
             continue;
-        bool root = !w32_dev_property(i, SPDRP_BUSNUMBER, text, sizeof(text));
-        int bus = root ? 0 : parse_uint(text), address = 0;
-        if (!root) {
+        struct usb_device *usb = (struct usb_device *)(uintptr_t)w32_dev_usb(i);
+        bool root = !usb && !w32_dev_property(i, SPDRP_BUSNUMBER, text, sizeof(text));
+        int bus = root || usb ? 0 : parse_uint(text), address = 0;
+        if (!root && !usb) {
             if (!w32_dev_property(i, SPDRP_ADDRESS, text, sizeof(text)))
                 continue;
             address = parse_uint(text);
         }
-        *p = (struct pnp_dev){.driver = obj, .index = i, .root = root};
+        *p = (struct pnp_dev){.driver = obj, .index = i, .root = root, .is_usb = usb != NULL, .usb = usb};
         char name[48];
         pdo_name(p, name, sizeof(name));
         struct ustr *uname = widen(name);
@@ -3805,7 +3863,7 @@ void ntk_pnp_add(const char *service)
         }
         pdo->flags &= ~0x80u;
         p->pdo = pdo;
-        if (!root) {
+        if (!root && !usb) {
             p->pci = (struct pci_device){.bus = (uint8_t)bus, .dev = (uint8_t)(address >> 16), .fn = (uint8_t)address};
             uint8_t line = (uint8_t)pci_read(&p->pci, 0x3c);
             p->line = line > 0 && line < 16 ? line : 0;
@@ -3817,13 +3875,14 @@ void ntk_pnp_add(const char *service)
             memset(p, 0, sizeof(*p));
             continue;
         }
-        uint8_t *raw = root ? NULL : resource_list(p, false), *translated = root ? NULL : resource_list(p, true);
+        bool pci = !root && !usb;
+        uint8_t *raw = pci ? resource_list(p, false) : NULL, *translated = pci ? resource_list(p, true) : NULL;
         st = pnp_request(pdo, IRP_MN_START_DEVICE, (uint64_t)(uintptr_t)raw, (uint64_t)(uintptr_t)translated);
         kfree(raw);
         kfree(translated);
         p->started = st >= 0;
-        if (root)
-            klog("ntk: %s: root device %s started: %x", service, name, (uint32_t)st);
+        if (root || usb)
+            klog("ntk: %s: %s device %s started: %x", service, usb ? "usb" : "root", name, (uint32_t)st);
         else
             klog("ntk: %s: device %02x:%02x.%x started: %x", service, p->pci.bus, p->pci.dev, p->pci.fn,
                  (uint32_t)st);
@@ -3841,6 +3900,8 @@ static void pnp_remove_one(struct pnp_dev *p)
     pdo_name(p, name, sizeof(name));
     NTSTATUS st = pnp_request(p->pdo, IRP_MN_REMOVE_DEVICE, 0, 0);
     klog("ntk: device %s removed: %x", name, (uint32_t)st);
+    if (p->is_usb)
+        usbk_release(p);
     IoDeleteDevice(p->pdo);
     memset(p, 0, sizeof(*p));
 }
@@ -3873,11 +3934,15 @@ static MS NTSTATUS IoGetDeviceProperty(struct dev_obj *dev, uint32_t prop, uint3
         return (NTSTATUS)0xc0000010u; /* STATUS_INVALID_DEVICE_REQUEST */
     uint8_t out[512];
     uint32_t need = 0;
-    if (prop == 0xd) { /* LegacyBusType: Internal for a root device */
-        uint32_t v = p->root ? 0 : 5;
+    if (prop == 0xd) { /* LegacyBusType: Internal for a root device, PNPBus for a USB one */
+        uint32_t v = p->root ? 0 : p->is_usb ? 15 : 5;
         memcpy(out, &v, need = 4);
     } else if (prop == 0xc && p->root) {
         return (NTSTATUS)0xc0000034u; /* STATUS_OBJECT_NAME_NOT_FOUND: a root device has no bus */
+    } else if (prop == 0xc && p->is_usb) { /* BusTypeGuid: GUID_BUS_TYPE_USB */
+        static const uint8_t usb_guid[16] = {0xbc, 0xeb, 0x7d, 0x9d, 0x5d, 0xc8, 0xd1, 0x11,
+                                             0x9e, 0xb4, 0x00, 0x60, 0x08, 0xc3, 0xa1, 0x9a};
+        memcpy(out, usb_guid, need = 16);
     } else if (prop == 0xc) { /* BusTypeGuid: GUID_BUS_TYPE_PCI */
         static const uint8_t pci_guid[16] = {0xb0, 0xdf, 0xeb, 0xc8, 0x10, 0xb5, 0xd0, 0x11,
                                              0x80, 0xe5, 0x00, 0xa0, 0xc9, 0x25, 0x42, 0xe3};
@@ -4029,6 +4094,12 @@ struct ntk_export {
 #include "ntextra.inc"
 #include "ntflt.inc"
 #include "ndis.inc"
+#include "ndishw.inc"
+#include "ndisflt.inc"
+#include "ndisprot.inc"
+#include "wfpk.inc"
+#include "usbk.inc"
+#include "hidk.inc"
 
 #define E(n)                                                                                                 \
     {                                                                                                        \
@@ -4281,6 +4352,8 @@ static const struct ntk_export ntk_exports[] = {
     E(IoReuseIrp),
     E(IoSetCompletionRoutineEx),
     E(IoCancelIrp),
+    E(IoAcquireCancelSpinLock),
+    E(IoReleaseCancelSpinLock),
     E(IoBuildDeviceIoControlRequest),
     E(IoBuildSynchronousFsdRequest),
     E(IoBuildAsynchronousFsdRequest),
@@ -4349,7 +4422,8 @@ static const struct ntk_export ntk_exports[] = {
     A("IoDeviceObjectType", &v_type_ptr),
     A("IoDriverObjectType", &v_type_ptr),
     A("SeExports", &v_se_exports_ptr),
-    NTMORE_EXPORTS, NTPROC_EXPORTS, NTSEH_EXPORTS, NTEXTRA_EXPORTS, NTFLT_EXPORTS, NDIS_EXPORTS,
+    NTMORE_EXPORTS, NTPROC_EXPORTS, NTSEH_EXPORTS, NTEXTRA_EXPORTS, NTFLT_EXPORTS, NDIS_EXPORTS, NDISFLT_EXPORTS,
+    NDISPROT_EXPORTS, WFPK_EXPORTS, NDISHW_EXPORTS, USBK_EXPORTS, HIDK_EXPORTS,
 };
 
 static void *pe_export_unused __attribute__((used)) =
@@ -4402,7 +4476,8 @@ static bool known_dll(const char *dll)
            !str_casecmp(dll, "ntdll.dll") || !str_ncasecmp(dll, "ext-ms-win-", 11) ||
            !str_ncasecmp(dll, "api-ms-win-", 11) || !str_casecmp(dll, "wdfldr.sys") ||
            !str_casecmp(dll, "wpprecorder.sys") ||
-           !str_casecmp(dll, "fltmgr.sys") || !str_casecmp(dll, "ndis.sys");
+           !str_casecmp(dll, "fltmgr.sys") || !str_casecmp(dll, "ndis.sys") || !str_casecmp(dll, "fwpkclnt.sys") ||
+           !str_casecmp(dll, "usbd.sys") || !str_casecmp(dll, "hidclass.sys");
 }
 
 int ntk_load(const char *service, const char *path)
@@ -4412,6 +4487,7 @@ int ntk_load(const char *service, const char *path)
     procs_init();
     seh_init();
     extra_init();
+    usbk_init();
     for (int i = 0; i < MAX_DRIVERS; i++)
         if (drivers[i].used && !str_casecmp(drivers[i].name, service))
             return STATUS_IMAGE_ALREADY_LOADED;
@@ -4533,6 +4609,7 @@ int ntk_unload(const char *service)
         if (!filter && !d->obj->unload)
             return STATUS_INVALID_DEVICE_REQUEST; /* a driver with no unload routine stays */
         pnp_remove(d->obj);
+        hidk_drop(d->obj);
         typedef void(MS * unload_fn)(struct drv_obj *);
         if (!filter)
             DRIVER_CALL((((unload_fn)d->obj->unload)(d->obj), 0));
@@ -4541,6 +4618,7 @@ int ntk_unload(const char *service)
         timers_drop(d->image, d->size);
         threads_drop(d->image, d->size);
         interrupts_drop(d->image, d->size);
+        wfpk_drop(d->image, d->size);
         kfree(d->obj);
         kfree_pages(d->image);
         d->used = false;
@@ -4619,7 +4697,15 @@ static NTSTATUS send(struct dev_obj *dev, struct file_obj *file, uint8_t major, 
             if (!done.signal)
                 hal_sleep_ms(1);
         }
-        if (!done.signal) { /* the driver still holds it: it stays, and nothing waits for it */
+        if (!done.signal) { /* asked back; a driver with no cancel routine keeps it, and nothing waits for it */
+            DRIVER_CALL((IoCancelIrp(irp), 0));
+            for (int i = 0; i < 100 && !done.signal; i++) {
+                ntk_service();
+                if (!done.signal)
+                    hal_sleep_ms(1);
+            }
+        }
+        if (!done.signal) {
             irp->user_event = NULL;
             return STATUS_TIMEOUT;
         }

@@ -29,6 +29,15 @@ static const struct w64_export out_exports[] = {
     W64_OUT("CryptAcquireContextW", A(0)),
     W64_OUT("CryptCreateHash", A(4)),
     W64_OUT("DeriveAppContainerSidFromAppContainerName", A(1)),
+    W64_OUT("FwpmCalloutGetById0", A(2)),
+    W64_OUT("FwpmCalloutGetByKey0", A(2)),
+    W64_OUT("FwpmEngineOpen0", A(4)),
+    W64_OUT("FwpmFilterCreateEnumHandle0", A(2)),
+    W64_OUT("FwpmFilterEnum0", A(3)),
+    W64_OUT("FwpmFilterGetByKey0", A(2)),
+    W64_OUT("FwpmGetAppIdFromFileName0", A(1)),
+    W64_OUT("FwpmProviderGetByKey0", A(2)),
+    W64_OUT("FwpmSubLayerGetByKey0", A(2)),
     W64_OUT("GetAce", A(2)),
     W64_OUT("GetAcceptExSockaddrs", A(4) | A(6)),
     W64_OUT("GetNamedSecurityInfoW", A(3) | A(4) | A(5) | A(6) | A(7)),
@@ -232,7 +241,7 @@ static uint64_t h_co_create(uint64_t *a, const uint64_t *f, void *t)
     uint32_t wmi;
     if (a[0] && w64_audio_create(w64_ptr(a[0]), a[3] ? w64_ptr(a[3]) : NULL, a[4], &hr))
         return hr;
-    if (a[0] && w32_wmi_create(w64_ptr(a[0]), a[4], &wmi))
+    if (a[0] && (w32_wmi_create(w64_ptr(a[0]), a[4], &wmi) || w32_netcfg_create(w64_ptr(a[0]), a[4], &wmi)))
         return wmi;
     return no_object(a, 4, CLASS_NOT_REGISTERED);
 }

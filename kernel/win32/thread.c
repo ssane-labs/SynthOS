@@ -1022,13 +1022,16 @@ void w32_sleep(uint32_t ms)
         /* other threads, processes and the desktop run while this one sleeps: a parent polling its child must not
            starve it */
         struct w32_process *other = w32_ring_next(w32);
-        if (w32->live_threads > 1 || (other && other != w32) || w32_host_thread())
+        bool blocked = w32->live_threads > 1 || (other && other != w32) || w32_host_thread();
+        if (blocked)
             w32_block();
         else
             hal_sleep_ms((uint32_t)MIN(end - hal_ticks_ms(), (uint64_t)10));
 #ifdef __x86_64__
         ntk_service();
 #endif
+        if (!blocked) /* the network keeps working while the only program sleeps: a DHCP answer, a ping */
+            net_poll();
         if (sh_interrupted())
             w32_exit(STATUS_CONTROL_C_EXIT);
     }
