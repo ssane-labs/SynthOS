@@ -621,6 +621,8 @@ static bool filter_matches(const struct wfp_filter *f, const struct wfp_values *
     return true;
 }
 
+/* callouts come from kernel drivers, which only the 64-bit kernel loads */
+#ifdef __x86_64__
 uint32_t wfp_callout_register(const uint8_t *key, wfp_classify_fn classify, wfp_notify_fn notify_fn, void *ctx,
                               uint32_t *id)
 {
@@ -663,6 +665,7 @@ uint32_t wfp_callout_unregister(const uint8_t *key, uint32_t id)
     kfree(r);
     return WFP_OK;
 }
+#endif
 
 enum verdict { V_NONE, V_PERMIT, V_HARD_PERMIT, V_BLOCK };
 
