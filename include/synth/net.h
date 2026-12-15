@@ -72,6 +72,8 @@ struct net_socket_info {
 
 void net_register(struct netdev *dev);
 void net_unregister(struct netdev *dev);
+/* A card that comes after boot asks for its address as the boot cards did: DHCP, and IPv6's own. */
+void net_autoconfig(struct netdev *dev);
 bool net_dev_gone(const struct netdev *dev); /* a removed card's slot, kept so the other interfaces keep their numbers */
 void net_init(void);
 void net_poll(void);

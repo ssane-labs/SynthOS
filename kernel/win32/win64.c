@@ -942,6 +942,20 @@ static uint64_t h_set_file_pointer_ex(uint64_t *a, const uint64_t *f, void *t)
     return (uint32_t)T32(t, narrow(a[0]), (uint32_t)a[1], (uint32_t)(a[1] >> 32), narrow(a[2]), (uint32_t)a[3]);
 }
 
+/* fwpuclnt.dll: a filter's id is a 64-bit argument, which takes two slots on the 32-bit stack */
+static uint64_t h_fwpm_delete_by_id(uint64_t *a, const uint64_t *f, void *t)
+{
+    return (uint32_t)T32(t, narrow(a[0]), (uint32_t)a[1], (uint32_t)(a[1] >> 32));
+}
+
+static uint64_t h_fwpm_get_by_id(uint64_t *a, const uint64_t *f, void *t)
+{
+    uint32_t got = 0, st = (uint32_t)T32(t, narrow(a[0]), (uint32_t)a[1], (uint32_t)(a[1] >> 32), a[2] ? U(&got) : 0);
+    if (!st)
+        out64(a[2], got);
+    return st;
+}
+
 static uint64_t h_c_specific_handler(uint64_t *a, const uint64_t *f, void *t)
 {
     return 1;
@@ -1437,6 +1451,12 @@ static const struct w64_export kernel32_exports[] = {
     W64_FLAG("GetTickCount64", W64F_RET64),
 };
 W64_EXPORTS(kernel32_module, "kernel32.dll", kernel32_exports);
+
+static const struct w64_export fwpuclnt_exports[] = {
+    W64_FN("FwpmFilterDeleteById0", h_fwpm_delete_by_id),
+    W64_FN("FwpmFilterGetById0", h_fwpm_get_by_id),
+};
+W64_EXPORTS(fwpuclnt64_module, "fwpuclnt.dll", fwpuclnt_exports);
 
 /* one block, as LocalFree expects: 8-byte pointers, then the strings */
 static uint64_t h_argv_w(uint64_t *a, const uint64_t *f, void *t)

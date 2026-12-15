@@ -136,6 +136,7 @@ enum w32_object_type {
     WH_AFD,
     WH_KDEV, /* a device a kernel driver created (\\.\Name); value is the driver host's handle */
     WH_FLTPORT, /* a minifilter's communication port (fltlib.dll); value is the driver host's handle */
+    WH_WFP,     /* a Windows Filtering Platform engine session (fwpuclnt.dll); value is the session */
 };
 
 enum w32_engine {
@@ -574,6 +575,7 @@ DWORD w32_drive_mask(void);
 bool w32_wmi_create(const void *clsid, uint64_t out, uint32_t *hr);
 bool w32_netcfg_create(const void *clsid, uint64_t out, uint32_t *hr); /* netcfgx.dll's CNetCfg */
 void w32_path_to_win(const char *vfs_path, char *out, size_t cap);
+void w32_wfp_app_id(char *out, size_t cap); /* the running program's WFP application id (wfp.c) */
 
 int w32_acp(void);
 size_t w32_wide_to_cp(const WCHAR *w, int wlen, char *out, size_t cap, int codepage);

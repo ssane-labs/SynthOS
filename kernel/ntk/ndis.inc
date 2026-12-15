@@ -959,6 +959,8 @@ static NDIS_STATUS ndis_start(struct ndis_adapter *a)
             a->net.description = a->desc;
         a->registered = true;
         net_register(&a->net);
+        if (p && !p->root)
+            net_autoconfig(&a->net); /* a card on the bus gets its address from the network, as on Windows */
     }
     return NDIS_STATUS_SUCCESS;
 }
@@ -1056,8 +1058,11 @@ static struct ndis_adapter *ndis_adapter_of(const struct dev_obj *dev)
     return NULL;
 }
 
+static void ndishw_drop(struct ndis_adapter *a); /* ndishw.inc */
+
 static void ndis_adapter_free(struct ndis_adapter *a)
 {
+    ndishw_drop(a);
     for (int i = 0; i < MAX_ADAPTERS; i++)
         if (ndis_adapters[i] == a)
             ndis_adapters[i] = NULL;
