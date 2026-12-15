@@ -52,8 +52,9 @@ struct usb_device {
     int speed;
     int slot;
     void *hc;
-    uint16_t vendor, product;
-    uint8_t cls;
+    uint16_t vendor, product, release;
+    uint8_t cls, subclass, protocol;
+    uint8_t serial_index;
     uint8_t max_packet0;
     char name[48];
     bool gone;
@@ -84,6 +85,14 @@ struct usb_host_ops {
     /* isochronous streams (64-bit kernel, xHCI): an endpoint of an alternate setting already selected */
     int (*iso_start)(struct usb_device *dev, const struct usb_endpoint *e, usb_iso packet, void *ctx);
     void (*iso_stop)(struct usb_device *dev, const struct usb_endpoint *e);
+    /* one bulk or interrupt transfer of up to a page, completed once (`length` < 0 is an error); OUT data is
+       copied first. abort stops what the endpoint has queued and clears a halt, so nothing completes after it */
+    int (*submit)(struct usb_device *dev, uint8_t endpoint, const void *out, uint16_t length, usb_complete done,
+                  void *ctx);
+    void (*abort)(struct usb_device *dev, uint8_t endpoint);
+    /* control as above, giving the bytes the data stage moved (a device may send less than asked) */
+    int (*control_len)(struct usb_device *dev, uint8_t type, uint8_t request, uint16_t value, uint16_t index,
+                       void *data, uint16_t length);
 };
 
 struct usb_host {
@@ -121,5 +130,20 @@ void usbhid_repeat(int delay_ms, int period_ms);
 void mouse_report(int dx, int dy, int wheel, unsigned buttons);
 void mouse_absolute(int x, int y, int wheel, unsigned buttons);
 void timer_hook(void (*fn)(void));
+
+/* devices no built-in driver took: Windows drivers may (kernel/win32/devtree.c, kernel/ntk/usbk.inc; the 64-bit
+   kernel only). The hook hears of one coming (`gone` false) or, before it is freed, going */
+/* a device no built-in driver took, as the Windows subsystem sees it: it is x32 code (4-byte pointers), so the
+   layout has no pointers and is the same in both; `handle` is the struct usb_device */
+struct usb_free {
+    uint64_t handle;
+    uint16_t vendor, product, release;
+    uint8_t cls, subclass, protocol, serial_index;
+    int32_t port, root_port;
+    uint32_t route;
+    char name[48];
+};
+int usb_free_devices(struct usb_free *out, int max);
+extern void (*usb_free_hook)(struct usb_device *dev, bool gone);
 
 #endif

@@ -153,10 +153,41 @@ static struct obj **slot_of(struct obj **arr, int n, const struct obj *o)
     return NULL;
 }
 
+/* a kernel driver's callout: the functions it registered for its key */
+static struct reg {
+    uint8_t key[16];
+    uint32_t id;
+    wfp_classify_fn classify;
+    wfp_notify_fn notify;
+    void *ctx;
+} *regs[MAX_CALLOUTS];
+
+static struct reg *find_reg(const uint8_t *key, uint32_t id)
+{
+    for (int i = 0; i < MAX_CALLOUTS; i++)
+        if (regs[i] && (key ? same(regs[i]->key, key) : regs[i]->id == id))
+            return regs[i];
+    return NULL;
+}
+
+static bool calls_out(const struct wfp_filter *f)
+{
+    return (f->action & 0x4000) != 0;
+}
+
+/* tells the driver behind a filter's callout that the filter came (0) or went (1) */
+static uint32_t notify(const struct wfp_filter *f, int type)
+{
+    struct reg *r = calls_out(f) ? find_reg(f->callout, 0) : NULL;
+    return r && r->notify ? r->notify(r->ctx, type, f) : WFP_OK;
+}
+
 static void free_filter(int i)
 {
-    kfree(filts[i]);
-    filts[i] = NULL;
+    struct filt *f = filts[i];
+    filts[i] = NULL; /* gone before the driver hears of it, so a notify that adds or deletes sees it gone */
+    notify(&f->v, 1);
+    kfree(f);
 }
 
 /* drop what a session added: its transaction's objects (txn) or every object of a dynamic session */
@@ -368,10 +399,12 @@ uint32_t wfp_callout_add(uint32_t s, struct wfp_object *c)
         return WFP_E_INVALID_PARAMETER;
     if (find_callout(c->key, 0))
         return WFP_E_ALREADY_EXISTS;
-    c->id = next_callout_id;
+    struct reg *r = find_reg(c->key, 0);
+    c->id = r ? r->id : next_callout_id;
     if ((st = add_obj(calls, MAX_CALLOUTS, o, c)))
         return st;
-    next_callout_id++;
+    if (!r)
+        next_callout_id++;
     return WFP_OK;
 }
 
@@ -460,7 +493,11 @@ uint32_t wfp_filter_add(uint32_t s, struct wfp_filter *f)
             filts[i]->used = true;
             filts[i]->o = o;
             filts[i]->v = *f;
-            return WFP_OK;
+            if ((st = notify(f, 0))) { /* the callout's driver refused it */
+                kfree(filts[i]);
+                filts[i] = NULL;
+            }
+            return st;
         }
     return WFP_E_OUTOFMEMORY;
 }
@@ -584,30 +621,100 @@ static bool filter_matches(const struct wfp_filter *f, const struct wfp_values *
     return true;
 }
 
+uint32_t wfp_callout_register(const uint8_t *key, wfp_classify_fn classify, wfp_notify_fn notify_fn, void *ctx,
+                              uint32_t *id)
+{
+    if (!key || !classify)
+        return WFP_E_INVALID_PARAMETER;
+    if (find_reg(key, 0))
+        return WFP_E_ALREADY_EXISTS;
+    for (int i = 0; i < MAX_CALLOUTS; i++)
+        if (!regs[i]) {
+            struct obj *c = find_callout(key, 0);
+            if (!(regs[i] = kzalloc(sizeof(struct reg))))
+                return WFP_E_OUTOFMEMORY;
+            memcpy(regs[i]->key, key, 16);
+            regs[i]->id = c ? c->v.id : next_callout_id++;
+            regs[i]->classify = classify;
+            regs[i]->notify = notify_fn;
+            regs[i]->ctx = ctx;
+            if (id)
+                *id = regs[i]->id;
+            /* the filters that already name it, as Windows tells a callout that registers late */
+            for (int j = 0; j < MAX_FILTERS; j++)
+                if (filts[j] && calls_out(&filts[j]->v) && same(filts[j]->v.callout, key))
+                    notify(&filts[j]->v, 0);
+            return WFP_OK;
+        }
+    return WFP_E_OUTOFMEMORY;
+}
+
+uint32_t wfp_callout_unregister(const uint8_t *key, uint32_t id)
+{
+    struct reg *r = find_reg(key, id);
+    if (!r)
+        return WFP_E_CALLOUT_NOT_FOUND;
+    for (int j = 0; j < MAX_FILTERS; j++)
+        if (filts[j] && calls_out(&filts[j]->v) && same(filts[j]->v.callout, r->key))
+            notify(&filts[j]->v, 1);
+    for (int i = 0; i < MAX_CALLOUTS; i++)
+        if (regs[i] == r)
+            regs[i] = NULL;
+    kfree(r);
+    return WFP_OK;
+}
+
 enum verdict { V_NONE, V_PERMIT, V_HARD_PERMIT, V_BLOCK };
 
-/* one sublayer's answer: its heaviest matching filter that decides. A terminating callout no kernel driver has
-   registered blocks, unless the filter says to permit then. */
+/* one sublayer's answer. Its matching filters are asked from the heaviest down: a block or permit decides; a
+   callout's driver decides or lets the next filter speak (an inspecting callout is only told); a terminating
+   callout that no driver has registered blocks, unless the filter says to permit then. */
 static enum verdict sublayer_verdict(const uint8_t *sub, const struct wfp_values *v, uint64_t *by)
 {
-    struct filt *best = NULL;
-    for (int i = 0; i < MAX_FILTERS; i++) {
-        struct filt *f = filts[i];
-        if (!f || (f->v.flags & WFP_FILTER_DISABLED) || !same(f->v.layer, v->layer) ||
-            !same(f->v.sublayer, sub) || !(f->v.action & 0x1000) || (best && best->v.weight >= f->v.weight) ||
-            !filter_matches(&f->v, v))
-            continue;
-        best = f;
+    uint64_t below = ~0ull, below_id = 0; /* the weight and id of the last filter asked */
+    for (;;) {
+        struct filt *best = NULL;
+        for (int i = 0; i < MAX_FILTERS; i++) {
+            struct filt *f = filts[i];
+            if (!f || (f->v.flags & WFP_FILTER_DISABLED) || !same(f->v.layer, v->layer) ||
+                !same(f->v.sublayer, sub) || !(f->v.action & 0x1000 || calls_out(&f->v)))
+                continue;
+            /* below the last one asked: lighter, or as heavy and added later */
+            if (f->v.weight > below || (f->v.weight == below && f->v.id <= below_id))
+                continue;
+            if (best && (best->v.weight > f->v.weight || (best->v.weight == f->v.weight && best->v.id < f->v.id)))
+                continue;
+            if (filter_matches(&f->v, v))
+                best = f;
+        }
+        if (!best)
+            return V_NONE;
+        below = best->v.weight;
+        below_id = best->v.id;
+        uint32_t action = best->v.action, flags = best->v.flags;
+        uint64_t id = best->v.id;
+        bool hard = flags & WFP_FILTER_CLEAR_ACTION_RIGHT;
+        if (calls_out(&best->v)) {
+            struct reg *r = find_reg(best->v.callout, 0);
+            if (!r) {
+                if (action == WFP_ACTION_CALLOUT_INSPECTION)
+                    continue;
+                action = flags & WFP_FILTER_PERMIT_IF_CALLOUT_UNREGISTERED ? WFP_ACTION_PERMIT : WFP_ACTION_BLOCK;
+            } else {
+                struct wfp_classify c = {WFP_ACTION_CONTINUE, false};
+                r->classify(r->ctx, v, &best->v, &c); /* best may be gone after this: only copies are used */
+                if (action == WFP_ACTION_CALLOUT_INSPECTION ||
+                    (c.action != WFP_ACTION_BLOCK && c.action != WFP_ACTION_PERMIT))
+                    continue;
+                action = c.action;
+                hard = hard || c.hard;
+            }
+        }
+        *by = id;
+        if (action == WFP_ACTION_BLOCK)
+            return V_BLOCK;
+        return hard ? V_HARD_PERMIT : V_PERMIT;
     }
-    if (!best)
-        return V_NONE;
-    *by = best->v.id;
-    uint32_t action = best->v.action;
-    if (action == WFP_ACTION_CALLOUT_TERMINATING)
-        action = best->v.flags & WFP_FILTER_PERMIT_IF_CALLOUT_UNREGISTERED ? WFP_ACTION_PERMIT : WFP_ACTION_BLOCK;
-    if (action == WFP_ACTION_BLOCK)
-        return V_BLOCK;
-    return best->v.flags & WFP_FILTER_CLEAR_ACTION_RIGHT ? V_HARD_PERMIT : V_PERMIT;
 }
 
 bool wfp_blocks(const struct wfp_values *v, uint64_t *by)

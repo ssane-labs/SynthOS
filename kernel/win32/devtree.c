@@ -1,8 +1,11 @@
 #include <synth/string.h>
 
 #include "../../arch/x86/io.h"
+#include "../../arch/x86/usb.h"
 #include <synth/fmt.h>
 #include <synth/string.h>
+
+#include <synth/ntk.h>
 
 #include "win32.h"
 
@@ -58,7 +61,7 @@ struct dt_class {
     struct guid guid;
 };
 
-enum { C_DISPLAY, C_NET, C_HDC, C_SCSI, C_USB, C_MEDIA, C_SYSTEM, C_COUNT };
+enum { C_DISPLAY, C_NET, C_HDC, C_SCSI, C_USB, C_MEDIA, C_SYSTEM, C_PORTS, C_HID, C_COUNT };
 
 static const struct dt_class classes[C_COUNT] = {
     {"Display",
@@ -82,6 +85,12 @@ static const struct dt_class classes[C_COUNT] = {
     {"System",
      "System devices",
      {0x4d36e97d, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}}},
+    {"Ports",
+     "Ports (COM & LPT)",
+     {0x4d36e978, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}}},
+    {"HIDClass",
+     "Human Interface Devices",
+     {0x745a17a0, 0x74d3, 0x11d0, {0xb6, 0xfe, 0x00, 0xa0, 0xc9, 0x0f, 0x57, 0xda}}},
 };
 
 /* device interface classes a device can expose */
@@ -119,6 +128,18 @@ struct dt_dev {
     bool root; /* a software device an installer made (SetupDiCreateDeviceInfo): ROOT\NET\0000 */
     bool gone; /* removed: its devnode number stays taken, nothing lists it */
     char hwid[160], compat[160]; /* a root device's ids, '\n' between them */
+    /* a USB device no built-in driver took (USB\\VID_0403&PID_6001\\...): the device while it is plugged in, and
+       what its descriptors said */
+    uint64_t usb; /* its struct usb_device (64-bit), 0 once unplugged */
+    bool is_usb;
+    uint16_t vid, pid, rev;
+    uint8_t ucls, usub, uproto;
+    int port;
+    /* a HID collection (HID\\VID_1209&PID_5348\\...) on a device whose driver is a HID minidriver: hidclass in
+       kernel/ntk made it, raw (no function driver), its interface GUID_DEVINTERFACE_HID */
+    bool is_hid;
+    uint16_t hpage, husage;
+    int parent;
 };
 
 static struct dt_dev devs[DT_MAX];
@@ -217,10 +238,15 @@ static int class_of(const struct pci_info *p, const char **what, uint32_t *iface
     }
 }
 
+static void usb_sync(void);
+static size_t guid_text(char *out, size_t cap, const struct guid *g, bool upper);
+
 static void build(void)
 {
-    if (dev_count >= 0)
+    if (dev_count >= 0) {
+        usb_sync();
         return;
+    }
     static struct pci_info pci[DT_MAX];
     int n = pci_list(pci, DT_MAX);
     int per_class[C_COUNT] = {0};
@@ -240,6 +266,94 @@ static void build(void)
                   p->vendor, p->device, p->subdevice, p->subvendor, p->rev, p->bus ? 4u : 3u, parent,
                   (unsigned)(p->dev << 3 | p->fn));
     }
+    usb_sync();
+}
+
+/* the class an installed driver package gave a USB device, else the one its interfaces suggest */
+static int usb_class(const struct dt_dev *d)
+{
+    char key[160], text[48];
+    ksnprintf(key, sizeof(key), "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\%s", d->id);
+    if (w32_reg_read(key, "ClassGUID", text, sizeof(text)) && text[0] == '{') {
+        for (int c = 0; c < C_COUNT; c++) {
+            char g[40];
+            guid_text(g, sizeof(g), &classes[c].guid, false);
+            if (!str_casecmp(g, text))
+                return c;
+        }
+    }
+    return d->ucls == 3 ? C_HID : d->ucls == 2 ? C_PORTS : C_USB;
+}
+
+/* the USB devices no built-in driver took, as they come and go: a device plugged in again on the same port
+   finds its devnode (and its installed driver) again */
+static void usb_sync(void)
+{
+    static struct usb_free now[32];
+    int n = usb_free_devices(now, ARRAY_SIZE(now));
+    bool seen[32] = {0};
+    for (int i = 0; i < dev_count; i++) {
+        struct dt_dev *d = &devs[i];
+        if (!d->is_usb || !d->usb)
+            continue;
+        int k = 0;
+        while (k < n && (now[k].handle != d->usb || now[k].vendor != d->vid || now[k].product != d->pid))
+            k++;
+        if (k < n) {
+            seen[k] = true;
+            int cls = usb_class(d); /* a driver package installed since may have given it its class */
+            if (cls != d->cls) {
+                d->cls = cls;
+                d->index = 0;
+                for (int j = 0; j < dev_count; j++)
+                    d->index += &devs[j] != d && !devs[j].gone && devs[j].cls == cls;
+            }
+        } else {
+            d->usb = 0;
+            d->gone = true;
+        }
+    }
+    for (int k = 0; k < n; k++) {
+        if (seen[k])
+            continue;
+        const struct usb_free *u = &now[k];
+        char id[96];
+        ksnprintf(id, sizeof(id), "USB\\VID_%04X&PID_%04X\\5&%X&0&%d", u->vendor, u->product,
+                  0x2d1a7f3u ^ (uint32_t)u->root_port * 0x10001u ^ u->route, u->port);
+        struct dt_dev *d = NULL;
+        for (int i = 0; i < dev_count && !d; i++)
+            if (devs[i].is_usb && devs[i].gone && !str_casecmp(devs[i].id, id))
+                d = &devs[i];
+        if (!d) {
+            if (dev_count >= DT_MAX)
+                return;
+            d = &devs[dev_count++];
+            memset(d, 0, sizeof(*d));
+            str_copy(d->id, id, sizeof(d->id));
+            d->is_usb = true;
+        }
+        d->usb = u->handle;
+        d->gone = false;
+        d->vid = u->vendor;
+        d->pid = u->product;
+        d->rev = u->release;
+        d->ucls = u->cls;
+        d->usub = u->subclass;
+        d->uproto = u->protocol;
+        d->port = u->port;
+        str_copy(d->desc, u->name[0] ? u->name : "USB Device", sizeof(d->desc));
+        d->cls = usb_class(d);
+        d->index = 0;
+        for (int i = 0; i < dev_count; i++)
+            d->index += &devs[i] != d && !devs[i].gone && devs[i].cls == d->cls;
+    }
+}
+
+/* for kernel/ntk: the USB device behind a devnode, while it is plugged in */
+uint64_t w32_dev_usb(int i)
+{
+    build();
+    return i >= 0 && i < dev_count && !devs[i].gone ? devs[i].usb : 0;
 }
 
 static struct dt_dev *by_devnode(uint32_t dn)
@@ -389,6 +503,158 @@ static bool root_property(const struct dt_dev *d, DWORD prop, char *text, size_t
     }
 }
 
+/* a HID collection's values, as Windows' HID class driver gives them; no service (a raw collection) */
+static bool hid_property(const struct dt_dev *d, DWORD prop, char *text, size_t cap, DWORD *type, DWORD *number)
+{
+    switch (prop) {
+    case SPDRP_DEVICEDESC:
+    case SPDRP_FRIENDLYNAME:
+        str_copy(text, d->desc, cap);
+        return true;
+    case SPDRP_HARDWAREID:
+    case SPDRP_COMPATIBLEIDS:
+        *type = REG_MULTI_SZ;
+        str_copy(text, prop == SPDRP_HARDWAREID ? d->hwid : d->compat, cap);
+        return text[0] != 0;
+    case SPDRP_MFG:
+        str_copy(text, "(Standard system devices)", cap);
+        return true;
+    case SPDRP_PHYSICAL_DEVICE_OBJECT_NAME:
+        ksnprintf(text, cap, "\\Device\\_HID%08X", (unsigned)(d - devs) + 1u);
+        return true;
+    case SPDRP_ENUMERATOR_NAME:
+        str_copy(text, "HID", cap);
+        return true;
+    case SPDRP_INSTALL_STATE:
+        *type = REG_DWORD;
+        *number = 0;
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* for kernel/ntk's HID class driver: a collection comes, with the ids Windows gives it */
+int w32_dev_hid_add(const struct ntk_hid_node *n)
+{
+    build();
+    char id[96], parent[96] = "";
+    if (n->parent >= 0 && n->parent < dev_count)
+        str_copy(parent, devs[n->parent].id, sizeof(parent));
+    uint32_t hash = 0x811c9dc5u;
+    for (const char *c = parent; *c; c++)
+        hash = (hash ^ (uint8_t)*c) * 0x01000193u;
+    char col[12] = "";
+    if (n->col >= 0)
+        ksnprintf(col, sizeof(col), "&Col%02d", n->col + 1);
+    ksnprintf(id, sizeof(id), "HID\\VID_%04X&PID_%04X%s\\%u&%X&0&%04X", n->vid, n->pid, col, 7u,
+              hash & 0xfffffffu, n->col >= 0 ? (unsigned)n->col : 0u);
+    struct dt_dev *d = NULL;
+    for (int i = 0; i < dev_count && !d; i++)
+        if (devs[i].is_hid && devs[i].gone && !str_casecmp(devs[i].id, id))
+            d = &devs[i];
+    if (!d) {
+        if (dev_count >= DT_MAX)
+            return -1;
+        d = &devs[dev_count++];
+    }
+    memset(d, 0, sizeof(*d));
+    str_copy(d->id, id, sizeof(d->id));
+    d->is_hid = true;
+    d->vid = n->vid, d->pid = n->pid, d->rev = n->ver;
+    d->hpage = n->page, d->husage = n->usage;
+    d->parent = n->parent;
+    d->cls = C_HID;
+    const char *kind = "HID_DEVICE_UP:%04X_U:%04X";
+    const char *system = NULL;
+    if (n->page == 1 && (n->usage == 4 || n->usage == 5))
+        system = "HID_DEVICE_SYSTEM_GAME", str_copy(d->desc, "HID-compliant game controller", sizeof(d->desc));
+    else if (n->page == 1 && n->usage == 2)
+        system = "HID_DEVICE_SYSTEM_MOUSE", str_copy(d->desc, "HID-compliant mouse", sizeof(d->desc));
+    else if (n->page == 1 && n->usage == 6)
+        system = "HID_DEVICE_SYSTEM_KEYBOARD", str_copy(d->desc, "HID Keyboard Device", sizeof(d->desc));
+    else if (n->page == 0x0c)
+        system = "HID_DEVICE_SYSTEM_CONSUMER", str_copy(d->desc, "HID-compliant consumer control device",
+                                                         sizeof(d->desc));
+    else if (n->page >= 0xff00)
+        str_copy(d->desc, "HID-compliant vendor-defined device", sizeof(d->desc));
+    else
+        str_copy(d->desc, "HID-compliant device", sizeof(d->desc));
+    ksnprintf(d->hwid, sizeof(d->hwid), "HID\\VID_%04X&PID_%04X&REV_%04X%s\nHID\\VID_%04X&PID_%04X%s\n"
+              "HID\\VID_%04X&UP:%04X_U:%04X", n->vid, n->pid, n->ver, col, n->vid, n->pid, col, n->vid,
+              n->page, n->usage);
+    size_t k = 0;
+    if (system)
+        k = (size_t)ksnprintf(d->compat, sizeof(d->compat), "%s\n", system);
+    k += (size_t)ksnprintf(d->compat + k, sizeof(d->compat) - k, kind, n->page, n->usage);
+    ksnprintf(d->compat + k, sizeof(d->compat) - k, "\nHID_DEVICE");
+    d->index = 0;
+    for (int i = 0; i < dev_count; i++)
+        d->index += &devs[i] != d && !devs[i].gone && devs[i].cls == d->cls;
+    return (int)(d - devs);
+}
+
+void w32_dev_hid_remove(int index)
+{
+    if (index >= 0 && index < dev_count && devs[index].is_hid) {
+        devs[index].gone = true;
+        devs[index].ifaces = 0;
+    }
+}
+
+/* a USB device's values, as Windows' USB hub driver gives them */
+static bool usb_property(const struct dt_dev *d, DWORD prop, char *text, size_t cap, DWORD *type, DWORD *number)
+{
+    switch (prop) {
+    case SPDRP_DEVICEDESC:
+    case SPDRP_FRIENDLYNAME:
+        if (!enum_value(d, prop == SPDRP_FRIENDLYNAME ? "FriendlyName" : "DeviceDesc", text, cap) &&
+            !enum_value(d, "DeviceDesc", text, cap))
+            str_copy(text, d->desc, cap);
+        return true;
+    case SPDRP_HARDWAREID:
+        *type = REG_MULTI_SZ;
+        ksnprintf(text, cap, "USB\\VID_%04X&PID_%04X&REV_%04X\nUSB\\VID_%04X&PID_%04X", d->vid, d->pid, d->rev,
+                  d->vid, d->pid);
+        return true;
+    case SPDRP_COMPATIBLEIDS:
+        *type = REG_MULTI_SZ;
+        ksnprintf(text, cap, "USB\\Class_%02X&SubClass_%02X&Prot_%02X\nUSB\\Class_%02X&SubClass_%02X\nUSB\\Class_%02X",
+                  d->ucls, d->usub, d->uproto, d->ucls, d->usub, d->ucls);
+        return true;
+    case SPDRP_SERVICE:
+        return enum_value(d, "Service", text, cap);
+    case SPDRP_MFG:
+        if (!enum_value(d, "Mfg", text, cap))
+            str_copy(text, "(Standard USB Host Controller)", cap);
+        return true;
+    case SPDRP_LOCATION_INFORMATION:
+        ksnprintf(text, cap, "Port_#%04d.Hub_#%04d", d->port, 1);
+        return true;
+    case SPDRP_LOCATION_PATHS:
+        *type = REG_MULTI_SZ;
+        ksnprintf(text, cap, "PCIROOT(0)#USBROOT(0)#USB(%d)", d->port);
+        return true;
+    case SPDRP_PHYSICAL_DEVICE_OBJECT_NAME:
+        ksnprintf(text, cap, "\\Device\\NTPNP_USB%04d", (int)(d - devs));
+        return true;
+    case SPDRP_ENUMERATOR_NAME:
+        str_copy(text, "USB", cap);
+        return true;
+    case SPDRP_ADDRESS:
+        *type = REG_DWORD;
+        *number = (DWORD)d->port;
+        return true;
+    case SPDRP_INSTALL_STATE:
+        *type = REG_DWORD;
+        *number = enum_value(d, "Service", text, cap) ? 0 : 3;
+        text[0] = 0;
+        return true;
+    default:
+        return false;
+    }
+}
+
 static bool property(const struct dt_dev *d, DWORD prop, char *text, size_t cap, DWORD *type, DWORD *number)
 {
     const struct pci_info *p = &d->pci;
@@ -398,6 +664,10 @@ static bool property(const struct dt_dev *d, DWORD prop, char *text, size_t cap,
         return false;
     if (d->root && prop != SPDRP_CLASS && prop != SPDRP_CLASSGUID && prop != SPDRP_DRIVER)
         return root_property(d, prop, text, cap, type, number);
+    if (d->is_usb && prop != SPDRP_CLASS && prop != SPDRP_CLASSGUID && prop != SPDRP_DRIVER)
+        return usb_property(d, prop, text, cap, type, number);
+    if (d->is_hid && prop != SPDRP_CLASS && prop != SPDRP_CLASSGUID && prop != SPDRP_DRIVER)
+        return hid_property(d, prop, text, cap, type, number);
     switch (prop) {
     case SPDRP_DEVICEDESC:
     case SPDRP_FRIENDLYNAME:
@@ -594,7 +864,7 @@ static bool enumerator_matches(const WCHAR *enumerator, const struct dt_dev *d)
     if (!enumerator || !enumerator[0])
         return true;
     /* an enumerator ("PCI", "ROOT") or a whole instance id */
-    return wide_eq_ascii(enumerator, d->root ? "ROOT" : "PCI") || wide_eq_ascii(enumerator, d->id) ||
+    return wide_eq_ascii(enumerator, d->root ? "ROOT" : d->is_usb ? "USB" : d->is_hid ? "HID" : "PCI") || wide_eq_ascii(enumerator, d->id) ||
            wide_prefix_ascii(enumerator, d->id);
 }
 

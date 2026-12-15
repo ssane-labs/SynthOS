@@ -460,6 +460,10 @@ $(BUILD)/rootfs/apps/ksys64.exe: $(BUILD)/rootfs/apps/synthsys.sys
 $(BUILD)/rootfs/apps/kflt64.exe: $(BUILD)/rootfs/apps/synthflt.sys
 $(BUILD)/rootfs/apps/knet64.exe: $(BUILD)/rootfs/apps/synthvnet.sys $(BUILD)/rootfs/apps/synthlwf.sys \
 	$(BUILD)/rootfs/apps/synthprot.sys
+$(BUILD)/rootfs/apps/kwfp64.exe: $(BUILD)/rootfs/apps/synthwfp.sys
+$(BUILD)/rootfs/apps/kvio64.exe: $(BUILD)/rootfs/apps/synthvio.sys
+$(BUILD)/rootfs/apps/kusb64.exe: $(BUILD)/rootfs/apps/synthusb.sys
+$(BUILD)/rootfs/apps/khid64.exe: $(BUILD)/rootfs/apps/synthhid.sys
 
 # Windows kernel drivers for the driver host (kernel/ntk)
 $(BUILD)/rootfs/apps/synthtst.sys $(BUILD)/rootfs/apps/synthhw.sys $(BUILD)/rootfs/apps/synthpnp.sys $(BUILD)/rootfs/apps/synthsys.sys: $(BUILD)/rootfs/apps/%.sys: programs/win64/drv/%.c
@@ -468,6 +472,32 @@ ifneq ($(W64CC),)
 	@echo "  W64CC   $< (driver)"
 	@$(W64CC) -I/usr/share/mingw-w64/include/ddk -O2 -s -nostdlib -shared -Wl,--subsystem,native \
 		-Wl,--entry,DriverEntry -o $@ $< -lntoskrnl -lhal
+	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
+else
+	@echo "  COPY    programs/win64/prebuilt/$(@F)"
+	@cp programs/win64/prebuilt/$(@F) $@
+endif
+
+# a USB driver: imports USBD.SYS's descriptor helpers, from mingw's import library
+$(BUILD)/rootfs/apps/synthusb.sys: programs/win64/drv/synthusb.c
+	@mkdir -p $(@D)
+ifneq ($(W64CC),)
+	@echo "  W64CC   $< (USB driver)"
+	@$(W64CC) -I/usr/share/mingw-w64/include/ddk -O2 -s -nostdlib -shared -Wl,--subsystem,native \
+		-Wl,--entry,DriverEntry -o $@ $< -lusbd -lntoskrnl -lhal
+	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
+else
+	@echo "  COPY    programs/win64/prebuilt/$(@F)"
+	@cp programs/win64/prebuilt/$(@F) $@
+endif
+
+# a HID minidriver: registers with HIDCLASS.SYS, from mingw's import library
+$(BUILD)/rootfs/apps/synthhid.sys: programs/win64/drv/synthhid.c
+	@mkdir -p $(@D)
+ifneq ($(W64CC),)
+	@echo "  W64CC   $< (HID minidriver)"
+	@$(W64CC) -I/usr/share/mingw-w64/include/ddk -O2 -s -nostdlib -shared -Wl,--subsystem,native \
+		-Wl,--entry,DriverEntry -o $@ $< -lhidclass -lntoskrnl -lhal
 	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
 else
 	@echo "  COPY    programs/win64/prebuilt/$(@F)"
@@ -488,9 +518,25 @@ else
 	@cp programs/win64/prebuilt/$(@F) $@
 endif
 
-# NDIS 6 drivers, a miniport (a virtual Ethernet adapter) and a lightweight filter: they import NDIS.SYS, whose
+# a Windows Filtering Platform callout driver: imports FWPKCLNT.SYS, which mingw has neither headers nor an
+# import library for
+$(BUILD)/rootfs/apps/synthwfp.sys: programs/win64/drv/synthwfp.c programs/win64/drv/fwpk.h programs/win64/drv/fwpkclnt.def
+	@mkdir -p $(@D)
+ifneq ($(W64CC),)
+	@echo "  W64CC   $< (WFP callout driver)"
+	@$(W64CC:gcc=dlltool) -d programs/win64/drv/fwpkclnt.def -l $(BUILD)/libfwpkclnt.a
+	@$(W64CC) -I/usr/share/mingw-w64/include/ddk -O2 -s -nostdlib -shared -Wl,--subsystem,native \
+		-Wl,--entry,DriverEntry -o $@ $< $(BUILD)/libfwpkclnt.a -lntoskrnl -lhal
+	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
+else
+	@echo "  COPY    programs/win64/prebuilt/$(@F)"
+	@cp programs/win64/prebuilt/$(@F) $@
+endif
+
+# NDIS 6 drivers, miniports (a virtual Ethernet adapter, a real network card), a lightweight filter, a protocol: they import NDIS.SYS, whose
 # NDIS 6 import library mingw lacks
-$(BUILD)/rootfs/apps/synthvnet.sys $(BUILD)/rootfs/apps/synthlwf.sys $(BUILD)/rootfs/apps/synthprot.sys: $(BUILD)/rootfs/apps/%.sys: programs/win64/drv/%.c programs/win64/drv/ndis6.h programs/win64/drv/ndis.def
+$(BUILD)/rootfs/apps/synthvnet.sys $(BUILD)/rootfs/apps/synthlwf.sys $(BUILD)/rootfs/apps/synthprot.sys \
+	$(BUILD)/rootfs/apps/synthvio.sys: $(BUILD)/rootfs/apps/%.sys: programs/win64/drv/%.c programs/win64/drv/ndis6.h programs/win64/drv/ndis.def
 	@mkdir -p $(@D)
 ifneq ($(W64CC),)
 	@echo "  W64CC   $< (NDIS driver)"
@@ -532,7 +578,7 @@ $(BUILD)/rootfs/apps/%.exe: programs/win64/%.c
 	@mkdir -p $(@D)
 ifneq ($(W64CC),)
 	@echo "  W64CC   $<"
-	@$(W64CC) -O2 -s -o $@ $< -lgdi32 -lws2_32 -lwininet -lwinhttp -lurlmon -lwinmm -lcrypt32 -lfltlib -lfwpuclnt
+	@$(W64CC) -O2 -s -o $@ $< -lgdi32 -lws2_32 -lwininet -lwinhttp -lurlmon -lwinmm -lcrypt32 -lfltlib -lfwpuclnt -lsetupapi
 	@mkdir -p programs/win64/prebuilt && cp $@ programs/win64/prebuilt/
 else
 	@echo "  COPY    programs/win64/prebuilt/$(@F)"

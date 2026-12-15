@@ -1677,8 +1677,15 @@ static bool install_device(struct install *in, int dev, const struct match *m, c
         return false;
     }
     char class_key[200], enum_key[200];
-    ksnprintf(class_key, sizeof(class_key), CLASS_KEY "%s", driver);
     ksnprintf(enum_key, sizeof(enum_key), ENUM_KEY "%s", instance);
+    /* a USB device takes its setup class from its driver's INF (an FTDI adapter is under Ports once installed), as
+       a bus that gives no class of its own does: its driver key moves with it */
+    const char *inf_class = keyed(in->f, "Version", "ClassGUID", 0);
+    if (inf_class && inf_class[0] == '{' && !str_ncasecmp(instance, "USB\\", 4)) {
+        reg_text(enum_key, "ClassGUID", 1, inf_class, false);
+        w32_dev_property(dev, SPDRP_DRIVER, driver, sizeof(driver));
+    }
+    ksnprintf(class_key, sizeof(class_key), CLASS_KEY "%s", driver);
     in->service[0] = 0;
 
     str_copy(in->hkr, class_key, sizeof(in->hkr));

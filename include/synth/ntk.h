@@ -57,4 +57,15 @@ int ntk_port_send(int h, uint64_t in, uint32_t in_len, uint64_t out, uint32_t ou
 int ntk_port_get(int h, uint64_t buf, uint32_t size); /* STATUS_PENDING (0x103): nothing yet */
 int ntk_port_reply(int h, uint64_t buf, uint32_t size);
 
+/* A HID top-level collection the class driver (kernel/ntk/hidk.inc) found on a minidriver's device: its devnode
+   in the device tree (kernel/win32/devtree.c, x32 code), HID\VID_xxxx&PID_xxxx\..., an index or -1 */
+struct ntk_hid_node {
+    uint16_t vid, pid, ver, page, usage;
+    int16_t col;    /* 0.. when the device has several (&Col01), -1 for its only one */
+    int32_t parent; /* the device's own devnode index */
+    char product[64];
+};
+int w32_dev_hid_add(const struct ntk_hid_node *n);
+void w32_dev_hid_remove(int index);
+
 #endif

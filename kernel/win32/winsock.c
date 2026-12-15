@@ -187,6 +187,7 @@ static bool filtered(const struct wsock *w, int sock, const uint8_t *layer, uint
     v.remote_ip = remote_ip;
     v.remote_port = remote_port;
     v.protocol = w->type == SOCK_STREAM ? 6 : 17;
+    v.pid = w32_current_pid();
     w32_wfp_app_id(v.app, sizeof(v.app));
     uint64_t by;
     if (!wfp_blocks(&v, &by))
