@@ -227,6 +227,17 @@ void net_register(struct netdev *dev)
 #endif
 }
 
+#ifdef __x86_64__ /* only Windows network drivers add cards after boot */
+void net_autoconfig(struct netdev *dev)
+{
+    for (int i = 0; net_socks && i < iface_count; i++)
+        if (ifaces[i].dev == dev && !dev->wireless) {
+            net_dhcp_start(&ifaces[i]);
+            ip6_start(&ifaces[i]);
+        }
+}
+#endif
+
 void net_unregister(struct netdev *dev)
 {
     for (int i = 0; i < iface_count; i++) {
@@ -485,8 +496,8 @@ int ip_send(uint32_t src, uint32_t dst, uint8_t proto, const void *payload, size
     static uint8_t packet[NET_MTU];
     if (length + IP_HEADER > NET_MTU)
         return E_RANGE;
-    if (!src)
-        src = net_source_for(dst);
+    if (!src) /* through one card, its own address: none yet while it asks DHCP for one */
+        src = forced_iface ? (forced_iface->configured ? forced_iface->ip : 0) : net_source_for(dst);
     uint8_t *h = packet;
     h[0] = 0x45;
     h[1] = 0;

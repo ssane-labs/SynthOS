@@ -60,8 +60,22 @@ struct ndis_fmod {
 
 struct ndis_oid_wait { /* a request a module passed down and the level below answered with PENDING */
     void *req;
-    int from; /* the level that sent it */
+    int from;   /* the level that sent it */
+    void *open; /* at the top: the protocol's open that sent it (ndisprot.inc) */
 };
+
+/* protocol drivers' opens at the top of a stack (ndisprot.inc) */
+#define MAX_STACK_OPENS 4
+#define MAX_NDIS_OPENS 16
+struct ndis_open;
+struct ndis_stack;
+static void ndis_prot_indicate(struct ndis_stack *s, uint8_t *nbls);
+static bool ndis_prot_send_done(uint8_t *nbl, uint32_t flags);
+static void ndis_prot_status(struct ndis_stack *s, const uint8_t *ind);
+static void ndis_prot_oid_done(void *open, uint8_t *r, NDIS_STATUS st);
+static void ndis_bind_pending(void);
+static void ndis_prot_card_gone(struct ndis_stack *s);
+static void *ndis_prot_asking; /* the open whose request is going down now */
 
 struct ndis_stack {
     struct netdev *dev;
@@ -78,6 +92,8 @@ struct ndis_stack {
     uint32_t packet_filter;
     uint64_t tx_ok, rx_ok;
     struct ndis_oid_wait waits[8];
+    struct ndis_open *opens[MAX_STACK_OPENS]; /* protocols bound to the card, beside SynthOS at the top */
+    int nopens;
 };
 static struct ndis_stack *ndis_stacks[NET_MAX_IFACES];
 static uint8_t ndis_stack_tx_pool, ndis_stack_rx_pool; /* the pool handles of the stacks' own lists */
@@ -170,7 +186,7 @@ static void ndis_stack_complete_up(struct ndis_stack *s, int from, uint8_t *nbls
         if (P64(nbls, NBL_POOL) == &ndis_stack_tx_pool) {
             kfree(nbls); /* struct ndis_tx starts with the list */
             s->sends_out--;
-        } else {
+        } else if (!ndis_prot_send_done(nbls, flags)) {
             klog("ntk: ndis: a filter completed a list that was not SynthOS's to the top");
         }
         nbls = next;
@@ -193,6 +209,8 @@ static void ndis_stack_indicate_up(struct ndis_stack *s, int from, uint8_t *nbls
             return;
         }
     }
+    if (s->nopens)
+        ndis_prot_indicate(s, nbls);
     uint8_t *last = NULL;
     for (uint8_t *l = nbls; l; l = P64(l, NBL_NEXT)) {
         for (uint8_t *nb = P64(l, NBL_FIRST_NB); nb; nb = P64(nb, NB_NEXT)) {
@@ -248,6 +266,8 @@ static void ndis_stack_give_back(struct ndis_stack *s)
 
 static bool ndis_stack_filters_receive(const struct ndis_stack *s)
 {
+    if (s->nopens) /* the protocols bound get the frames from the top of the stack */
+        return true;
     for (int i = 0; i < s->nmods; i++)
         if (s->mods[i]->running && fc(s->mods[i]->drv, FC_RECEIVE))
             return true;
@@ -451,6 +471,7 @@ static NDIS_STATUS ndis_stack_request_down(struct ndis_stack *s, int from, uint8
             return (NDIS_STATUS)NDIS_STATUS_RESOURCES;
         w->req = r;
         w->from = from;
+        w->open = from > s->nmods ? ndis_prot_asking : NULL;
         NDIS_STATUS st = DRIVER_CALL(fn(m->ctx, r));
         if (st != NDIS_STATUS_PENDING && w->req == r)
             w->req = NULL; /* answered at once: no completion follows */
@@ -467,11 +488,14 @@ static void ndis_stack_request_done(struct ndis_stack *s, uint8_t *r, NDIS_STATU
         if (s->waits[i].req != r)
             continue;
         int from = s->waits[i].from;
+        void *open = s->waits[i].open;
         s->waits[i].req = NULL;
         struct ndis_fmod *m = from >= 1 && from <= s->nmods ? s->mods[from - 1] : NULL;
         done_fn done = m ? fc(m->drv, FC_OID_COMPLETE) : NULL;
         if (done)
             DRIVER_CALL((done(m->ctx, r, st), 0));
+        else if (!m && open)
+            ndis_prot_oid_done(open, r, st);
         return;
     }
 }
@@ -489,6 +513,7 @@ static void ndis_stack_status_up(struct ndis_stack *s, int from, const uint8_t *
             return;
         }
     }
+    ndis_prot_status(s, ind);
 }
 
 /* a Windows miniport's status indication: SynthOS has followed it, the card's modules see it next */
@@ -691,6 +716,7 @@ static void ndis_attach_pending(void)
                 ndis_attach_one(s, &ndis_fdrivers[k]);
         }
     }
+    ndis_bind_pending(); /* the protocols bind on top, over the modules */
 }
 
 /* from ntk_service(): lists back down, and frames up through the modules even when SynthOS is not reading the
@@ -712,9 +738,7 @@ static void ndis_stacks_service(void)
 void ntk_net_added(struct netdev *dev)
 {
     (void)dev;
-    for (int k = 0; k < (int)ARRAY_SIZE(ndis_fdrivers); k++)
-        if (ndis_fdrivers[k].used)
-            ndis_attach_due = true;
+    ndis_attach_due = true; /* the filters attach to it and the protocols bind, if any are registered */
 }
 
 void ntk_net_removed(struct netdev *dev)
@@ -722,6 +746,7 @@ void ntk_net_removed(struct netdev *dev)
     struct ndis_stack *s = ndis_stack_of(dev);
     if (!s)
         return;
+    ndis_prot_card_gone(s);
     while (s->nmods)
         ndis_detach_one(s, s->mods[s->nmods - 1]);
     ndis_stack_give_back(s);
