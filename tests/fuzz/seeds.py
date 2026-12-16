@@ -140,6 +140,10 @@ for count, xy in ((1, 2048), (3, 1800), (0, 1600), (0, 0)):
     reports += r.ljust(16, b'\0')
 put('hid', 'screen.bin', struct.pack('<H', len(screen)) + screen + reports)
 
+# an NVIDIA video BIOS (tests/nvrom.py): its first 2 KB hold the BIT table and the DCB
+import nvrom  # noqa: E402
+put('nvbios', 'gtx1660ti.rom', nvrom.rom()[:0x800])
+
 # a 4K monitor's EDID with its CTA-861 block (the same as tests/edid/check.c)
 edid = bytes.fromhex(
     '00ffffffffffff0010aca741785634120c1d0104c53c22000000000000000000000000210800d100b3008180d1c001010101010101014dd0'

@@ -30,6 +30,7 @@ python3 -c "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1],'w',zipfile.ZIP_DE
 python3 -I tests/msix.py "$work" &&
     for f in tool.msix uwp.msix tool.msixbundle; do mcopy -i "$work/fat.img" "$work/$f" ::/$f; done
 mcopy -i "$work/fat.img" tests/fonts/InterSubset.otf ::/inter.otf
+python3 -I tests/nvrom.py "$work/gtx.rom" && mcopy -i "$work/fat.img" "$work/gtx.rom" ::/gtx.rom
 python3 -I tests/pptx.py "$work/order.pptx" && mcopy -i "$work/fat.img" "$work/order.pptx" ::/order.pptx
 # exFAT and NTFS partitions on a third drive (tests/foreignfs.py), read by the 64-bit kernel
 foreign=""
@@ -1623,6 +1624,19 @@ fi
 # AFD socket polling (tokio/mio programs) is in the 64-bit kernel's native calls only
 if [ "$KERNEL64" = 1 ]; then
     sed -i -e 's/^Paging  PAE$/Paging  4-level/' -e 's/ afd=AFD$/ afd=1/' "$work/cases"
+    # NVIDIA cards: none in QEMU; a video BIOS laid out like a GTX 1660 Ti's from a file (tests/nvrom.py)
+    cat >> "$work/cases" <<'EOF'
+gpu
+no NVIDIA graphics card
+gpu /mnt/hdb/gtx.rom | grep "video BIOS"
+video BIOS 90.16.20.00.4c (64 KB image) from the file, DCB 4.1
+gpu /mnt/hdb/gtx.rom | grep -c "output"
+3
+gpu /mnt/hdb/gtx.rom | grep "output 2"
+output 2: TMDS (DVI/HDMI) on connector 1 (HDMI), I2C port 2, heads f
+gpu /mnt/hdb/page.html
+not a video BIOS of an NVIDIA card
+EOF
     # monitors: the EDID QEMU's standard VGA gives (a "QEMU Monitor" with 1280x800 as its native mode), read with no
     # screen of our own, and as Windows programs see it
     cat >> "$work/cases" <<'EOF'
