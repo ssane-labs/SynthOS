@@ -25,7 +25,7 @@ static bool servicing;
 static const struct usb_driver *const drivers[] = {
     &usb_hub_driver, &usb_hid_driver, &usb_storage_driver,
 #ifdef __x86_64__
-    &usb_audio_driver,
+    &usb_audio_driver, &usb_xpad_driver,
 #endif
 };
 

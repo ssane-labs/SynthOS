@@ -128,7 +128,7 @@ static BOOL CALLBACK count_device(LPCDIDEVICEINSTANCEA d, LPVOID ctx)
     return DIENUM_CONTINUE;
 }
 
-/* DirectInput 8 for the keyboard and the mouse, loaded the way games do it; XInput sees no controller */
+/* DirectInput 8 for the keyboard and the mouse, loaded the way games do it; XInput reads player 1 (the test plugs in an Xbox 360 controller) */
 static void input_test(void)
 {
     HMODULE dll = LoadLibraryA("dinput8.dll");

@@ -1,7 +1,8 @@
 /* DirectInput 8 and XInput for 64-bit programs. The system keyboard and mouse are DirectInput devices: the keyboard
    reads the keys held (and pressed and let go, for buffered data) by their DirectInput codes, which are the keyboard's
    own scancodes; the mouse reads the window manager's raw motion, so a program that hides and holds the pointer
-   still sees it move. Both only see input while the program is in front. No game controllers: XInput finds none.
+   still sees it move. Both only see input while the program is in front. XInput reads the Xbox controllers plugged
+   in.
    Only in the 64-bit kernel: the 32-bit one has no room left below 3.5 MiB. */
 
 #include <synth/config.h>
@@ -687,34 +688,178 @@ static const struct w64_export dinput8_exports[] = {
 
 W64_EXPORTS(dinput8_module, "dinput8.dll", dinput8_exports);
 
-/* ---- XInput: no controller is ever connected */
+/* ---- XInput: the Xbox controllers plugged in (arch/x86/usbxpad.c), players 0..3 */
 
-static uint64_t h_not_connected(uint64_t *a, const uint64_t *f, void *t)
+#define XUSER_MAX 4
+#define XUSER_INDEX_ANY 0xff
+#define ERROR_EMPTY 4306u
+#define XINPUT_GUIDE 0x400u
+
+/* XInputEnable(FALSE): the pads read as at rest and their motors stop, until XInputEnable(TRUE) */
+static W32_STATE bool xinput_off;
+static W32_STATE uint16_t key_seen[XUSER_MAX];       /* buttons, and the triggers as bits 0x400 and 0x800 */
+static W32_STATE uint16_t rumble_low[XUSER_MAX], rumble_high[XUSER_MAX];
+
+static bool pad(uint64_t user, struct hal_pad *s)
 {
-    UNUSED(a);
-    UNUSED(f);
-    UNUSED(t);
-    return ERROR_DEVICE_NOT_CONNECTED;
+    return user < XUSER_MAX && hal_pad_state((int)user, s) == 0;
 }
 
-static uint64_t h_nothing(uint64_t *a, const uint64_t *f, void *t)
+/* XInputGetState(user, XINPUT_STATE: packet, buttons, triggers, sticks). The Xbox button is the system's, as on
+   Windows */
+static uint64_t h_get_state(uint64_t *a, const uint64_t *f, void *t)
 {
-    UNUSED(a);
-    UNUSED(f);
-    UNUSED(t);
+    UNUSED(f), UNUSED(t);
+    struct hal_pad s;
+    if (!pad(a[0], &s))
+        return ERROR_DEVICE_NOT_CONNECTED;
+    if (!a[1])
+        return 87; /* ERROR_INVALID_PARAMETER */
+    uint8_t *o = w64_ptr(a[1]);
+    memset(o, 0, 16);
+    memcpy(o, &s.packet, 4);
+    if (xinput_off)
+        return 0;
+    uint16_t b = s.buttons & (uint16_t)~XINPUT_GUIDE;
+    int16_t axes[4] = {s.lx, s.ly, s.rx, s.ry};
+    memcpy(o + 4, &b, 2);
+    o[6] = s.lt;
+    o[7] = s.rt;
+    memcpy(o + 8, axes, 8);
     return 0;
+}
+
+/* XInputSetState(user, XINPUT_VIBRATION: the low-frequency (left) and high-frequency (right) motor) */
+static uint64_t h_set_state(uint64_t *a, const uint64_t *f, void *t)
+{
+    UNUSED(f), UNUSED(t);
+    struct hal_pad s;
+    if (!pad(a[0], &s))
+        return ERROR_DEVICE_NOT_CONNECTED;
+    if (!a[1])
+        return 87;
+    uint16_t m[2];
+    memcpy(m, w64_ptr(a[1]), 4);
+    rumble_low[a[0]] = m[0];
+    rumble_high[a[0]] = m[1];
+    if (!xinput_off)
+        hal_pad_rumble((int)a[0], m[0], m[1]);
+    return 0;
+}
+
+/* XInputGetCapabilities(user, flags, XINPUT_CAPABILITIES): a wired game pad with every button, both sticks and
+   triggers at full resolution and both motors */
+static uint64_t h_get_caps(uint64_t *a, const uint64_t *f, void *t)
+{
+    UNUSED(f), UNUSED(t);
+    struct hal_pad s;
+    if (!pad(a[0], &s))
+        return ERROR_DEVICE_NOT_CONNECTED;
+    if (!a[2] || ((uint32_t)a[1] & ~1u))
+        return 87;
+    uint8_t *o = w64_ptr(a[2]);
+    memset(o, 0, 20);
+    o[0] = 1; /* XINPUT_DEVTYPE_GAMEPAD */
+    o[1] = 1; /* XINPUT_DEVSUBTYPE_GAMEPAD */
+    uint16_t buttons = 0xf3ff, thumb = (uint16_t)0xffc0;
+    memcpy(o + 4, &buttons, 2);
+    o[6] = o[7] = 0xff;
+    for (int i = 0; i < 4; i++)
+        memcpy(o + 8 + 2 * i, &thumb, 2);
+    o[16] = o[18] = 0xff; /* the motors: any strength */
+    return 0;
+}
+
+/* XInputGetBatteryInformation(user, type, XINPUT_BATTERY_INFORMATION): a USB pad is wired; there is no headset */
+static uint64_t h_battery(uint64_t *a, const uint64_t *f, void *t)
+{
+    UNUSED(f), UNUSED(t);
+    struct hal_pad s;
+    if (!pad(a[0], &s))
+        return ERROR_DEVICE_NOT_CONNECTED;
+    if (!a[2])
+        return 87;
+    uint8_t *o = w64_ptr(a[2]);
+    bool headset = (uint8_t)a[1] == 1;
+    o[0] = headset ? 0 : 1; /* BATTERY_TYPE_DISCONNECTED, BATTERY_TYPE_WIRED */
+    o[1] = headset ? 0 : 3; /* BATTERY_LEVEL_FULL */
+    return 0;
+}
+
+/* XInputGetKeystroke(user or XUSER_INDEX_ANY, reserved, XINPUT_KEYSTROKE): the next button (or trigger) that went
+   down or up since the last call, as a VK_PAD_ key */
+static uint64_t h_keystroke(uint64_t *a, const uint64_t *f, void *t)
+{
+    UNUSED(f), UNUSED(t);
+    static const struct {
+        uint16_t bit, vk;
+    } keys[] = {
+        {0x1000, 0x5800}, {0x2000, 0x5801}, {0x4000, 0x5802}, {0x8000, 0x5803}, {0x0200, 0x5804},
+        {0x0100, 0x5805}, {0x0400, 0x5806}, {0x0800, 0x5807}, {0x0001, 0x5810}, {0x0002, 0x5811},
+        {0x0004, 0x5812}, {0x0008, 0x5813}, {0x0010, 0x5814}, {0x0020, 0x5815}, {0x0040, 0x5816},
+        {0x0080, 0x5817},
+    };
+    uint32_t user = (uint32_t)a[0];
+    if (!a[2])
+        return 87;
+    bool any = (user & 0xff) == XUSER_INDEX_ANY, connected = false;
+    for (uint32_t u = any ? 0 : user; u < XUSER_MAX && (any || u == user); u++) {
+        struct hal_pad s;
+        if (!pad(u, &s))
+            continue;
+        connected = true;
+        /* the triggers count as pressed past XINPUT_GAMEPAD_TRIGGER_THRESHOLD, in the bits the Xbox button and
+           the unused 0x800 leave */
+        uint16_t now = xinput_off ? 0 : (uint16_t)((s.buttons & ~0xc00u) | (s.lt > 30 ? 0x400 : 0) |
+                                                     (s.rt > 30 ? 0x800 : 0));
+        uint16_t changed = now ^ key_seen[u];
+        for (size_t k = 0; k < ARRAY_SIZE(keys); k++) {
+            if (!(changed & keys[k].bit))
+                continue;
+            key_seen[u] ^= keys[k].bit;
+            uint8_t *o = w64_ptr(a[2]);
+            memset(o, 0, 8);
+            uint16_t flags = now & keys[k].bit ? 1 : 2; /* XINPUT_KEYSTROKE_KEYDOWN, _KEYUP */
+            memcpy(o, &keys[k].vk, 2);
+            memcpy(o + 4, &flags, 2);
+            o[6] = (uint8_t)u;
+            return 0;
+        }
+    }
+    if (!any && !connected)
+        return ERROR_DEVICE_NOT_CONNECTED;
+    return any && !connected ? ERROR_DEVICE_NOT_CONNECTED : ERROR_EMPTY;
+}
+
+/* XInputEnable(enable): off when the game goes to the background; the motors stop and come back */
+static uint64_t h_enable(uint64_t *a, const uint64_t *f, void *t)
+{
+    UNUSED(f), UNUSED(t);
+    xinput_off = !(uint32_t)a[0];
+    for (int u = 0; u < XUSER_MAX; u++)
+        if (rumble_low[u] || rumble_high[u])
+            hal_pad_rumble(u, xinput_off ? 0 : rumble_low[u], xinput_off ? 0 : rumble_high[u]);
+    return 0;
+}
+
+/* XInputGetDSoundAudioDeviceGuids, XInputGetAudioDeviceIds: no headset; a pad that is there has none */
+static uint64_t h_audio(uint64_t *a, const uint64_t *f, void *t)
+{
+    UNUSED(f), UNUSED(t);
+    struct hal_pad s;
+    return pad(a[0], &s) ? 0 : ERROR_DEVICE_NOT_CONNECTED;
 }
 
 #define XINPUT_EXPORTS(id, dll)                                                                                   \
     static const struct w64_export id##_exports[] = {                                                             \
-        W64_FN("XInputGetState", h_not_connected),                                                                \
-        W64_FN("XInputSetState", h_not_connected),                                                                \
-        W64_FN("XInputGetCapabilities", h_not_connected),                                                         \
-        W64_FN("XInputGetBatteryInformation", h_not_connected),                                                   \
-        W64_FN("XInputGetKeystroke", h_not_connected),                                                            \
-        W64_FN("XInputGetDSoundAudioDeviceGuids", h_not_connected),                                               \
-        W64_FN("XInputGetAudioDeviceIds", h_not_connected),                                                       \
-        W64_FN("XInputEnable", h_nothing),                                                                        \
+        W64_FN("XInputGetState", h_get_state),                                                                    \
+        W64_FN("XInputSetState", h_set_state),                                                                    \
+        W64_FN("XInputGetCapabilities", h_get_caps),                                                              \
+        W64_FN("XInputGetBatteryInformation", h_battery),                                                         \
+        W64_FN("XInputGetKeystroke", h_keystroke),                                                                \
+        W64_FN("XInputGetDSoundAudioDeviceGuids", h_audio),                                                       \
+        W64_FN("XInputGetAudioDeviceIds", h_audio),                                                               \
+        W64_FN("XInputEnable", h_enable),                                                                         \
     };                                                                                                            \
     W64_EXPORTS(id, dll, id##_exports)
 
