@@ -1623,6 +1623,26 @@ fi
 # AFD socket polling (tokio/mio programs) is in the 64-bit kernel's native calls only
 if [ "$KERNEL64" = 1 ]; then
     sed -i -e 's/^Paging  PAE$/Paging  4-level/' -e 's/ afd=AFD$/ afd=1/' "$work/cases"
+    # monitors: the EDID QEMU's standard VGA gives (a "QEMU Monitor" with 1280x800 as its native mode), read with no
+    # screen of our own, and as Windows programs see it
+    cat >> "$work/cases" <<'EOF'
+monitors | head -n 1
+QEMU VGA: QEMU Monitor
+monitors | grep maker
+maker RHT (Red Hat), product 1234
+monitors | grep native
+native 1280x800 @ 74.99 Hz
+monitors | grep -c 1920x1080@60
+1
+EOF
+    [ "$NO_WIN32" != 1 ] && [ "$NO_WIN64" != 1 ] && cat >> "$work/cases" <<'EOF'
+monitor64 > /tmp/mon.txt; grep "monitor64 adapter" /tmp/mon.txt
+monitor64 adapter \\.\DISPLAY1, monitor 1 \\.\DISPLAY1\Monitor0 | QEMU Monitor | MONITOR\RHT1234\{4d36e96e-e325-11ce-bfc1-08002be10318}\0000
+grep "monitor64 target" /tmp/mon.txt
+monitor64 target 0 "QEMU Monitor" edid 1 maker RHT product 1234, source 0 \\.\DISPLAY1, 60/1 Hz
+grep "monitor64 query" /tmp/mon.txt
+monitor64 query 0 1 paths 2 modes
+EOF
     # a Windows kernel driver (synthtst.sys) in the driver host, through the service manager and DeviceIoControl
     [ "$NO_WIN32" != 1 ] && [ "$NO_WIN64" != 1 ] && cat >> "$work/cases" <<'EOF'
 kdrv64 > /tmp/kdrv.txt; grep "kdrv start" /tmp/kdrv.txt
@@ -2383,12 +2403,12 @@ left-0-0
 EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|xinput64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|xinput64|monitor64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
         "$work/cases" | sed -e 's|^1  /tmp/auto.txt$|  /tmp/auto.txt|' > "$work/cases.native" &&
         mv "$work/cases.native" "$work/cases"
 elif [ "$NO_WIN64" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|xinput64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|xinput64|monitor64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
         "$work/cases" > "$work/cases.native" && mv "$work/cases.native" "$work/cases"
 fi
 

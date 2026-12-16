@@ -115,6 +115,23 @@ void hal_screen_present(const struct framebuffer *fb, int x, int y, int w, int h
 #ifdef __x86_64__
 void hal_virtual_display(bool on); /* a screen of memory only, shown on another computer over VNC */
 bool hal_screen_virtual(int index);
+/* a screen's monitor: the EDID its display hardware gives (its length, or E_NOENT / E_NOSYS), and its name from it
+   (false when the monitor says nothing) */
+int hal_screen_edid(int index, uint8_t *buf, int cap);
+bool hal_screen_monitor(int index, char *name, size_t cap);
+/* every monitor whose display hardware gives its EDID, also on a system with no screen of its own */
+struct hal_monitor {
+    char source[40]; /* the output it is plugged into, named as hal_screen_name names it */
+    uint8_t bus, dev, fn;
+    uint8_t scanout;
+    uint16_t len;
+    uint8_t edid[512];
+};
+int hal_monitors(struct hal_monitor *out, int max);
+/* what monitor index says about itself: a screen's own monitor, or with no screen open the ones on the cards;
+   0 or E_NOENT */
+struct edid_info;
+int hal_monitor_info(int index, struct edid_info *out);
 #endif
 /* The first screen of virtio-gpu gpu shows its 3D resource id (w x h) instead of its framebuffer, or the
    framebuffer again with id 0; false when no screen of that card is open */

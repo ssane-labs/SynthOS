@@ -1,3 +1,4 @@
+#include <synth/edid.h>
 #include <synth/fmt.h>
 #include <synth/gui.h>
 #include <synth/hal.h>
@@ -354,6 +355,23 @@ static void put_wide(WCHAR *dst, const char *src, size_t cap)
     dst[i] = 0;
 }
 
+/* the monitor of the main screen as its EDID describes it (false: it gives none) */
+static bool main_monitor(struct edid_info *e)
+{
+#ifdef SYNTH_X32
+    return hal_monitor_info(0, e) == 0;
+#else /* the 32-bit kernel reads no EDID */
+    UNUSED(e);
+    return false;
+#endif
+}
+
+/* its PnP id as Windows writes it: the three letters of the maker and the product code in hex ("DEL41A7") */
+static void monitor_pnp(const struct edid_info *e, char *out, size_t cap)
+{
+    ksnprintf(out, cap, "%s%04X", e->maker, e->product);
+}
+
 static BOOL WINAPI EnumDisplayDevicesW(const WCHAR *device, DWORD index, uint8_t *dd, DWORD flags)
 {
     UNUSED(flags);
@@ -365,12 +383,41 @@ static BOOL WINAPI EnumDisplayDevicesW(const WCHAR *device, DWORD index, uint8_t
     memset(dd + 4, 0, cb > 4 ? cb - 4 : 0);
     if (cb < 840)
         return FALSE;
-    put_wide((WCHAR *)(dd + 4), device ? "Monitor" : "\\\\.\\DISPLAY1", 32);
-    put_wide((WCHAR *)(dd + 68), device ? "Generic Monitor" : "SynthOS Display Adapter", 128);
     DWORD state = 1 | 4;
+    if (!device) {
+        put_wide((WCHAR *)(dd + 4), "\\\\.\\DISPLAY1", 32);
+        put_wide((WCHAR *)(dd + 68), "SynthOS Display Adapter", 128);
+        put_wide((WCHAR *)(dd + 328), "PCI\\VEN_1234&DEV_1111", 128);
+        memcpy(dd + 324, &state, 4);
+        return TRUE;
+    }
+    /* the monitor on it: its name and PnP id from the EDID, as Windows gives them */
+    struct edid_info e;
+    char id[96] = "MONITOR\\Default_Monitor", pnp[16];
+    put_wide((WCHAR *)(dd + 4), "\\\\.\\DISPLAY1\\Monitor0", 32);
+    if (main_monitor(&e)) {
+        monitor_pnp(&e, pnp, sizeof(pnp));
+        ksnprintf(id, sizeof(id), "MONITOR\\%s\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000", pnp);
+        put_wide((WCHAR *)(dd + 68), e.name[0] ? e.name : "Generic PnP Monitor", 128);
+    } else {
+        put_wide((WCHAR *)(dd + 68), "Generic PnP Monitor", 128);
+    }
+    state = 1 | 2; /* DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_ATTACHED */
     memcpy(dd + 324, &state, 4);
-    put_wide((WCHAR *)(dd + 328), "PCI\\VEN_1234&DEV_1111", 128);
+    put_wide((WCHAR *)(dd + 328), id, 128);
     return TRUE;
+}
+
+/* the refresh rate of the main screen's mode as its monitor lists it (60 when it says nothing) */
+static uint32_t refresh_rate(int w, int h)
+{
+    struct edid_info e;
+    if (!main_monitor(&e))
+        return 60;
+    for (int i = 0; i < e.mode_count; i++)
+        if (e.modes[i].width == w && e.modes[i].height == h && !(e.modes[i].flags & EDID_MODE_INTERLACED))
+            return (e.modes[i].millihertz + 500) / 1000;
+    return 60;
 }
 
 static BOOL WINAPI EnumDisplaySettingsExW(const WCHAR *name, DWORD mode, uint8_t *dm, DWORD flags)
@@ -387,7 +434,7 @@ static BOOL WINAPI EnumDisplaySettingsExW(const WCHAR *name, DWORD mode, uint8_t
     size = size > 188 && size <= 220 ? size : 188;
     memset(dm, 0, size);
     memcpy(dm + 68, &size, 2);
-    uint32_t fields = 0x00040000u | 0x00080000u | 0x00100000u | 0x00400000u, bpp = 32, freq = 60;
+    uint32_t fields = 0x00040000u | 0x00080000u | 0x00100000u | 0x00400000u, bpp = 32, freq = refresh_rate(w, h);
     memcpy(dm + 72, &fields, 4);
     memcpy(dm + 168, &bpp, 4);
     memcpy(dm + 172, &w, 4);
@@ -441,23 +488,157 @@ static BOOL WINAPI EnumDisplayDevicesA(const char *device, DWORD index, uint8_t 
     return TRUE;
 }
 
-static LONG WINAPI display_config_unsupported(void)
+#if defined(SYNTH_X32) || defined(SYNTH_W32SIG) /* the 64-bit kernel and its call gates' signatures */
+/* Display configuration (QueryDisplayConfig and its device names): one path, the main screen as source 0 of the
+   adapter, its monitor as target 0, with a source mode and a target mode */
+enum { DC_ADAPTER_LUID = 0x5d01, DC_TARGET_ID = 0x1100 };
+
+static void dc_luid(uint8_t *p)
 {
-    return 50;
+    uint32_t lo = DC_ADAPTER_LUID, hi = 0;
+    memcpy(p, &lo, 4);
+    memcpy(p + 4, &hi, 4);
 }
 
+static LONG WINAPI DisplayConfigGetDeviceInfo(uint8_t *packet)
+{
+    if (!packet)
+        return 87;
+    uint32_t type, size, id;
+    memcpy(&type, packet, 4);
+    memcpy(&size, packet + 4, 4);
+    memcpy(&id, packet + 16, 4);
+    switch (type) {
+    case 1: /* DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME */
+        if (size < 84)
+            return 87;
+        memset(packet + 20, 0, 64);
+        put_wide((WCHAR *)(packet + 20), "\\\\.\\DISPLAY1", 32);
+        return 0;
+    case 2: { /* DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME: the monitor's name and ids from its EDID */
+        if (size < 420)
+            return 87;
+        memset(packet + 20, 0, 400);
+        struct edid_info e;
+        uint32_t flags = 0, tech = 0xffffffffu; /* DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER */
+        char path[128] = "", pnp[16];
+        if (main_monitor(&e)) {
+            flags = 1 | 4; /* friendlyNameFromEdid, edidIdsValid */
+            tech = e.hdmi ? 5 : e.digital ? 10 : 0; /* HDMI, DisplayPort, VGA (HD15) */
+            uint16_t maker = (uint16_t)((e.maker[0] - 64) << 10 | (e.maker[1] - 64) << 5 | (e.maker[2] - 64));
+            maker = (uint16_t)(maker >> 8 | maker << 8); /* the EDID's two bytes as they come */
+            memcpy(packet + 28, &maker, 2);
+            memcpy(packet + 30, &e.product, 2);
+            put_wide((WCHAR *)(packet + 36), e.name[0] ? e.name : "Generic PnP Monitor", 64);
+            monitor_pnp(&e, pnp, sizeof(pnp));
+            ksnprintf(path, sizeof(path),
+                      "\\\\?\\DISPLAY#%s#5&1&0&UID%u#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}", pnp, DC_TARGET_ID);
+        } else {
+            put_wide((WCHAR *)(packet + 36), "Generic PnP Monitor", 64);
+        }
+        memcpy(packet + 20, &flags, 4);
+        memcpy(packet + 24, &tech, 4);
+        put_wide((WCHAR *)(packet + 164), path, 128);
+        return 0;
+    }
+    case 4: /* DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME */
+        if (size < 276)
+            return 87;
+        memset(packet + 20, 0, 256);
+        put_wide((WCHAR *)(packet + 20),
+                 "\\\\?\\PCI#VEN_1234&DEV_1111#3&1&0&0#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}", 128);
+        return 0;
+    }
+    UNUSED(id);
+    return 50; /* ERROR_NOT_SUPPORTED */
+}
+
+static LONG WINAPI GetDisplayConfigBufferSizes(UINT flags, UINT *paths, UINT *modes)
+{
+    UNUSED(flags);
+    if (!paths || !modes)
+        return 87;
+    *paths = 1;
+    *modes = 2;
+    return 0;
+}
+
+static LONG WINAPI QueryDisplayConfig(UINT flags, UINT *npaths, uint8_t *paths, UINT *nmodes, uint8_t *modes,
+                                      uint32_t *topology)
+{
+    if (!npaths || !nmodes || !paths || !modes || !(flags & 7))
+        return 87;
+    if (*npaths < 1 || *nmodes < 2)
+        return 122; /* ERROR_INSUFFICIENT_BUFFER */
+    int w, h;
+    screen_size(&w, &h);
+    uint32_t hz = refresh_rate(w, h), one = 1, zero = 0, active = 1;
+    struct edid_info e;
+    bool mon = main_monitor(&e);
+    memset(paths, 0, 72);
+    dc_luid(paths);                    /* sourceInfo.adapterId, id 0, modeInfoIdx 1 */
+    memcpy(paths + 12, &one, 4);
+    memcpy(paths + 16, &active, 4);    /* DISPLAYCONFIG_SOURCE_IN_USE */
+    dc_luid(paths + 20);               /* targetInfo */
+    uint32_t tid = DC_TARGET_ID, tech = !mon ? 0xffffffffu : e.hdmi ? 5 : e.digital ? 10 : 0;
+    memcpy(paths + 28, &tid, 4);
+    memcpy(paths + 32, &zero, 4);      /* modeInfoIdx 0 */
+    memcpy(paths + 36, &tech, 4);
+    memcpy(paths + 40, &one, 4);       /* DISPLAYCONFIG_ROTATION_IDENTITY */
+    memcpy(paths + 44, &one, 4);       /* DISPLAYCONFIG_SCALING_IDENTITY */
+    memcpy(paths + 48, &hz, 4);        /* refreshRate hz / 1 */
+    memcpy(paths + 52, &one, 4);
+    memcpy(paths + 56, &one, 4);       /* DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE */
+    memcpy(paths + 60, &one, 4);       /* targetAvailable */
+    memcpy(paths + 64, &one, 4);       /* DISPLAYCONFIG_TARGET_IN_USE */
+    memcpy(paths + 68, &one, 4);       /* DISPLAYCONFIG_PATH_ACTIVE */
+    memset(modes, 0, 128);
+    uint32_t target = 2, source = 1;   /* DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, _SOURCE */
+    memcpy(modes, &target, 4);
+    memcpy(modes + 4, &tid, 4);
+    dc_luid(modes + 8);
+    uint64_t pixel_rate = (uint64_t)w * (uint64_t)h * hz;
+    memcpy(modes + 16, &pixel_rate, 8);
+    uint32_t hsync = (uint32_t)h * hz;
+    memcpy(modes + 24, &hsync, 4);     /* hSyncFreq */
+    memcpy(modes + 28, &one, 4);
+    memcpy(modes + 32, &hz, 4);        /* vSyncFreq */
+    memcpy(modes + 36, &one, 4);
+    memcpy(modes + 40, &w, 4);         /* activeSize */
+    memcpy(modes + 44, &h, 4);
+    memcpy(modes + 48, &w, 4);         /* totalSize */
+    memcpy(modes + 52, &h, 4);
+    uint32_t standard = 255;           /* D3DKMDT_VSS_OTHER */
+    memcpy(modes + 56, &standard, 4);
+    memcpy(modes + 60, &one, 4);       /* progressive */
+    memcpy(modes + 64, &source, 4);
+    memcpy(modes + 68, &zero, 4);
+    dc_luid(modes + 72);
+    memcpy(modes + 80, &w, 4);
+    memcpy(modes + 84, &h, 4);
+    uint32_t format = 4;               /* DISPLAYCONFIG_PIXELFORMAT_32BPP */
+    memcpy(modes + 88, &format, 4);
+    *npaths = 1;
+    *nmodes = 2;
+    if (topology)
+        *topology = 1;                 /* DISPLAYCONFIG_TOPOLOGY_INTERNAL */
+    return 0;
+}
+
+#else /* the 32-bit kernel has no room left: no display configuration there */
 static LONG WINAPI DisplayConfigGetDeviceInfo(void *packet)
 {
     UNUSED(packet);
-    return display_config_unsupported();
+    return 50;
 }
 
 static LONG WINAPI GetDisplayConfigBufferSizes(UINT flags, UINT *paths, UINT *modes)
 {
     UNUSED(flags);
     *paths = *modes = 0;
-    return display_config_unsupported();
+    return 50;
 }
+#endif
 
 #define ATOM_MAX 128
 static W32_STATE char (*atom_names)[48];
@@ -1658,7 +1839,11 @@ static const struct w32_export user32x_exports[] = {
     W32_FN(EnumDisplaySettingsW),
     W32_FN(EnumDisplaySettingsExW),
     W32_FN(GetDisplayConfigBufferSizes),
+#if defined(SYNTH_X32) || defined(SYNTH_W32SIG)
+    W32_FN(QueryDisplayConfig),
+#else
     W32_AS("QueryDisplayConfig", w32_fail6),
+#endif
     W32_FN(DisplayConfigGetDeviceInfo),
     W32_AS("OpenClipboard", w32_one1),
     W32_AS("CloseClipboard", w32_one0),

@@ -125,7 +125,7 @@ TOOLS := $(BUILD)/tools/mkrd $(BUILD)/tools/sasm
 SASM_SRC := tools/sasm.c kernel/vm/asm.c kernel/vm/opcodes.c kernel/lib/strutil.c kernel/lib/fmt.c
 
 .DELETE_ON_ERROR:
-.PHONY: all run run-serial run-uefi test test-hw test-ai test-crypto test-touch fuzz test-gpu test-virgl clean tools programs usb windows update
+.PHONY: all run run-serial run-uefi test test-hw test-ai test-crypto test-touch test-edid fuzz test-gpu test-virgl clean tools programs usb windows update
 all: $(IMAGE)
 
 ESP_LBA     := 8192
@@ -660,7 +660,8 @@ FUZZ_SAN := -fsanitize=address,undefined -fno-sanitize=shift,alignment -fno-sani
 	-fno-omit-frame-pointer
 FUZZ_SRC := tests/fuzz/t_pe.c tests/fuzz/t_lib.c tests/fuzz/t_codecs.c tests/fuzz/t_media.c tests/fuzz/t_doc.c \
 	tests/fuzz/t_archive.c $(addprefix kernel/lib/,picture.c png.c jpeg.c gif.c zip.c inflate.c deflate.c lnk.c lzma.c \
-	strutil.c fmt.c path.c) tests/fuzz/t_aml.c kernel/acpi/aml.c tests/fuzz/t_hid.c kernel/core/hidmt.c kernel/core/touch.c
+	strutil.c fmt.c path.c) tests/fuzz/t_aml.c kernel/acpi/aml.c tests/fuzz/t_hid.c kernel/core/hidmt.c kernel/core/touch.c \
+	tests/fuzz/t_edid.c kernel/lib/edid.c
 fuzz:
 	@mkdir -p $(BUILD)/fuzz
 	@$(HOSTCC) -O1 -g -Wall -Wextra -Iinclude $(FUZZ_SAN) -c -o $(BUILD)/fuzz/driver.o tests/fuzz/fuzz.c
@@ -682,6 +683,13 @@ test-touch:
 	@$(HOSTCC) -O1 -g -Wall -Wextra -Iinclude -fsanitize=address,undefined -o $(BUILD)/tools/touchtest \
 	    tests/touch/check.c kernel/core/hidmt.c kernel/core/touch.c
 	@$(BUILD)/tools/touchtest
+
+# the EDID parser on the host (tests/edid)
+test-edid:
+	@mkdir -p $(BUILD)/tools
+	@$(HOSTCC) -O1 -g -Wall -Wextra -Iinclude -fsanitize=address,undefined -o $(BUILD)/tools/edidtest \
+	    tests/edid/check.c kernel/lib/edid.c
+	@$(BUILD)/tools/edidtest
 
 test-hw:
 	@$(MAKE) --no-print-directory SERIAL=1
