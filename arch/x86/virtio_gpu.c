@@ -4,6 +4,7 @@
 
 #ifdef __x86_64__
 
+#include <synth/error.h>
 #include <synth/fbcon.h>
 #include <synth/fmt.h>
 #include <synth/hal.h>
@@ -31,6 +32,7 @@ enum {
     CMD_RESOURCE_DETACH_BACKING,
     CMD_GET_CAPSET_INFO,
     CMD_GET_CAPSET,
+    CMD_GET_EDID = 0x010a,
     CMD_CTX_CREATE = 0x0200,
     CMD_CTX_DESTROY,
     CMD_CTX_ATTACH_RESOURCE,
@@ -45,6 +47,7 @@ enum {
     RESP_OK_DISPLAY_INFO,
     RESP_OK_CAPSET_INFO,
     RESP_OK_CAPSET,
+    RESP_OK_EDID = 0x1104,
     FLAG_FENCE = 1,
     FORMAT_B8G8R8A8 = 1,
     FORMAT_B8G8R8X8 = 2,
@@ -97,10 +100,14 @@ struct vgpu {
     uint32_t capsets;
     uint64_t fence;
     uint32_t next_ctx;
+    bool edid; /* VIRTIO_GPU_F_EDID: the host gives each display's EDID */
+    uint8_t *edid_buf;
 };
 
 static struct vgpu gpus[2];
 static int gpu_count;
+
+static void probe_found(const struct pci_device *d, void *ctx);
 
 #define C8(o) (*(volatile uint8_t *)(g->common + (o)))
 #define C16(o) (*(volatile uint16_t *)(g->common + (o)))
@@ -141,9 +148,10 @@ static bool queue_init(struct vgpu *g, int index, struct vq *q)
     return true;
 }
 
-/* Puts a request (read by the device) and its reply (written by it) on the queue; does not wait. */
-static int submit(struct vgpu *g, const void *req, uint32_t req_len, const void *extra, uint32_t extra_len,
-                  uint32_t reply_len, uint8_t **reply)
+/* Puts a request (read by the device) and its reply (written by it) on the queue; does not wait. The reply goes to
+   the request's slot, or to own (in one page) when it is larger than a slot. */
+static int submit_to(struct vgpu *g, const void *req, uint32_t req_len, const void *extra, uint32_t extra_len,
+                     uint32_t reply_len, uint8_t *own, uint8_t **reply)
 {
     struct vq *q = &g->ctrl;
     uint64_t until = hal_ticks_ms() + 500;
@@ -151,9 +159,9 @@ static int submit(struct vgpu *g, const void *req, uint32_t req_len, const void 
         if (hal_ticks_ms() > until)
             return -1;
     int slot = q->next_avail % SLOTS;
-    uint8_t *rq = q->slots + slot * SLOT_BYTES * 2, *rp = rq + SLOT_BYTES;
+    uint8_t *rq = q->slots + slot * SLOT_BYTES * 2, *rp = own ? own : rq + SLOT_BYTES;
     memcpy(rq, req, MIN(req_len, (uint32_t)SLOT_BYTES));
-    memset(rp, 0, SLOT_BYTES);
+    memset(rp, 0, own ? reply_len : SLOT_BYTES);
     uint16_t d0 = (uint16_t)(slot * 2), d1 = (uint16_t)(d0 + 1);
     if (extra) { /* request, what follows it (a descriptor for each run of pages), reply: the spare descriptors */
         uint16_t first = (uint16_t)(QSIZE - EXTRA), d = first, reply_d = (uint16_t)(QSIZE - 1);
@@ -185,6 +193,12 @@ static int submit(struct vgpu *g, const void *req, uint32_t req_len, const void 
     if (reply)
         *reply = rp;
     return slot;
+}
+
+static int submit(struct vgpu *g, const void *req, uint32_t req_len, const void *extra, uint32_t extra_len,
+                  uint32_t reply_len, uint8_t **reply)
+{
+    return submit_to(g, req, req_len, extra, extra_len, reply_len, NULL, reply);
 }
 
 /* the cursor queue: smaller than the control queue on most hosts */
@@ -304,10 +318,11 @@ bool virtio_gpu_probe(const struct pci_device *d, int *scanouts, uint16_t *w, ui
     C32(0) = 0;
     uint32_t offered = C32(4);
     C32(8) = 0;
-    C32(12) = offered & 1; /* VIRTIO_GPU_F_VIRGL: 3D commands rendered by the host */
+    C32(12) = offered & 3; /* VIRTIO_GPU_F_VIRGL: 3D commands rendered by the host; VIRTIO_GPU_F_EDID */
     C32(8) = 1;
     C32(12) = 1; /* VIRTIO_F_VERSION_1 */
     g->virgl = offered & 1;
+    g->edid = offered & 2;
     C8(20) |= 8;
     if (!(C8(20) & 8) || !queue_init(g, 0, &g->ctrl)) {
         C8(20) = 0x80;
@@ -331,6 +346,41 @@ bool virtio_gpu_probe(const struct pci_device *d, int *scanouts, uint16_t *w, ui
     klog("display: virtio-gpu with %u display%s, %ux%u%s", (unsigned)g->scanouts, g->scanouts > 1 ? "s" : "",
          (unsigned)g->info[0].w, (unsigned)g->info[0].h, g->virgl ? ", 3D (virgl)" : "");
     return gpu_count++, true;
+}
+
+/* the EDID the host gives for a display: its length, or E_NOSYS when the device gives none */
+int virtio_gpu_edid(int gpu, int scanout, uint8_t *buf, int cap)
+{
+    if (gpu < 0 || gpu >= gpu_count || !gpus[gpu].edid || scanout < 0 || (uint32_t)scanout >= gpus[gpu].scanouts)
+        return E_NOSYS;
+    struct vgpu *g = &gpus[gpu];
+    if (!g->edid_buf && !(g->edid_buf = kmalloc_pages(4096)))
+        return E_NOMEM;
+    struct {
+        struct hdr h;
+        uint32_t scanout, pad;
+    } q = {{.type = CMD_GET_EDID}, (uint32_t)scanout, 0};
+    enum { REPLY = 24 + 8 + 1024 };
+    if (!wait_all(g) || submit_to(g, &q, sizeof(q), NULL, 0, REPLY, g->edid_buf, NULL) < 0 || !wait_all(g) ||
+        ((struct hdr *)g->edid_buf)->type != RESP_OK_EDID)
+        return E_IO;
+    uint32_t size = *(const uint32_t *)(g->edid_buf + 24);
+    size = MIN(size, 1024u);
+    memcpy(buf, g->edid_buf + 32, MIN(size, (uint32_t)cap));
+    return (int)MIN(size, (uint32_t)cap);
+}
+
+/* the devices set up so far, setting them up when nothing has */
+int virtio_gpu_count(void)
+{
+    if (!gpu_count)
+        pci_foreach(probe_found, NULL);
+    return gpu_count;
+}
+
+int virtio_gpu_scanouts(int gpu)
+{
+    return gpu >= 0 && gpu < gpu_count ? (int)gpus[gpu].scanouts : 0;
 }
 
 int virtio_gpu_last(void)

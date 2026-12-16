@@ -1886,7 +1886,14 @@ static void pane_displays(struct page *p)
     for (int i = 0; i < n; i++) {
         int hal = gui_display_hal(i);
         char title[64], res[32];
+#ifdef __x86_64__
+        char monitor[32];
+        if (!hal_screen_monitor(hal, monitor, sizeof(monitor)))
+            str_copy(monitor, hal_screen_name(hal), sizeof(monitor));
+        ksnprintf(title, sizeof(title), "Display %d - %s", i + 1, monitor);
+#else
         ksnprintf(title, sizeof(title), "Display %d - %s", i + 1, hal_screen_name(hal));
+#endif
         section(p, title);
         struct rect a = wm_screen_rect(i);
         int factor = wm_screen_scale(i);
@@ -2440,6 +2447,13 @@ static void pane_devices(struct page *p)
         char size[32];
         ksnprintf(size, sizeof(size), "%d x %d", a.w, a.h);
         const char *name = hal_screen_name(gui_display_hal(i));
+#ifdef __x86_64__
+        char monitor[64], model[32];
+        if (name && *name && hal_screen_monitor(gui_display_hal(i), model, sizeof(model))) {
+            ksnprintf(monitor, sizeof(monitor), "%s on %s", model, name);
+            name = monitor;
+        }
+#endif
         info(p, name && *name ? name : "Display", size);
     }
     if (link(p, panes[P_DISPLAYS].sym, panes[P_DISPLAYS].color, "Resolution, brightness, Night Shift", "Displays"))
