@@ -159,6 +159,19 @@ int hal_usb_devices(struct usb_info *out, int max);
 /* the USB device `vendor`:`product` (or on `port`, when vendor is negative) handed to Windows drivers, its
    system driver stopped, or handed back: 0, or E_NOENT when there is no such device */
 int hal_usb_give(int vendor, int product, int port, bool windows);
+/* an Xbox controller (arch/x86/usbxpad.c), as XInput reads it: player `index` 0..3. The same layout in x32 code */
+struct hal_pad {
+    uint32_t packet;  /* counts the reports that came */
+    uint16_t buttons; /* XInput's bits; 0x400 is the Xbox button */
+    uint8_t lt, rt;
+    int16_t lx, ly, rx, ry;
+    uint16_t vendor, product;
+    uint16_t low, high; /* the motors' strengths last set */
+    uint8_t kind;       /* 1 Xbox 360, 2 Xbox One */
+    uint8_t pad[3];
+};
+int hal_pad_state(int index, struct hal_pad *out); /* 0, or E_NOENT when that player has no controller */
+int hal_pad_rumble(int index, uint16_t low, uint16_t high);
 #endif
 void hal_net_init(void);
 /* network controllers found without a driver ("8086:15f3 Ethernet, ..."), empty when there are none */

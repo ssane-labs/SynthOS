@@ -118,7 +118,7 @@ void usb_port_changed(void);
 void usb_poll_register(void (*poll)(void));
 void usb_host_register(struct usb_host *host);
 
-extern const struct usb_driver usb_hub_driver, usb_hid_driver, usb_storage_driver, usb_audio_driver;
+extern const struct usb_driver usb_hub_driver, usb_hid_driver, usb_storage_driver, usb_audio_driver, usb_xpad_driver;
 
 void xhci_init(void);
 void usb_init(void);

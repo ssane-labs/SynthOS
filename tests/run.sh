@@ -1943,6 +1943,28 @@ grep "hidusb strings" /tmp/khidusb.txt
 hidusb strings "QEMU USB Keyboard" "QEMU"
 grep "hidusb caps" /tmp/khidusb.txt
 hidusb caps 110000 usage 1:6 lengths 9 2
+dmesg | grep 'Xbox 360' | tr a-z A-Z
+USB: XBOX 360 CONTROLLER 045E:028E IS PLAYER 1
+lsusb | grep 028e | tr a-z A-Z
+CONTROLLER                       12 MB/S  XPAD
+xinput64 > /tmp/xinput.txt; grep "xinput caps" /tmp/xinput.txt
+xinput caps 0 type 1 sub 1 buttons f3ff vibration 255 255 others 1167 1167
+grep "xinput held" /tmp/xinput.txt
+xinput held 0 buttons 1201 triggers 200 0 sticks 12345 -23456 -32768 32767
+grep "xinput keys held" /tmp/xinput.txt
+xinput keys held 5800d0 5804d0 5806d0 5810d0 empty 1
+grep "xinput battery" /tmp/xinput.txt
+xinput battery 0 type 1 level 3
+grep "xinput rumble" /tmp/xinput.txt
+xinput rumble 0 newer 1
+grep "xinput answer" /tmp/xinput.txt
+xinput answer 0 buttons 2000 triggers 64 192 sticks 6 0 0 0
+grep "xinput keys answer" /tmp/xinput.txt
+xinput keys answer 5800u0 5801d0 5804u0 5807d0 5810u0 empty 1
+grep "xinput disabled" /tmp/xinput.txt
+xinput disabled 0 buttons 0000 same packet 1
+grep "xinput enabled" /tmp/xinput.txt
+xinput enabled 0 buttons 2000
 grep "hidusb input" /tmp/khidusb.txt
 hidusb input report 1 keys 0
 grep "hidusb output" /tmp/khidusb.txt
@@ -2112,7 +2134,7 @@ d3d11 level=b000 adapter=SynthOS Graphics modes=1 shaders=1 map=1 samples=2048 l
 audio64
 wasapi: Speakers (SynthOS Audio), flow 0, 1 device, mic no, 48000 Hz 2 ch float, buffer ok, again refused, early refused, full refused, volume 0.5, wakes ok, paced 1, clock 1, after stop kept, s16 ok, mp3 refused, resampled 1
 sys64 | grep dinput
-dinput load=1 create=0 devices=2 kbd=0 acquire=0 state=0 events=0 mouse=0 xinput=1167
+dinput load=1 create=0 devices=2 kbd=0 acquire=0 state=0 events=0 mouse=0 xinput=0
 sys64 | grep devices64
 devices64 found=1 devinst=1 hw=PCI\VEN_1234&DEV_1111 need>0=1 path=\\?\pci
 sys64 | grep inf64
@@ -2361,12 +2383,12 @@ left-0-0
 EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|xinput64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
         "$work/cases" | sed -e 's|^1  /tmp/auto.txt$|  /tmp/auto.txt|' > "$work/cases.native" &&
         mv "$work/cases.native" "$work/cases"
 elif [ "$NO_WIN64" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|xinput64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
         "$work/cases" > "$work/cases.native" && mv "$work/cases.native" "$work/cases"
 fi
 
@@ -2390,10 +2412,19 @@ v6peer="$v6peer $!"
 usbport=$((mailport + 5))
 python3 -I tests/usbecho.py "$usbport" "$work/usbecho.ready" >/dev/null 2>&1 &
 v6peer="$v6peer $!"
-for i in $(seq 50); do [ -e "$work/usbecho.ready" ] && break; sleep 0.1; done
-timeout 300 "$qemu" -drive format=raw,file="$work/disk.img" -drive format=raw,file="$work/fat.img" $foreign -m 64 \
+# a wired Xbox 360 controller (tests/xpadredir.py through QEMU's usb-redir) holding A, RB, up and the left trigger
+padport=$((mailport + 6))
+python3 -I tests/xpadredir.py "$padport" "$work/xpad.ready" >/dev/null 2>&1 &
+v6peer="$v6peer $!"
+for i in $(seq 50); do [ -e "$work/usbecho.ready" ] && [ -e "$work/xpad.ready" ] && break; sleep 0.1; done
+# the 64-bit machine gets 96 MB: the update test holds the whole package (over 11 MB) in one piece of the heap, and
+# at 64 MB that only just fit, so any new program or USB device on the machine tipped it over
+mem=64
+[ "$KERNEL64" = 1 ] && mem=96
+timeout 300 "$qemu" -drive format=raw,file="$work/disk.img" -drive format=raw,file="$work/fat.img" $foreign -m $mem \
     -device qemu-xhci,id=usb -device usb-kbd,bus=usb.0 -nic user,model=e1000 -display none -serial stdio \
     -chardev socket,id=us,host=127.0.0.1,port=$usbport -device usb-serial,bus=usb.0,chardev=us \
+    -chardev socket,id=xp,host=127.0.0.1,port=$padport -device usb-redir,chardev=xp,bus=usb.0 \
     -netdev socket,id=v6,udp=127.0.0.1:$v6port,localaddr=127.0.0.1:$((v6port + 1)) \
     -device e1000,netdev=v6,mac=52:54:00:12:34:57 -device edu \
     -netdev user,id=vn,net=10.0.3.0/24 -device virtio-net-pci,netdev=vn,mac=52:54:00:12:34:58 < "$work/input" > "$work/output" 2>&1
