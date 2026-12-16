@@ -139,3 +139,7 @@ for count, xy in ((1, 2048), (3, 1800), (0, 1600), (0, 0)):
     r += bytes([count])
     reports += r.ljust(16, b'\0')
 put('hid', 'screen.bin', struct.pack('<H', len(screen)) + screen + reports)
+
+# an NVIDIA video BIOS (tests/nvrom.py): its first 2 KB hold the BIT table and the DCB
+import nvrom  # noqa: E402
+put('nvbios', 'gtx1660ti.rom', nvrom.rom()[:0x800])
