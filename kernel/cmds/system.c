@@ -739,7 +739,13 @@ COMMAND(displays, "screens", "system", "displays", "list displays and the resolu
         struct display_mode modes[64];
         int n = hal_screen_modes(i, modes, (int)ARRAY_SIZE(modes));
         sh_role(sh, ROLE_ACCENT);
-        sh_printf(sh, "%d: %s\n", i + 1, hal_screen_name(i));
+#ifdef __x86_64__
+        char monitor[32];
+        if (hal_screen_monitor(i, monitor, sizeof(monitor)))
+            sh_printf(sh, "%d: %s - %s\n", i + 1, hal_screen_name(i), monitor);
+        else
+#endif
+            sh_printf(sh, "%d: %s\n", i + 1, hal_screen_name(i));
         sh_role(sh, ROLE_MUTED);
         for (int m = 0; m < n; m++)
             sh_printf(sh, "%s%ux%u", m ? (m % 8 ? "  " : "\n   ") : "   ", modes[m].width, modes[m].height);

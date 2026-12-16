@@ -1,3 +1,5 @@
+#include <synth/edid.h>
+#include <synth/error.h>
 #include <synth/fbcon.h>
 #include <synth/fmt.h>
 #include <synth/hal.h>
@@ -7,6 +9,7 @@
 #include <synth/vmm.h>
 
 #include "io.h"
+#include "monitor.h"
 #include "virtio_gpu.h"
 #include "vmsvga.h"
 
@@ -63,6 +66,8 @@ struct output {
     struct vmsvga vm;
     int pipe;              /* K_INTEL: which pipe (0 = A) */
     uint32_t surf, mirror; /* its own picture's place in the graphics memory, and the main one's */
+    struct edid_info *edid; /* what its monitor says about itself, read once (NULL: none or not read yet) */
+    bool edid_read;
 #endif
 };
 
@@ -283,6 +288,96 @@ static bool virtual_set(struct output *o, int w, int h, struct framebuffer *fb)
 }
 #endif
 
+#ifdef __x86_64__
+/* the EDID the display hardware gives for an output's monitor: QEMU's standard VGA keeps it at the start of its
+   MMIO bar, virtio-gpu answers a command for it */
+static int output_edid(struct output *o, uint8_t *buf, int cap)
+{
+    if (o->kind == K_VIRTIO)
+        return virtio_gpu_edid(o->vs.gpu, o->vs.scanout, buf, cap);
+    if (o->kind == K_BOCHS && o->regs && o->pci.vendor == 0x1234)
+        return monitor_bochs_edid((const volatile uint8_t *)o->regs - 0x500, buf, cap);
+    return E_NOSYS;
+}
+
+static const struct edid_info *output_monitor(struct output *o)
+{
+    if (!o->edid_read) {
+        o->edid_read = true;
+        uint8_t *raw = kmalloc(512);
+        struct edid_info *e = kmalloc(sizeof(*e));
+        int n = raw && e ? output_edid(o, raw, 512) : E_NOMEM;
+        if (n >= 128 && edid_parse(raw, (size_t)n, e) == 0) {
+            o->edid = e;
+            e = NULL;
+        }
+        kfree(e);
+        kfree(raw);
+    }
+    return o->edid;
+}
+
+int hal_screen_edid(int index, uint8_t *buf, int cap)
+{
+    probe();
+    return index >= 0 && index < output_count ? output_edid(&outputs[index], buf, cap) : E_NOENT;
+}
+
+bool hal_screen_monitor(int index, char *name, size_t cap)
+{
+    probe();
+    const struct edid_info *e = index >= 0 && index < output_count ? output_monitor(&outputs[index]) : NULL;
+    if (!e)
+        return false;
+    if (e->name[0])
+        str_copy(name, e->name, cap);
+    else
+        ksnprintf(name, cap, "%s monitor %04X", e->maker, e->product);
+    return true;
+}
+
+/* the monitor's own modes that this output can show, added to the list in order of size */
+static int monitor_modes(struct output *o, struct display_mode *out, int n, int max)
+{
+    const struct edid_info *e = o->kind == K_BOCHS || o->kind == K_VIRTIO || o->kind == K_VMSVGA ? output_monitor(o) : NULL;
+    for (int i = 0; e && i < e->mode_count && n < max; i++) {
+        const struct edid_mode *m = &e->modes[i];
+        bool dup = false;
+        if ((m->flags & EDID_MODE_INTERLACED) || m->width < 640 || m->height < 480 || m->width > 4096 ||
+            m->height > 4096 || (o->kind != K_VIRTIO && (uint32_t)m->width * m->height > max_pixels(o)))
+            continue;
+        if (o->kind == K_VMSVGA && ((o->vm.max_w && m->width > o->vm.max_w) || (o->vm.max_h && m->height > o->vm.max_h)))
+            continue;
+        for (int k = 0; k < n && !dup; k++)
+            dup = out[k].width == m->width && out[k].height == m->height;
+        if (dup)
+            continue;
+        int at = n;
+        while (at > 0 && (uint32_t)out[at - 1].width * out[at - 1].height > (uint32_t)m->width * m->height)
+            at--;
+        memmove(&out[at + 1], &out[at], sizeof(out[0]) * (size_t)(n - at));
+        out[at] = (struct display_mode){m->width, m->height};
+        n++;
+    }
+    return n;
+}
+
+/* the monitor's native mode when this output can show it */
+static bool native_mode(struct output *o, int *w, int *h)
+{
+    const struct edid_info *e = output_monitor(o);
+    if (!e || e->preferred < 0)
+        return false;
+    const struct edid_mode *m = &e->modes[e->preferred];
+    if ((m->flags & EDID_MODE_INTERLACED) || m->width < 640 || m->height < 480 ||
+        (uint32_t)m->width * m->height > max_pixels(o))
+        return false;
+    *w = m->width;
+    *h = m->height;
+    return true;
+}
+#endif
+
 int hal_screen_modes(int index, struct display_mode *out, int max)
 {
     probe();
@@ -313,6 +408,9 @@ int hal_screen_modes(int index, struct display_mode *out, int max)
 #endif
         )
             out[n++] = common[i];
+#ifdef __x86_64__
+    n = monitor_modes(o, out, n, max);
+#endif
     return n;
 }
 
@@ -408,7 +506,15 @@ bool hal_screen_open(int index, int width, int height, struct framebuffer *fb)
             bool uefi_boot = is_uefi() && o->primary && o->boot_w >= 640;
             w = uefi_boot ? o->boot_w : 1024;
             h = uefi_boot ? o->boot_h : 768;
+#ifdef __x86_64__
+            /* with no size asked for, the monitor's native one */
+            ok = !width && !uefi_boot && native_mode(o, &w, &h) && bochs_set(o, w, h, fb);
+            if (!ok)
+                w = uefi_boot ? o->boot_w : 1024, h = uefi_boot ? o->boot_h : 768;
+            ok = ok || bochs_set(o, w, h, fb);
+#else
             ok = bochs_set(o, w, h, fb);
+#endif
         } else {
             ok = true;
         }

@@ -17,6 +17,9 @@ struct virtio_screen {
 
 bool virtio_gpu_probe(const struct pci_device *d, int *scanouts, uint16_t *w, uint16_t *h);
 int virtio_gpu_last(void);
+int virtio_gpu_count(void);
+int virtio_gpu_scanouts(int gpu);
+int virtio_gpu_edid(int gpu, int scanout, uint8_t *buf, int cap);
 void virtio_gpu_preferred(int gpu, int scanout, uint16_t *w, uint16_t *h);
 bool virtio_gpu_set(int gpu, int scanout, int w, int h, struct virtio_screen *vs, struct framebuffer *fb);
 void virtio_gpu_present(struct virtio_screen *vs, int x, int y, int w, int h);
