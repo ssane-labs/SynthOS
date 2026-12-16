@@ -68,7 +68,8 @@ void progress_open(const char *title, const char *stage)
         card = wm_popup(s.x + s.w - 300, status_bottom() + 10, 288, 64, &card_ops, NULL, NULL);
         if (card) {
             card->radius = 20;
-            card->flags |= WIN_PASSIVE;
+            card->flags |= WIN_PASSIVE | WIN_CORNER;
+            notify_relayout();
         }
     }
     card_redraw(true);
@@ -76,7 +77,9 @@ void progress_open(const char *title, const char *stage)
 
 void progress_close(void)
 {
-    if (card && wm_window_alive(card))
+    if (card && wm_window_alive(card)) {
         wm_destroy(card);
+        notify_relayout();
+    }
     card = NULL;
 }

@@ -136,32 +136,22 @@ const struct update_file *update_file(const struct update_pkg *pkg, const char *
 static uint32_t abs_start(struct blockdev *dev, struct blockdev **root);
 static const char *mounted_at(struct blockdev *root, uint32_t start);
 
-/* The kernel file on this system's EFI partition, mounted for the moment if it is not already. */
-static int esp_kernel_hash(struct blockdev *sys, uint8_t out[32])
+static int each_esp(struct blockdev *sys, int (*fn)(const char *path, void *ctx), void *ctx);
+#ifdef __x86_64__
+static int each_loose_esp(int (*fn)(const char *path, void *ctx), void *ctx);
+#endif
+
+struct kernel_hash {
+    uint8_t *out;
+    int err;
+};
+
+/* The SHA-256 of SYNTHOS/KERNEL.BIN on one EFI partition of this system; 1 stops the walk once it is read. */
+static int hash_one(const char *path, void *ctx)
 {
-    struct blockdev *root, *dev = NULL;
-    uint32_t start = abs_start(sys, &root) + ESP_LBA;
-    const char *path = mounted_at(root, start);
-    char where[PATH_MAX_LEN], file[PATH_MAX_LEN];
-    if (!path) {
-        if (!(dev = block_add_partition(root, "update-esp", start, ESP_SECTORS)))
-            return E_NODEV;
-        if (!fat_detect(dev)) {
-            block_unregister(dev);
-            return E_NODEV;
-        }
-        /* the new partition may have been mounted on its own already */
-        if (!(path = mounted_at(root, start))) {
-            vfs_mkdirs(ESP_MOUNT);
-            if (vfs_mount("fat", dev->name, ESP_MOUNT)) {
-                block_unregister(dev);
-                return E_NODEV;
-            }
-            path = ESP_MOUNT;
-        }
-    }
-    str_copy(where, path, sizeof(where));
-    ksnprintf(file, sizeof(file), "%s/SYNTHOS/KERNEL.BIN", where);
+    struct kernel_hash *k = ctx;
+    char file[PATH_MAX_LEN];
+    ksnprintf(file, sizeof(file), "%s/SYNTHOS/KERNEL.BIN", path);
     /* in pieces: the kernel is megabytes, and a small machine may not have them in one piece */
     struct file *f;
     uint8_t *buf = kmalloc(32768);
@@ -176,27 +166,45 @@ static int esp_kernel_hash(struct blockdev *sys, uint8_t out[32])
         if (n < 0)
             err = (int)n;
         else
-            sha256_final(&h, out);
+            sha256_final(&h, k->out);
     }
     kfree(buf);
-    if (dev) {
-        vfs_umount(where);
-        if (strcmp(where, ESP_MOUNT))
-            vfs_unlink(where);
-        block_unregister(dev);
-    }
-    return err < 0 ? err : 0;
+    k->err = err;
+    return err ? 0 : 1;
+}
+
+/* The kernel the UEFI loader starts: the one on this system's EFI partition. That partition is inside the system area
+   when SynthOS was installed from a stick, and is Windows' own one (its SYSTEM.CFG naming this system) when it was
+   installed from Windows, where the system area has no EFI partition of its own. */
+static int esp_kernel_hash(struct blockdev *sys, uint8_t out[32])
+{
+    struct kernel_hash k = {out, E_NODEV};
+    int err;
+#ifdef __x86_64__
+    err = sys ? each_esp(sys, hash_one, &k) : each_loose_esp(hash_one, &k);
+#else
+    err = each_esp(sys, hash_one, &k);
+#endif
+    if (err > 0)
+        return 0;
+    return err < 0 ? err : k.err;
 }
 
 /* The SHA-256 of the kernel now on the system disk, `size` bytes from LBA 17 (the size of the newer one); a kernel
-   larger than the space before the EFI partition is read from that partition. */
+   larger than the space before the EFI partition is read from that partition, and so is any kernel when the disk of
+   the system was not found but a UEFI loader started it from an EFI partition. */
 int update_installed_kernel(uint32_t size, uint8_t out[32])
 {
-    if (KERNEL_LBA + (size + 511) / 512 > ESP_LBA && hal_system_area())
-        return esp_kernel_hash(hal_system_area(), out);
     struct blockdev *sys = hal_system_area();
-    if (!sys)
+    if (!sys) {
+#ifdef __x86_64__
+        if (hal_uefi() && hal_boot_system_lba())
+            return esp_kernel_hash(NULL, out);
+#endif
         return E_NODEV;
+    }
+    if (KERNEL_LBA + (size + 511) / 512 > ESP_LBA)
+        return esp_kernel_hash(sys, out);
     uint8_t *buf = kmalloc(64 * 512);
     if (!buf)
         return E_NOMEM;
@@ -492,32 +500,38 @@ static int write_boot(struct blockdev *sys, const struct update_pkg *pkg)
 }
 
 #ifdef __x86_64__
-/* The disk of the system was not found (its controller has no driver here, or it changed), but a UEFI loader
-   reads the kernel from its EFI partition: the EFI partitions on any disk whose SYSTEM.CFG names the system's
-   place get the new files, which is all a UEFI start needs. */
-static int update_loose_esps(const struct update_pkg *pkg, char *msg, size_t cap)
+/* The disk of the system was not found (its controller has no driver here, or it changed), but a UEFI loader reads
+   the kernel from its EFI partition: the EFI partitions on any disk whose SYSTEM.CFG names the system's place. */
+static int each_loose_esp(int (*fn)(const char *path, void *ctx), void *ctx)
 {
     uint32_t base = hal_boot_system_lba();
-    struct disk_map *map = hal_uefi() && base ? kmalloc(sizeof(*map)) : NULL;
-    if (!map) {
-        str_copy(msg, "SynthOS did not start from a disk it can update", cap);
+    if (!hal_uefi() || !base)
         return E_NODEV;
-    }
-    struct esp_write w = {pkg, 0};
+    struct disk_map *map = kmalloc(sizeof(*map));
+    if (!map)
+        return E_NOMEM;
     int err = 0;
     for (struct blockdev *root = block_list(); root && !err; root = root->next)
         if (!root->parent && disk_map_read(root, map) == 0)
             for (int i = 0; i < map->count && !err; i++)
                 if (map->parts[i].kind == PART_EFI || !strncmp(map->parts[i].fs, "FAT", 3))
-                    err = on_esp(root, map->parts[i].start, map->parts[i].count, base, false, write_one, &w);
+                    err = on_esp(root, map->parts[i].start, map->parts[i].count, base, false, fn, ctx);
     kfree(map);
+    return err;
+}
+
+/* Such a system is updated on those EFI partitions alone, which is all a UEFI start needs. */
+static int update_loose_esps(const struct update_pkg *pkg, char *msg, size_t cap)
+{
+    struct esp_write w = {pkg, 0};
+    int err = each_loose_esp(write_one, &w);
+    if (err == E_NODEV || (!err && !w.written)) {
+        str_copy(msg, "SynthOS did not start from a disk it can update", cap);
+        return E_NODEV;
+    }
     if (err) {
         ksnprintf(msg, cap, "writing the EFI partition failed: %s", err_str(err));
         return err;
-    }
-    if (!w.written) {
-        str_copy(msg, "SynthOS did not start from a disk it can update", cap);
-        return E_NODEV;
     }
     ksnprintf(msg, cap, "Updated to %s (EFI partition). Restart to use it.%s", pkg->build,
               sb_key_created()

@@ -193,6 +193,22 @@ if [ -n "$ovmf_vars" ]; then
     out=$(EXTRA="-nic none" boot uefi ide any "cat /home/readme.txt | head -n 1")
     check "install from Windows boots after the update" "$out" "Shell ready"
     check "install from Windows: the ramdisk after the update" "$out" "[ OK ] Ramdisk"
+    # Software Update's check on that install compares the kernel the loader starts, which lies in Windows' EFI
+    # partition: the system area of an install from Windows has no EFI partition of its own.
+    sfx=$([ "$KERNEL64" = 1 ] && echo "" || echo 32)
+    mkdir -p "$work/www/new"
+    cp "$work/u.txt" "$work/www/synthos-update$sfx.txt"
+    sed 's/^kernel-sha256=.*/kernel-sha256=0000000000000000000000000000000000000000000000000000000000000000/' \
+        "$work/u.txt" > "$work/www/new/synthos-update$sfx.txt"
+    port=$((20000 + $$ % 20000))
+    python3 -I -m http.server "$port" --bind 127.0.0.1 --directory "$work/www" >/dev/null 2>&1 &
+    web=$!
+    sleep 1
+    out=$(EXTRA="" boot uefi ide any "sleep 2" "config updateurl http://10.0.2.2:$port/; update check" \
+        "config updateurl http://10.0.2.2:$port/new/; update check")
+    kill $web 2>/dev/null
+    check "install from Windows: update check finds the installed kernel" "$out" "SynthOS is up to date (hwtest)"
+    check "install from Windows: update check sees a newer one" "$out" "SynthOS hwtest is available"
 else
     echo "  skip  install (no OVMF variable store)"
 fi

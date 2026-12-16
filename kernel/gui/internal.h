@@ -497,6 +497,7 @@ int gui_virtual_screen(void); /* the Virtual Display's screen, or -1 */
 #endif
 long gui_setting_number(const char *name, long fallback);
 void notify_tick(void);
+void notify_relayout(void);
 
 int anim_progress(uint64_t start, int ms);
 int ease_out(int t);
