@@ -1785,12 +1785,26 @@ void gui_quit(int action)
     input_inject(KEY_EOF);
 }
 
+/* Notification banners stand in a column at the top right, the oldest on top, under the menu bar and under any
+   card of that corner (progress, the installer's pill). When one closes the ones below move up; when the column is
+   full the next ones wait their turn, and each is shown for its full time once it is on the screen. */
+#define NOTE_GAP 10
+#define NOTE_SHOW_MS 6000
+#define NOTES_SHOWN 16
+#define NOTES_WAITING 16
+
 struct note {
     char title[64];
     char text[160];
     uint64_t until;
     int icon;
+    bool keep; /* taken back into the queue: the window goes, the note stays */
 };
+
+static struct window *notes_shown[NOTES_SHOWN]; /* top to bottom */
+static int notes_shown_n;
+static struct note *notes_waiting[NOTES_WAITING]; /* oldest first */
+static int notes_waiting_n;
 
 static void note_paint(struct window *w, struct canvas *c)
 {
@@ -1814,16 +1828,100 @@ static void note_event(struct window *w, struct gui_event *e)
 
 static void note_destroy(struct window *w)
 {
-    kfree(w->data);
+    struct note *n = w->data;
+    for (int i = 0; i < notes_shown_n; i++)
+        if (notes_shown[i] == w) {
+            memmove(notes_shown + i, notes_shown + i + 1, sizeof(notes_shown[0]) * (size_t)(notes_shown_n - i - 1));
+            notes_shown_n--;
+            break;
+        }
+    if (!n->keep)
+        kfree(n);
 }
 
 static const struct window_ops note_ops = {note_paint, note_event, NULL, note_destroy};
 
-static void note_below(struct window *w, void *ctx)
+static bool note_column(struct rect s, struct rect f)
 {
-    int *y = ctx;
-    if (w->ops == &note_ops)
-        *y = MAX(*y, w->frame.y + w->frame.h + 10);
+    return f.x + f.w > s.x + s.w - NOTE_W - 12 && f.x < s.x + s.w && f.y < s.y + s.h / 2;
+}
+
+struct notes_top {
+    struct rect screen;
+    int y;
+};
+
+static void corner_card(struct window *w, void *ctx)
+{
+    struct notes_top *t = ctx;
+    if ((w->flags & WIN_CORNER) && !(w->flags & WIN_HIDDEN) && note_column(t->screen, w->frame))
+        t->y = MAX(t->y, w->frame.y + w->frame.h + NOTE_GAP);
+}
+
+/* The first line of the column: under the menu bar (or the status pill) and the cards of the corner. */
+static int notes_top(struct rect s)
+{
+    struct notes_top t = {s, status_bottom() + NOTE_GAP};
+    wm_foreach(corner_card, &t);
+    return t.y;
+}
+
+static bool note_show(struct note *n, int y)
+{
+    struct rect s = wm_screen_rect(0);
+    struct window *w = wm_popup(s.x + s.w - NOTE_W - 12, y, NOTE_W, NOTE_H, &note_ops, n, NULL);
+    if (!w)
+        return false;
+    n->keep = false;
+    n->until = hal_ticks_ms() + NOTE_SHOW_MS;
+    w->radius = 18;
+    w->flags |= WIN_PASSIVE;
+    wm_set_timer(w, 250);
+    notes_shown[notes_shown_n++] = w;
+    return true;
+}
+
+/* Puts the banners where they belong: `now` moves them at once, otherwise a part of the way (a short slide, one
+   step per pass of the desktop loop). */
+static void notes_layout(bool now)
+{
+    if (!active)
+        return;
+    struct rect s = wm_screen_rect(0);
+    int y = notes_top(s), bottom = s.y + s.h - 12;
+    for (int i = 0; i < notes_shown_n; i++) {
+        struct window *w = notes_shown[i];
+        /* a card that came to the corner pushed the column down: a banner that no longer fits waits again (the
+           first one always stays) */
+        if (i > 0 && y + NOTE_H > bottom && notes_waiting_n < NOTES_WAITING) {
+            struct note *n = w->data;
+            n->keep = true;
+            memmove(notes_waiting + 1, notes_waiting, sizeof(notes_waiting[0]) * (size_t)notes_waiting_n);
+            notes_waiting[0] = n;
+            notes_waiting_n++;
+            wm_destroy(w); /* takes it off notes_shown */
+            i--;
+            continue;
+        }
+        int at = w->frame.y;
+        if (at != y) {
+            int d = y - at, step = now ? d : d / 3;
+            if (!step)
+                step = d > 0 ? 1 : -1;
+            wm_move(w, w->frame.x, at + step);
+        }
+        y += NOTE_H + NOTE_GAP;
+    }
+    while (notes_waiting_n && notes_shown_n < NOTES_SHOWN && (notes_shown_n == 0 || y + NOTE_H <= bottom)) {
+        struct note *n = notes_waiting[0];
+        memmove(notes_waiting, notes_waiting + 1, sizeof(notes_waiting[0]) * (size_t)(notes_waiting_n - 1));
+        notes_waiting_n--;
+        if (!note_show(n, y)) {
+            kfree(n);
+            continue;
+        }
+        y += NOTE_H + NOTE_GAP;
+    }
 }
 
 void gui_notify(const char *title, const char *text)
@@ -1836,28 +1934,53 @@ void gui_notify(const char *title, const char *text)
         return;
     if (gui_narrator_on && gui_narrator_hooks)
         gui_narrator_hooks->notify(title, text);
+    /* the same news again only keeps its banner longer */
+    for (int i = 0; i < notes_shown_n; i++) {
+        struct note *o = notes_shown[i]->data;
+        if (!strcmp(o->title, title) && !strncmp(o->text, text, sizeof(o->text) - 1)) {
+            o->until = hal_ticks_ms() + NOTE_SHOW_MS;
+            return;
+        }
+    }
+    for (int i = 0; i < notes_waiting_n; i++)
+        if (!strcmp(notes_waiting[i]->title, title) && !strncmp(notes_waiting[i]->text, text, sizeof(notes_waiting[i]->text) - 1))
+            return;
     struct note *n = kzalloc(sizeof(*n));
     if (!n)
         return;
     str_copy(n->title, title, sizeof(n->title));
     str_copy(n->text, text, sizeof(n->text));
     n->icon = notify_icon_for(title);
-    n->until = hal_ticks_ms() + 6000;
-    struct rect s = wm_screen_rect(0);
-    int y = s.y + menubar_height() + 10;
-    wm_foreach(note_below, &y);
-    struct window *w = wm_popup(s.x + s.w - NOTE_W - 12, y, NOTE_W, NOTE_H, &note_ops, n, NULL);
-    if (!w) {
-        kfree(n);
-        return;
+    /* a full queue drops its oldest: it is in Notification Center all the same */
+    if (notes_waiting_n == NOTES_WAITING) {
+        kfree(notes_waiting[0]);
+        memmove(notes_waiting, notes_waiting + 1, sizeof(notes_waiting[0]) * (NOTES_WAITING - 1));
+        notes_waiting_n--;
     }
-    w->radius = 18;
-    w->flags |= WIN_PASSIVE;
-    wm_set_timer(w, 500);
+    notes_waiting[notes_waiting_n++] = n;
+    notes_layout(true);
+}
+
+/* A card came to the top right corner or left it. */
+void notify_relayout(void)
+{
+    notes_layout(true);
 }
 
 void notify_tick(void)
 {
+    notes_layout(false);
+}
+
+/* For `notify -list`: where the banners stand, top to bottom. */
+static void notes_report(struct shell *sh)
+{
+    for (int i = 0; i < notes_shown_n; i++) {
+        struct note *n = notes_shown[i]->data;
+        struct rect f = notes_shown[i]->frame;
+        sh_printf(sh, "banner %d: y=%d h=%d %s\n", i + 1, f.y, f.h, n->title);
+    }
+    sh_printf(sh, "banners: %d shown, %d waiting\n", notes_shown_n, notes_waiting_n);
 }
 
 static bool desktop_shown;
@@ -2618,6 +2741,7 @@ static void pump_turn(void *arg)
     }
     terminal_flush();
     screenshot_tick();
+    notify_tick();
     menubar_sticky_tick();
     hotcorner_tick();
     static uint64_t last_frame;
@@ -3711,12 +3835,16 @@ COMMAND(appbench, NULL, "dev", "appbench [app...]", "time how long built-in apps
     return 0;
 }
 
-COMMAND(notify, NULL, "system", "notify <title> [text]", "show a desktop notification")
+COMMAND(notify, NULL, "system", "notify <title> [text] | notify -list", "show a desktop notification (-list: where the banners are)")
 {
     if (argc < 2)
-        return sh_error(sh, "notify", "usage: notify <title> [text]");
+        return sh_error(sh, "notify", "usage: notify <title> [text] | notify -list");
     if (!active)
         return sh_error(sh, "notify", "the desktop is not running");
+    if (!strcmp(argv[1], "-list")) {
+        notes_report(sh);
+        return 0;
+    }
     gui_notify(argv[1], argc > 2 ? argv[2] : "");
     return 0;
 }

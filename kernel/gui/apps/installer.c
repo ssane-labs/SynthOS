@@ -796,7 +796,7 @@ static void put_away(void)
         if (!pill_win)
             return;
         pill_win->flags &= ~WIN_POPUP;
-        pill_win->flags |= WIN_OVERLAY;
+        pill_win->flags |= WIN_OVERLAY | WIN_CORNER;
         pill_win->radius = PILL_H / 2;
     }
     wm_show(pill_win);

@@ -225,7 +225,8 @@ void wallpaper_fetch_run(void)
     card = wm_popup(s.x + s.w - 300, status_bottom() + 10, 288, 64, &card_ops, NULL, NULL);
     if (card) {
         card->radius = 20;
-        card->flags |= WIN_PASSIVE;
+        card->flags |= WIN_PASSIVE | WIN_CORNER;
+        notify_relayout();
     }
     card_drawn = 0;
     card_progress(NULL, "", 0, 0);
@@ -233,6 +234,7 @@ void wallpaper_fetch_run(void)
     if (card && wm_window_alive(card))
         wm_destroy(card);
     card = NULL;
+    notify_relayout();
     if (err) {
         gui_notify("No wallpaper", fetch_error(err));
         return;

@@ -391,6 +391,7 @@ enum window_flags {
     WIN_TILED = 1u << 19,
     WIN_OWNCONTROLS = 1u << 20,
     WIN_DESKTOP = 1u << 21, /* the desktop itself (the infinite board): under every window, on every space */
+    WIN_CORNER = 1u << 22,  /* a card in the top right corner: notification banners stand under it */
 };
 
 #define MENU_HEADER (-2)
