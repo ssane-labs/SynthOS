@@ -1145,6 +1145,8 @@ spawn64
 spawn64 held=ping child=7010 map=pong dll32=0/193 overlapped=1 3 678
 sock6
 sock6 ok=1 family=23 len=28 port=1 recv=hi6 peer=::1 afd=AFD
+sock6 | grep acceptex
+sock6 acceptex pending=1 completed=1 data=ping named=1 back=pong owner=1
 cat '/mnt/hdb/Long Name Note.txt'
 hello from fat
 mkdir '/mnt/hdb/My Folder'; echo saved > '/mnt/hdb/My Folder/Mixed Case.txt'; cat '/mnt/hdb/my folder/mixed case.txt'
@@ -1626,6 +1628,14 @@ if [ "$KERNEL64" = 1 ]; then
     sed -i -e 's/^Paging  PAE$/Paging  4-level/' -e 's/ afd=AFD$/ afd=1/' "$work/cases"
     # NVIDIA cards: none in QEMU; a video BIOS laid out like a GTX 1660 Ti's from a file (tests/nvrom.py)
     cat >> "$work/cases" <<'EOF'
+mf64 | grep attributes
+mf64 attributes u=7 q=1 d=2.5 guid=1 text=name blob=abcd missing=c00d36e6 copied=6 same=1
+mf64 | grep stream
+mf64 stream id=3 types=1 type=1 video=1
+mf64 | grep sample
+mf64 sample max=16 total=6 joined=onetwo untimed=c00d36c8 time=1234
+mf64 | grep released
+mf64 queue=c00d3e80 released=1
 gpu
 no NVIDIA graphics card
 gpu /mnt/hdb/gtx.rom | grep "video BIOS"
@@ -2417,12 +2427,12 @@ left-0-0
 EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|xinput64|monitor64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|mf64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|xinput64|monitor64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
         "$work/cases" | sed -e 's|^1  /tmp/auto.txt$|  /tmp/auto.txt|' > "$work/cases.native" &&
         mv "$work/cases.native" "$work/cases"
 elif [ "$NO_WIN64" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|xinput64|monitor64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|mf64|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|xinput64|monitor64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
         "$work/cases" > "$work/cases.native" && mv "$work/cases.native" "$work/cases"
 fi
 

@@ -66,6 +66,7 @@ struct net_socket_info {
     enum tcp_state state;
     uint32_t local_ip, remote_ip;
     uint16_t local_port, remote_port;
+    uint32_t owner; /* the Windows process that made it (GetExtendedTcpTable), 0 for the system's */
     K64(size_t queued_rx);
     K64(size_t queued_tx);
 };
@@ -124,6 +125,8 @@ int net_listen(int s, int backlog);
 int net_connect_start(int s, uint32_t ip, uint16_t port);
 int net_connect(int s, uint32_t ip, uint16_t port, int timeout_ms);
 int net_accept(int s, uint32_t *ip, uint16_t *port);
+/* moves the connection of socket from into the closed TCP socket to, and frees from */
+int net_move(int from, int to);
 long net_send(int s, const void *buf, size_t n);
 long net_recv(int s, void *buf, size_t n);
 long net_sendto(int s, const void *buf, size_t n, uint32_t ip, uint16_t port);
@@ -138,6 +141,7 @@ int net_local(int s, uint32_t *ip, uint16_t *port);
 int net_peer(int s, uint32_t *ip, uint16_t *port);
 int net_sockets(struct net_socket_info *out, int max);
 int net_set_broadcast(int s, bool on);
+void net_set_owner(int s, uint32_t pid);
 
 static inline uint16_t net_htons(uint16_t v)
 {

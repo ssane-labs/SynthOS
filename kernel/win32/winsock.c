@@ -75,6 +75,11 @@ struct pending {
     uint32_t *ov;
     struct sockaddr_in *from;
     int *fromlen;
+    /* AcceptEx: s listens, and the connection goes to the socket accept; its addresses follow len bytes of data in
+       buf, local_room and remote_room bytes for each */
+    UINT accept;
+    DWORD local_room, remote_room;
+    bool accepted;
 };
 
 struct sockaddr_in {
@@ -367,6 +372,7 @@ static UINT WINAPI socket(int family, int type, int protocol)
         fail(id);
         return INVALID_SOCKET;
     }
+    net_set_owner(id, w32_current_pid());
     socks[id] = (struct wsock){true, false, id, type, 0, 0, NULL, 0, NULL, 0, 0, family == AF_INET6};
     return handle_of(id);
 }
@@ -431,6 +437,7 @@ static UINT WINAPI accept(UINT s, struct sockaddr_in *addr, int *len)
             continue;
         }
         if (c >= 0) {
+            net_set_owner(c, w32_current_pid());
             socks[c] = (struct wsock){true, w->nonblocking, c, SOCK_STREAM, w->recv_timeout, w->send_timeout, NULL, 0, NULL, 0, 0,
                                       w->v6};
             sock_addr(w, addr, len, ip, port);
@@ -1168,7 +1175,7 @@ static int overlapped_recv(UINT s, struct wsock *w, char *buf, ULONG len, DWORD 
         return fail((int)n);
     for (int i = 0; i < MAX_PENDING; i++)
         if (!pending[i].used) {
-            pending[i] = (struct pending){true, s, buf, len, ov, from, fromlen};
+            pending[i] = (struct pending){.used = true, .s = s, .buf = buf, .len = len, .ov = ov, .from = from, .fromlen = fromlen};
             w32->net_watch = true;
             w32_ov_set(ov, STATUS_PENDING, 0);
             w32_set_error(WSA_IO_PENDING);
@@ -1178,6 +1185,50 @@ static int overlapped_recv(UINT s, struct wsock *w, char *buf, ULONG len, DWORD 
 }
 
 static void afd_poll_all(void);
+
+/* an address in the AcceptEx buffer: its length, then the sockaddr */
+static void put_address(const struct wsock *w, uint8_t *at, DWORD room, uint32_t ip, uint16_t port)
+{
+    uint8_t out[32];
+    int len = sizeof(out);
+    memset(out, 0, sizeof(out));
+    sock_addr(w, (struct sockaddr_in *)out, &len, ip, port);
+    if (room >= 4 + (DWORD)len) {
+        memcpy(at, &len, 4);
+        memcpy(at + 4, out, (size_t)len);
+    }
+}
+
+/* how many bytes came with the accepted connection, or E_AGAIN while there is none (or no data yet) */
+static long accept_now(struct pending *p)
+{
+    struct wsock *l = sock_of(p->s), *a = sock_of(p->accept);
+    if (!l || !a)
+        return E_BADF;
+    while (!p->accepted) {
+        uint32_t ip, lip = 0;
+        uint16_t port, lport = 0;
+        int c = net_accept(l->id, &ip, &port);
+        if (c < 0)
+            return c;
+        if (filtered(l, c, WFP_LAYER_ALE_AUTH_RECV_ACCEPT_V4, ip, port)) {
+            net_close(c);
+            continue;
+        }
+        int err = net_move(c, a->id);
+        if (err) {
+            net_close(c);
+            return err;
+        }
+        p->accepted = true;
+        net_set_owner(a->id, w32_current_pid());
+        a->v6 = l->v6;
+        net_local(a->id, &lip, &lport);
+        put_address(l, (uint8_t *)p->buf + p->len, p->local_room, lip, lport);
+        put_address(l, (uint8_t *)p->buf + p->len + p->local_room, p->remote_room, ip, port);
+    }
+    return p->len ? net_recv(a->id, p->buf, p->len) : 0;
+}
 
 void w32_winsock_poll(void)
 {
@@ -1189,7 +1240,7 @@ void w32_winsock_poll(void)
         if (!p->used)
             continue;
         struct wsock *w = sock_of(p->s);
-        long n = w ? recv_now(w, p->buf, p->len, p->from, p->fromlen) : E_BADF;
+        long n = p->accept ? accept_now(p) : w ? recv_now(w, p->buf, p->len, p->from, p->fromlen) : E_BADF;
         if (n == E_AGAIN)
             continue;
         p->used = false;
@@ -1498,14 +1549,22 @@ static BOOL WINAPI ext_unsupported4(uint32_t a, uint32_t b, uint32_t c, uint32_t
     return ext_unsupported8(a, b, c, d, 0, 0, 0, 0);
 }
 
+static BOOL WINAPI AcceptEx(uint32_t listener, uint32_t sock, void *buf, DWORD data, DWORD local, DWORD remote,
+                            DWORD *received, void *overlapped);
+static void WINAPI GetAcceptExSockaddrs(uint8_t *buf, DWORD data, DWORD local, DWORD remote, void **local_addr,
+                                        int *local_len, void **remote_addr, int *remote_len);
+
 static int WINAPI WSAIoctl(UINT s, DWORD code, const void *in, DWORD in_len, void *out, DWORD out_len, DWORD *bytes,
                            void *ov, void *cb)
 {
     UNUSED(ov);
     UNUSED(cb);
     if (code == 0xc8000006u && in && in_len >= 16 && out && out_len >= 4) {
-        static const uint8_t accept_ex[4] = {0xb5, 0x36, 0x7c, 0xb9}, connect_ex[4] = {0xb9, 0x07, 0xa2, 0x25};
-        void *fn = !memcmp(in, accept_ex, 4)    ? (void *)ext_unsupported8
+        /* the first four bytes of WSAID_ACCEPTEX, WSAID_GETACCEPTEXSOCKADDRS and WSAID_CONNECTEX */
+        static const uint8_t accept_ex[4] = {0xf1, 0x7d, 0x36, 0xb5}, sockaddrs[4] = {0xf2, 0x7d, 0x36, 0xb5},
+                             connect_ex[4] = {0xb9, 0x07, 0xa2, 0x25};
+        void *fn = !memcmp(in, accept_ex, 4)    ? (void *)AcceptEx
+                   : !memcmp(in, sockaddrs, 4)  ? (void *)GetAcceptExSockaddrs
                    : !memcmp(in, connect_ex, 4) ? (void *)ConnectEx
                                                 : (void *)ext_unsupported4;
         const uint8_t *g = in;
@@ -1970,21 +2029,42 @@ static BOOL WINAPI WSAGetOverlappedResult(uint32_t s, void *overlapped, DWORD *t
     return FALSE;
 }
 
-/* Overlapped accept and file sending are not there yet; programs fall back to accept() and send(). */
 static BOOL WINAPI AcceptEx(uint32_t listener, uint32_t sock, void *buf, DWORD data, DWORD local, DWORD remote,
                             DWORD *received, void *overlapped)
 {
-    UNUSED(listener);
-    UNUSED(sock);
-    UNUSED(buf);
-    UNUSED(data);
-    UNUSED(local);
-    UNUSED(remote);
-    UNUSED(received);
-    UNUSED(overlapped);
-    w32_set_error(WSAEOPNOTSUPP);
+    if (!sock_of(listener) || !sock_of(sock))
+        return FALSE;
+    if (!buf || !overlapped || listener == sock) {
+        w32_set_error(WSAEINVAL);
+        return FALSE;
+    }
+    struct pending now = {.used = true, .s = listener, .buf = buf, .len = data, .ov = overlapped, .accept = sock,
+                          .local_room = local, .remote_room = remote};
+    net_poll();
+    long n = accept_now(&now);
+    if (n >= 0) {
+        if (received)
+            *received = (DWORD)n;
+        complete(listener, overlapped, (DWORD)n, 0);
+        return TRUE;
+    }
+    if (n != E_AGAIN) {
+        fail((int)n);
+        return FALSE;
+    }
+    for (int i = 0; i < MAX_PENDING; i++)
+        if (!pending[i].used) {
+            pending[i] = now;
+            w32->net_watch = true;
+            w32_ov_set(overlapped, STATUS_PENDING, 0);
+            w32_set_error(WSA_IO_PENDING);
+            return FALSE;
+        }
+    fail(E_NOMEM);
     return FALSE;
 }
+
+/* sending a file in one call is not there yet; programs fall back to send() */
 
 static BOOL WINAPI TransmitFile(uint32_t sock, HANDLE file, DWORD bytes, DWORD per_send, void *overlapped,
                                 void *buffers, DWORD flags)

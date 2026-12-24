@@ -208,6 +208,19 @@ static uint64_t h_ext_fn(uint64_t *a, const uint64_t *f, void *t)
                                 U(P(a[6])), U(P(a[7]))));
 }
 
+/* GetAcceptExSockaddrs writes two pointers into the caller's buffer: eight bytes each here */
+static uint64_t h_ext_sockaddrs(uint64_t *a, const uint64_t *f, void *t)
+{
+    uint32_t at[2] = {0, 0};
+    T32(t, U(P(a[0])), (uint32_t)a[1], (uint32_t)a[2], (uint32_t)a[3], U(&at[0]), U(P(a[5])), U(&at[1]), U(P(a[7])));
+    for (int i = 0; i < 2; i++) {
+        uint64_t p = at[i] ? w64_high_back(at[i]) : 0;
+        if (a[4 + 2 * i])
+            memcpy(P(a[4 + 2 * i]), &p, 8);
+    }
+    return 0;
+}
+
 static uint64_t h_wsa_ioctl(uint64_t *a, const uint64_t *f, void *t)
 {
     bool ext = (uint32_t)a[1] == 0xc8000006u && a[4] && (uint32_t)a[5] >= 8;
@@ -215,7 +228,8 @@ static uint64_t h_wsa_ioctl(uint64_t *a, const uint64_t *f, void *t)
     uint32_t r = (uint32_t)T32(t, U(P(a[0])), (uint32_t)a[1], U(P(a[2])), (uint32_t)a[3], ext ? U(&fn) : U(P(a[4])),
                                ext ? 4 : (uint32_t)a[5], U(P(a[6])), U(P(a[7])), U(P(a[8])));
     if (ext && !r) {
-        uint64_t stub = fn ? U(w64_target_stub(h_ext_fn, (void *)(uintptr_t)fn)) : 0;
+        bool sockaddrs = fn == U(w32_builtin_lookup("ws2_32.dll", "GetAcceptExSockaddrs"));
+        uint64_t stub = fn ? U(w64_target_stub(sockaddrs ? h_ext_sockaddrs : h_ext_fn, (void *)(uintptr_t)fn)) : 0;
         memcpy(P(a[4]), &stub, 8);
         if (a[6])
             put32(P(a[6]), 8);

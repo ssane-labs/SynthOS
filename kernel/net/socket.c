@@ -59,6 +59,13 @@ int net_socket(enum net_type type)
     return E_MFILE;
 }
 
+void net_set_owner(int id, uint32_t pid)
+{
+    struct sock *s = id >= 0 && id < NET_MAX_SOCKETS && net_socks[id].used ? &net_socks[id] : NULL;
+    if (s)
+        s->owner = pid;
+}
+
 int net_bind(int id, uint32_t ip, uint16_t port)
 {
     struct sock *s = get(id);
@@ -302,7 +309,7 @@ int net_sockets(struct net_socket_info *out, int max)
         if (!s->used)
             continue;
         out[n++] = (struct net_socket_info){i,       s->type,  s->state,  s->lip,   s->rip,
-                                            s->lport, s->rport, s->rx_len + (size_t)s->queue_count, s->tx_len};
+                                            s->lport, s->rport, s->owner, s->rx_len + (size_t)s->queue_count, s->tx_len};
     }
     return n;
 }
