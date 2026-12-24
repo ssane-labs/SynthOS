@@ -924,7 +924,9 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
 - [x] Программы открывают `\\.\Имя` (CreateFile) и говорят с драйвером через DeviceIoControl (METHOD_BUFFERED,
   IN/OUT_DIRECT с MDL, NEITHER), ReadFile/WriteFile; в Win64 — и NtDeviceIoControlFile. Тест: `kdrv64` +
   `synthtst.sys`.
-- [ ] Не поддерживаются и отклоняются с понятным сообщением: драйверы WDF/KMDF (`WDFLDR.SYS`), видеодрайверы WDDM
+- [x] KMDF (64 бита): то, что дают драйверу WDFLDR.SYS и Wdf01000.sys (`kernel/ntk/wdf.inc`). Тест: `kmdf64` +
+  `synthkmdf.sys`.
+- [ ] Не поддерживаются и отклоняются с понятным сообщением: видеодрайверы WDDM
   (`dxgkrnl`, `VIDEOPRT`) — то есть официальные драйверы видеокарт NVIDIA/AMD/Intel работать не будут; им нужен
   весь графический стек Windows.
 - [x] Таймеры Ke с DPC (срабатывают из ожиданий ядра), NtLoadDriver/NtUnloadDriver.
@@ -947,7 +949,7 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
   BUS_INTERFACE_STANDARD у PCI‑PDO (IRP_MN_QUERY_INTERFACE: GetDmaAdapter, Get/SetBusData), списки страниц MDL
   (MmGetMdlPfnArray) для direct I/O, физические адреса страниц программы выше 4 ГиБ (`vmm_phys_any`), Bus Master
   при запуске устройства. Тест: `kpnp64` — edu копирует данные по DMA в буфер программы.
-- [ ] 32‑битные драйверы, KMDF (Wdf01000.sys).
+- [ ] 32‑битные драйверы (WDM и KMDF).
 
 ## 53. Совместимость программ Windows (продолжение)
 
