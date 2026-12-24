@@ -309,8 +309,7 @@ static BOOL WINAPI GetFileInformationByHandleEx(HANDLE h, int cls, uint8_t *buf,
 static DWORD WINAPI GetActiveProcessorCount(DWORD group_arg)
 {
     WORD group = (WORD)group_arg;
-    UNUSED(group);
-    return 1;
+    return group == 0 || group == 0xffff ? w32_cpus() : 0;
 }
 
 static BOOL WINAPI GetProcessTimes(HANDLE h, uint8_t *created, uint8_t *exited, uint8_t *kernel, uint8_t *user)

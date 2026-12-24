@@ -64,7 +64,12 @@ void w32_gate_init(void)
         return;
     size_t n = (size_t)(__stop_w32sigs - __start_w32sigs);
     sigs = kmalloc(sizeof(*sigs) * (n ? n : 1));
+#ifdef __x86_64__
+    extern uint8_t w32_stub_area[], w32_stub_area_end[];
+    stubs = n * STUB <= (size_t)(w32_stub_area_end - w32_stub_area) ? w32_stub_area : NULL;
+#else
     stubs = kmalloc_pages(ALIGN_UP(n * STUB, 4096u));
+#endif
     if (!sigs || !stubs)
         panic("win32: no memory for the call gate");
     for (size_t i = 0; i < n; i++)
@@ -101,7 +106,8 @@ void w32_gate_init(void)
         {"kernel32.dll", "GetLastError"}, {"kernel32.dll", "SetLastError"},  {"kernel32.dll", "GetCurrentThreadId"},
         {"kernel32.dll", "TlsGetValue"},  {"kernel32.dll", "TlsSetValue"},   {"kernel32.dll", "EnterCriticalSection"},
         {"kernel32.dll", "LeaveCriticalSection"}, {"msvcrt.dll", "memmove"}, {"msvcrt.dll", "memset"},
-        {"msvcrt.dll", "strlen"}, {"msvcrt.dll", "strcmp"}, {"msvcrt.dll", "memcpy"}};
+        {"msvcrt.dll", "strlen"}, {"msvcrt.dll", "strcmp"}, {"msvcrt.dll", "memcpy"},
+        {"kernel32.dll", "TryEnterCriticalSection"}};
     extern uint32_t w32_fast_index[];
     extern const uint32_t w32_fast_code[];
     for (size_t k = 0; k < ARRAY_SIZE(fast); k++) {
@@ -156,7 +162,8 @@ void *w32_guest_addr(const void *fn)
 {
     size_t i;
     /* program code, 32-bit stubs and data stay as they are */
-    if (!fn || w32_native_code(fn) || (const char *)fn < __text_start || (const char *)fn >= __start_text32)
+    if (!fn || w32_native_code(fn) || (const char *)fn < __text_start || (const char *)fn >= __start_text32 ||
+        (stubs && (const uint8_t *)fn >= stubs && (const uint8_t *)fn < stubs + sig_count * STUB))
         return (void *)fn;
     if (!sigs)
         w32_gate_init();

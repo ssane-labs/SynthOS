@@ -93,11 +93,14 @@ crt_eh_prolog:
     ret
 
 ; The most frequent tiny functions run here in the program's own mode, without the two mode switches of the gate.
+; They are in .aptext, so a thread on another processor stays there through them (arch/x86/64/apthread.c).
 ; Each falls back to the gate (its index in w32_fast_index, set by w32_gate_init) when API tracing is on or the case
 ; needs the kernel.
 extern w32_trace
 extern w32_precise_waits
 extern w32_word_waiters
+
+section .aptext exec progbits alloc nowrite align=16
 
 %macro SLOW 1
     push dword [w32_fast_index + %1 * 4]
@@ -194,6 +197,27 @@ fast_leave_cs:
     ret 4
 .slow:
     SLOW 6
+
+fast_try_enter_cs:
+    cmp byte [w32_trace], 0
+    jne .slow
+    mov ecx, [esp + 4]
+    mov edx, [fs:0x24]
+    cmp [ecx + 12], edx
+    je .mine
+    xor eax, eax
+    lock cmpxchg [ecx + 12], edx
+    jne .held
+.mine:
+    inc dword [ecx + 8]
+    lock inc dword [ecx + 4]
+    mov eax, 1
+    ret 4
+.held:
+    xor eax, eax
+    ret 4
+.slow:
+    SLOW 12
 
 ; msvcrt (cdecl): the caller pops the arguments
 fast_memmove:
@@ -295,12 +319,12 @@ global w32_fast_code
 w32_fast_code:
     dd fast_get_last_error, fast_set_last_error, fast_thread_id, fast_tls_get, fast_tls_set, fast_enter_cs
     dd fast_leave_cs, fast_memmove, fast_memset, fast_strlen, fast_strcmp
-    dd fast_memmove
+    dd fast_memmove, fast_try_enter_cs
 
 section .data
 global w32_fast_index
 w32_fast_index:
-    times 12 dd 0
+    times 13 dd 0
 
 section .text
 

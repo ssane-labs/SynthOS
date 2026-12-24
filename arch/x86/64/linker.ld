@@ -17,6 +17,12 @@ SECTIONS
 
     .text : AT(ADDR(.text) - KOFF) {
         __text_start = .;
+        /* what a processor running a program may execute of the kernel (arch/x86/64/apthread.c): pages of its own */
+        . = ALIGN(4096);
+        __aptext_start = .;
+        *(.aptext)
+        . = ALIGN(4096);
+        __aptext_end = .;
         __apps_text_start = .;
         *gui/apps/*.o(.text .text.*)
         *(.text.apps)
@@ -90,6 +96,7 @@ SECTIONS
     }
 
     kernel_end = .;
+    ASSERT((__aptext_start >> 21) == ((__aptext_end - 1) >> 21), ".aptext must lie within one 2 MiB page")
     kernel_sectors = (image_end - KOFF - KERNEL_PHYS + 511) / 512;
     ASSERT(kernel_end < KOFF + 0x8000000, "the 64-bit kernel must fit its 128 MiB window")
 

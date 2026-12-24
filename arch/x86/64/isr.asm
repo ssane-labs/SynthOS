@@ -30,6 +30,7 @@ isr%1:
 %assign i i + 1
 %endrep
 
+global isr_common
 isr_common:
     push rax
     push rbx

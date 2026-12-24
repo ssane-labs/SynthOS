@@ -81,28 +81,47 @@ static DWORD WINAPI NtQueryInformationProcess(HANDLE process, int cls, void *inf
     return STATUS_INVALID_INFO_CLASS;
 }
 
-/* one processor: core, package, NUMA node and its caches (L1 data/instruction, L2, L3) */
-static const struct {
+/* Processors: one package and NUMA node with a shared L3 cache; each processor a core with its own L1 data and
+   instruction caches and L2 */
+struct cpu_record {
     uint32_t relation;
     uint8_t level, assoc;
     uint16_t line;
     uint32_t size, type;
-} cpu_layout[] = {
-    {0, 1, 0, 0, 0, 0},          {3, 0, 0, 0, 0, 0},           {1, 0, 0, 0, 0, 0},
-    {2, 1, 8, 64, 32768, 2},     {2, 1, 8, 64, 32768, 1},      {2, 2, 8, 64, 262144, 0},
-    {2, 3, 16, 64, 8388608, 0},
+    uint64_t mask;
 };
+
+static const struct cpu_record per_core[] = {
+    {0, 1, 0, 0, 0, 0, 0}, {2, 1, 8, 64, 32768, 2, 0}, {2, 1, 8, 64, 32768, 1, 0}, {2, 2, 8, 64, 262144, 0, 0},
+};
+static const struct cpu_record shared[] = {
+    {3, 0, 0, 0, 0, 0, 0}, {1, 0, 0, 0, 0, 0, 0}, {2, 3, 16, 64, 8388608, 0, 0},
+};
+
+static int cpu_records(void)
+{
+    return (int)(w32_cpus() * ARRAY_SIZE(per_core) + ARRAY_SIZE(shared));
+}
+
+static struct cpu_record cpu_record_at(int i)
+{
+    int cores = (int)(w32_cpus() * ARRAY_SIZE(per_core));
+    struct cpu_record r = i < cores ? per_core[i % (int)ARRAY_SIZE(per_core)] : shared[i - cores];
+    r.mask = i < cores ? 1ull << (i / (int)ARRAY_SIZE(per_core)) : w32_cpu_mask();
+    return r;
+}
 
 static int cpu_record(int i, uint32_t *relation, uint32_t *u)
 {
-    if (i < 0 || i >= (int)ARRAY_SIZE(cpu_layout))
+    if (i < 0 || i >= cpu_records())
         return 0;
-    *relation = cpu_layout[i].relation;
+    struct cpu_record c = cpu_record_at(i);
+    *relation = c.relation;
     memset(u, 0, 16);
-    if (cpu_layout[i].relation == 2) {
-        u[0] = cpu_layout[i].level | (uint32_t)cpu_layout[i].assoc << 8 | (uint32_t)cpu_layout[i].line << 16;
-        u[1] = cpu_layout[i].size;
-        u[2] = cpu_layout[i].type;
+    if (c.relation == 2) {
+        u[0] = c.level | (uint32_t)c.assoc << 8 | (uint32_t)c.line << 16;
+        u[1] = c.size;
+        u[2] = c.type;
     }
     return 1;
 }
@@ -113,15 +132,15 @@ static BOOL WINAPI GetLogicalProcessorInformation(uint32_t *buf, DWORD *len)
         w32_set_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    DWORD need = ARRAY_SIZE(cpu_layout) * 24;
+    DWORD need = (DWORD)cpu_records() * 24;
     if (!buf || *len < need) {
         *len = need;
         w32_set_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    for (int i = 0; i < (int)ARRAY_SIZE(cpu_layout); i++) {
+    for (int i = 0; i < cpu_records(); i++) {
         uint32_t *e = buf + i * 6;
-        e[0] = 1;
+        e[0] = (uint32_t)cpu_record_at(i).mask;
         cpu_record(i, &e[1], e + 2);
     }
     *len = need;
@@ -130,7 +149,7 @@ static BOOL WINAPI GetLogicalProcessorInformation(uint32_t *buf, DWORD *len)
 
 /* GetLogicalProcessorInformationEx: the same records as variable-size entries, plus the processor group; the
    affinity masks are pointer-sized, so the sizes follow the calling program */
-static uint32_t cpu_record_ex(uint32_t relation, uint8_t *e, bool pe64)
+static uint32_t cpu_record_ex(uint32_t relation, uint64_t affinity, uint8_t *e, bool pe64)
 {
     uint32_t mask = pe64 ? 16 : 12, size;
     switch (relation) {
@@ -151,13 +170,13 @@ static uint32_t cpu_record_ex(uint32_t relation, uint8_t *e, bool pe64)
     memcpy(e + 4, &size, 4);
     uint8_t *u = e + 8;
     if (relation == 4) {
-        u[0] = u[2] = 1; /* one group of one processor */
-        u[24] = u[25] = 1;
-        u[24 + 40] = 1;
+        u[0] = u[2] = 1; /* one group of all the processors */
+        u[24] = u[25] = (uint8_t)w32_cpus();
+        memcpy(u + 24 + 40, &affinity, pe64 ? 8 : 4);
     } else {
         uint32_t at = relation == 2 ? 30 : 22;
         u[at] = 1;
-        u[at + 2] = 1;
+        memcpy(u + at + 2, &affinity, pe64 ? 8 : 4);
     }
     return size;
 }
@@ -172,18 +191,20 @@ static BOOL WINAPI GetLogicalProcessorInformationEx(DWORD relation, uint8_t *buf
     DWORD need = 0;
     for (int pass = 0; pass < 2; pass++) {
         DWORD at = 0;
-        for (int i = 0; i <= (int)ARRAY_SIZE(cpu_layout); i++) {
-            uint32_t rel = i < (int)ARRAY_SIZE(cpu_layout) ? cpu_layout[i].relation : 4;
-            if (relation != 0xffff && relation != rel)
+        for (int i = 0; i <= cpu_records(); i++) {
+            struct cpu_record c = {4, 0, 0, 0, 0, 0, w32_cpu_mask()}; /* the last: the processor group */
+            if (i < cpu_records())
+                c = cpu_record_at(i);
+            if (relation != 0xffff && relation != c.relation)
                 continue;
             uint8_t *e = pass ? buf + at : NULL;
-            at += cpu_record_ex(rel, e, pe64);
-            if (e && rel == 2) {
-                e[8] = cpu_layout[i].level;
-                e[9] = cpu_layout[i].assoc;
-                memcpy(e + 10, &cpu_layout[i].line, 2);
-                memcpy(e + 12, &cpu_layout[i].size, 4);
-                memcpy(e + 16, &cpu_layout[i].type, 4);
+            at += cpu_record_ex(c.relation, c.mask, e, pe64);
+            if (e && c.relation == 2) {
+                e[8] = c.level;
+                e[9] = c.assoc;
+                memcpy(e + 10, &c.line, 2);
+                memcpy(e + 12, &c.size, 4);
+                memcpy(e + 16, &c.type, 4);
             }
         }
         need = at;

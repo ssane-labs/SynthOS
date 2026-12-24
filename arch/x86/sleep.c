@@ -202,6 +202,9 @@ int hal_suspend(void)
     struct rtc_time before, after;
     hal_rtc(&before);
     klog("sleep: S3, waking vector %05x", page);
+#ifdef __x86_64__
+    arch_ap_recall_all(); /* programs' threads on the other processors, which lose their state */
+#endif
     uint32_t flags = hal_irq_save();
     pic_save();
     msr_save();

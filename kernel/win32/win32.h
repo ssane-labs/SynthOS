@@ -220,7 +220,7 @@ struct w32_child {
 };
 
 /* What a blocked thread waits for, so the scheduler can tell without switching to it whether it can go on. */
-enum { W32_WAIT_ANY, W32_WAIT_TIME, W32_WAIT_OBJECTS, W32_WAIT_WORD, W32_WAIT_PROCESS };
+enum { W32_WAIT_ANY, W32_WAIT_TIME, W32_WAIT_OBJECTS, W32_WAIT_WORD, W32_WAIT_PROCESS, W32_WAIT_CPU };
 
 struct w32_object;
 
@@ -262,6 +262,15 @@ struct w32_thread {
     uint8_t fpu_area[ARCH_FPU_AREA + 64];
     struct w32_process *proc;
     bool boot;
+#ifdef __x86_64__
+    /* while its code runs on another processor: the saved registers (arch_ap_new), the stack the scheduler's side
+       waits on, when it left, and the back-off of one that keeps coming straight back */
+    uint32_t cpu_ctx;
+    uint8_t *cpu_park;
+    uint64_t cpu_since, cpu_hold;
+    uint8_t cpu_quick;
+    bool cpu_recalled; /* coming back for another's turn, not for itself */
+#endif
     struct w32_fiber *fiber;
     uint8_t com_apartment;
     int8_t priority; /* SetThreadPriority; THREAD_PRIORITY_HIGHEST and up wake at once (w32_urgent_turn) */
@@ -354,6 +363,7 @@ struct w32_process {
     struct w32_thread *threads;
     struct w32_thread *current;
     int live_threads;
+    struct w32_thread *turn_after; /* the busy thread that last gave way: the next turn goes to the one after it */
     uint32_t next_tid;
     struct w32_tls_module tls_mods[W32_TLS_MODULES];
     int tls_mod_count;
@@ -754,7 +764,7 @@ void w64_setup_tls(struct w32_image *img);
 void w64_tls_callbacks(uint32_t reason);
 void w64_tls_register(struct w32_image *img);
 void w64_tls_attach(uint32_t base);
-uint8_t *w64_make_teb(uint32_t stack, uint32_t size, uint32_t tid);
+uint8_t *w64_make_teb(uint32_t stack, uint32_t size, uint32_t tid, uint32_t teb32);
 uint32_t w64_run_main(uint32_t entry);
 void w64_cleanup(void);
 struct w32_image *w32_load(const char *name, const char *search_dir, int *error);
@@ -772,7 +782,18 @@ void w32_threads_end(void);
 void w32_block(void);
 void w32_yield(void);
 void w32_desktop_turn(void);
+/* the processors a program sees (config w32smp), and their affinity mask */
+uint32_t w32_cpus(void);
+uint64_t w32_cpu_mask(void);
 void w32_preempt(void);
+#ifdef __x86_64__
+/* program threads on the other processors (thread.c) */
+bool w32_smp_on(void); /* config w32smp, and processors to use */
+bool w32_cpu_offload(void);
+void w32_cpu_rotate(void);
+void w32_cpu_back(void);
+void w32_cpu_recall_process(struct w32_process *p);
+#endif
 void w32_input_boost(void);
 uint32_t w32_thread_id(void);
 DWORD w32_kdev_error(int status);

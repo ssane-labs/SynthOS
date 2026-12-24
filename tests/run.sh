@@ -2505,6 +2505,36 @@ if [ -n "$foreign" ] && grep -q inside "$work/spare.img"; then
     echo "  FAIL  plain text on the encrypted drive"
 fi
 
+# program threads on several processors (arch/x86/64/apthread.c): a boot of its own, with four of them
+if [ "$KERNEL64" = 1 ] && [ "$NO_WIN32" != 1 ]; then
+    programs="smp32"
+    [ "$NO_WIN64" != 1 ] && programs="smp64 smp32"
+    cp "$image" "$work/smp.img"
+    { for p in $programs; do printf '%s\n%s crash\n' "$p" "$p"; done; printf 'config w32smp off\nsmp32\nshutdown\n'; } |
+        timeout 300 "$qemu" -drive format=raw,file="$work/smp.img" -m 256 -smp 4 -display none -serial stdio \
+            > "$work/smp.out" 2>&1
+    {
+        for p in $programs; do
+            printf '%s\n' "$p processors=4 used=" "$p ran on several processors" "$p computed right" \
+                "$p shared locked=1800 atomic=5400 memory=right" "$p locked=8000 tls, ids and last errors right" \
+                "$p crowd of 24 ran=24" "$p thread stopped=1 resumed=1 ended=1 code=5" "$p leaving" \
+                "$p.exe: crashed: access violation"
+        done
+        echo "smp32 processors=1 used=1"
+    } > "$work/smp.expect"
+    missing=0
+    while IFS= read -r expected; do
+        if grep -qF -- "$expected" "$work/smp.out"; then
+            pass=$((pass + 1))
+        else
+            fail=$((fail + 1))
+            missing=1
+            printf '  FAIL  with 4 processors\n        expected: %s\n' "$expected"
+        fi
+    done < "$work/smp.expect"
+    [ "$missing" = 1 ] && cat "$work/smp.out"
+fi
+
 if [ "$fail" -ne 0 ]; then
     echo "--- output ---"
     cat "$work/output"

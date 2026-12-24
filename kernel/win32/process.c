@@ -491,6 +491,9 @@ void w32_exit(uint32_t code)
         w32_trace_dump();
     w32->exiting = true;
     w32->exit_code = code;
+#ifdef __x86_64__
+    w32_cpu_recall_process(w32); /* a process that ends stops its other threads at once */
+#endif
     if (w32->jump.active)
         arch_w32_abort(&w32->jump, code);
     panic("win32: exit outside of program context");
@@ -588,6 +591,12 @@ static void on_tick(uint32_t eip)
        code is never in the middle of something); the thread waiting for them runs next. */
     uint32_t seen = net_activity();
     net_poll();
+#ifdef __x86_64__
+    if (ticks % 10 == 0)
+        w32_cpu_rotate();
+    if (w32_cpu_offload())
+        return; /* the current thread's code goes on on another processor */
+#endif
     if (ticks % 10 == 0 || net_activity() != seen)
         w32_preempt();
     else if (ticks % 2 == 0 && hal_input_pending())
@@ -595,6 +604,14 @@ static void on_tick(uint32_t eip)
     else
         w32_urgent_turn();
 }
+
+#ifdef __x86_64__
+static void on_cpu_back(uint32_t eip)
+{
+    if (w32 && w32->jump.active && eip >= VMM_USER_START && eip < VMM_USER_END)
+        w32_cpu_back();
+}
+#endif
 
 static bool needs_quotes(const char *s)
 {
@@ -758,7 +775,7 @@ static void build_environment(struct exec_ctx *ctx)
               "HOMEDRIVE=C:\n"
               "HOMEPATH=\\Users\\%s\n"
               "LOCALAPPDATA=C:\\Users\\%s\\AppData\\Local\n"
-              "NUMBER_OF_PROCESSORS=1\n"
+              "NUMBER_OF_PROCESSORS=%u\n"
               "OS=Windows_NT\n"
               "PATH=C:\\Windows\\System32;C:\\Windows;C:\\Program Files\n"
               "PATHEXT=.COM;.EXE;.BAT;.CMD\n"
@@ -776,7 +793,7 @@ static void build_environment(struct exec_ctx *ctx)
               "USERPROFILE=C:\\Users\\%s\n"
               "windir=C:\\Windows\n"
               "SYNTHOS=%s\n%s%s",
-              user, host, user, user, user, user, SYNTH_VERSION,
+              user, host, user, user, (unsigned)w32_cpus(), user, user, SYNTH_VERSION,
               w32_wow64() ? "PROCESSOR_ARCHITEW6432=AMD64\nProgramFiles(x86)=C:\\Program Files (x86)\n"
                             "ProgramW6432=C:\\Program Files\n"
                           : "",
@@ -902,7 +919,7 @@ static bool build_teb_peb(void)
     put32(w32->peb, 0x0c, (uint32_t)ldr);
     put32(w32->peb, 0x10, (uint32_t)params);
     put32(w32->peb, 0x18, (uint32_t)&w32->heap);
-    put32(w32->peb, 0x64, 1);
+    put32(w32->peb, 0x64, w32_cpus());
     put32(w32->peb, 0x88, 1);
     put32(w32->peb, 0x8c, 16);
     put32(w32->peb, 0x90, (uint32_t)heaps);
@@ -943,6 +960,9 @@ static bool file_is_pe64(const char *path)
 
 static void cleanup(void)
 {
+#ifdef __x86_64__
+    w32_cpu_recall_process(w32);
+#endif
     w32_winsock_cleanup();
     w32_inet_cleanup();
 #if CONFIG_GUI
@@ -1036,6 +1056,9 @@ static int run(struct exec_ctx *ctx)
 
     arch_set_fault_handler(on_fault);
     arch_set_tick_hook(on_tick);
+#ifdef __x86_64__
+    arch_set_ap_hook(on_cpu_back);
+#endif
     /* CREATE_SUSPENDED: the image is mapped, nothing of it has run until the parent resumes the thread */
     if (w32->start_suspended && w32->current) {
         w32->current->suspended++;
@@ -1054,7 +1077,13 @@ static int run(struct exec_ctx *ctx)
         if (!w32->exiting)
             w32->exit_code = code;
     }
+#ifdef __x86_64__
+    w32_cpu_recall_process(w32);
+#endif
     if (!w32->ring_next || w32->ring_next == w32) {
+#ifdef __x86_64__
+        arch_set_ap_hook(NULL);
+#endif
         arch_set_tick_hook(NULL);
         arch_set_fault_handler(NULL);
     }
@@ -1506,6 +1535,9 @@ static int run_nested(struct exec_ctx *ctx)
     memcpy(state, __start_w32state, state_size());
     uint16_t fpu_cw;
     __asm__ volatile("fnstcw %0" : "=m"(fpu_cw));
+#ifdef __x86_64__
+    w32_cpu_recall_process(parent);
+#endif
     parent->frozen = true;
     int rc = run_process(ctx);
     parent->frozen = false;
@@ -1518,6 +1550,9 @@ static int run_nested(struct exec_ctx *ctx)
         arch_w64_set_teb((uint32_t)parent->teb64);
     arch_set_fault_handler(on_fault);
     arch_set_tick_hook(on_tick);
+#ifdef __x86_64__
+    arch_set_ap_hook(on_cpu_back);
+#endif
     return rc;
 }
 
@@ -1990,6 +2025,34 @@ static const struct setting s_wow64 = {"w32wow64", "on|off",
                                        "32-bit Windows programs see 64-bit Windows (WOW64) when the processor has it",
                                        get_wow64, set_wow64};
 SETTING(s_wow64);
+
+#ifdef __x86_64__
+/* config w32smp on: a program's threads run on the other processors too (thread.c, arch/x86/64/apthread.c) */
+static bool smp_on = true;
+
+bool w32_smp_on(void)
+{
+    return smp_on && arch_ap_runners() > 0;
+}
+
+static void get_smp(char *buf, size_t cap)
+{
+    str_copy(buf, smp_on ? "on" : "off", cap);
+}
+
+static int set_smp(struct shell *sh, const char *value)
+{
+    UNUSED(sh);
+    if (strcmp(value, "on") && strcmp(value, "off"))
+        return E_INVAL;
+    smp_on = !strcmp(value, "on");
+    return 0;
+}
+
+static const struct setting s_smp = {"w32smp", "on|off", "Windows programs' threads run on all processors", get_smp,
+                                     set_smp};
+SETTING(s_smp);
+#endif
 
 bool w32_headless;
 

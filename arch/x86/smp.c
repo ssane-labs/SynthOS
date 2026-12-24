@@ -18,6 +18,7 @@
 #define REG_ICR_LO 0x300u
 #define REG_ICR_HI 0x310u
 #define ICR_INIT 0x00000500u
+#define ICR_NMI 0x00000400u
 #define ICR_STARTUP 0x00000600u
 #define ICR_ASSERT 0x00004000u
 #define ICR_PENDING 0x00001000u
@@ -69,8 +70,46 @@ static void send_ipi(uint32_t icr)
 
 static void apic_local_enable(void)
 {
-    apic_write(REG_SVR, 0x100u | 0xffu);
+    apic_write(REG_SVR, 0x100u | AP_SPURIOUS_VECTOR);
 }
+
+#ifdef __x86_64__
+uint32_t smp_apic_id(void)
+{
+    uint32_t id = apic_read(REG_ID);
+    return x2apic ? id : id >> 24;
+}
+
+/* a fixed interrupt or an NMI to one processor */
+static void send_to(uint32_t apic_id, uint32_t icr)
+{
+    uint32_t flags = cpu_irq_save();
+    if (x2apic) {
+        wrmsr(0x830u, (uint64_t)apic_id << 32 | icr);
+    } else {
+        apic_write(REG_ICR_HI, apic_id << 24);
+        apic_write(REG_ICR_LO, icr);
+        for (int i = 0; i < 100000 && (apic_read(REG_ICR_LO) & ICR_PENDING); i++)
+            __asm__ volatile("pause");
+    }
+    cpu_irq_restore(flags);
+}
+
+void smp_ipi(uint32_t apic_id, uint32_t vector)
+{
+    send_to(apic_id, ICR_ASSERT | vector);
+}
+
+void smp_nmi(uint32_t apic_id)
+{
+    send_to(apic_id, ICR_ASSERT | ICR_NMI);
+}
+
+void smp_eoi_local(void)
+{
+    apic_write(REG_EOI, 0);
+}
+#endif
 
 /* Work pool: the other processors take parts of pure jobs (pixel loops on memory every address space shares) that
    the boot processor hands out with hal_parallel. They sleep in hlt and a fixed IPI wakes them; the job is published
@@ -78,8 +117,6 @@ static void apic_local_enable(void)
    processor that wakes late can never take a part of a newer job by mistake (parts plus two misses per processor
    stay below 256). */
 
-#define WAKE_VECTOR 0xf0
-#define SPURIOUS_VECTOR 0xff
 #define JOB_NONE 0xffffffffu
 #define MAX_PARTS 96
 
@@ -157,6 +194,9 @@ void ap_entry(int index)
     if (cpu_info()->sse)
         __asm__ volatile("ldmxcsr %0" : : "m"(mxcsr));
     apic_local_enable();
+#ifdef __x86_64__
+    ap_thread_hello(index);
+#endif
     /* only the IPI may reach this processor: legacy interrupts (LINT0/1) and local sources stay with the first */
     for (uint32_t reg = 0x320u; reg <= 0x370u; reg += 0x10u)
         apic_write(reg, 0x10000u);
@@ -170,6 +210,12 @@ void ap_entry(int index)
     for (;;) {
         uint32_t g;
         for (int spin = 0; (g = __atomic_load_n(&job_gen, __ATOMIC_ACQUIRE)) == seen || g == JOB_NONE; spin++) {
+#ifdef __x86_64__
+            if (ap_thread_poll(index)) { /* ran a program's thread for a while */
+                spin = 0;
+                continue;
+            }
+#endif
             if (spin < 4000) {
                 __asm__ volatile("pause");
                 continue;
@@ -205,7 +251,7 @@ void hal_parallel(void (*fn)(void *ctx, int from, int to), void *ctx, int count,
     uint32_t g = (generation = (generation + 1) & 0xffffff);
     __atomic_store_n(&job_gen, g, __ATOMIC_SEQ_CST);
     __atomic_store_n(&work, g << 8, __ATOMIC_SEQ_CST);
-    send_ipi(ICR_ALL_BUT_SELF | ICR_ASSERT | WAKE_VECTOR);
+    send_ipi(ICR_ALL_BUT_SELF | ICR_ASSERT | AP_WAKE_VECTOR);
     work_on();
     while (__atomic_load_n(&done, __ATOMIC_ACQUIRE) < (uint32_t)parts)
         __asm__ volatile("pause");
@@ -316,8 +362,8 @@ int hal_start_cpus(void)
     if (!x2apic && !(lapic = vmm_map_uncached(base & 0xfffff000u, 4096)))
         return 1;
     smp_eoi = x2apic ? NULL : lapic + REG_EOI / 4;
-    cpu_set_gate(WAKE_VECTOR, (uintptr_t)smp_wake_stub);
-    cpu_set_gate(SPURIOUS_VECTOR, (uintptr_t)smp_spurious_stub);
+    cpu_set_gate(AP_WAKE_VECTOR, (uintptr_t)smp_wake_stub);
+    cpu_set_gate(AP_SPURIOUS_VECTOR, (uintptr_t)smp_spurious_stub);
     apic_on();
     if (!(ap_stacks = kzalloc(sizeof(void *) * MAX_CPUS)))
         return 1;
@@ -326,6 +372,9 @@ int hal_start_cpus(void)
         ap_stacks[i] = st ? st + AP_STACK : NULL;
     }
     int seen = wake_others();
+#ifdef __x86_64__
+    ap_threads_setup();
+#endif
     klog("smp: %d processor%s (APIC %s, start-up page %05x), %d help%s draw", seen, seen == 1 ? "" : "s",
          x2apic ? "x2" : "xAPIC", boot_page, helpers, helpers == 1 ? "s" : "");
     return seen;
@@ -340,6 +389,9 @@ void smp_resume(void)
     __atomic_store_n(&online, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&helpers, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&job_gen, JOB_NONE, __ATOMIC_SEQ_CST);
+#ifdef __x86_64__
+    ap_threads_reset();
+#endif
     int seen = wake_others();
     klog("smp: %d processor%s after sleep", seen, seen == 1 ? "" : "s");
 }

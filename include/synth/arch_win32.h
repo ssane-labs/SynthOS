@@ -9,6 +9,23 @@ struct w32_jump {
     uint32_t active;
 };
 
+/* 64-bit kernel: program threads on the other processors (arch/x86/64/apthread.c). Such a processor runs only the
+   program's own code; a thread that calls into the system, faults or is recalled comes back. A thread's registers
+   while it is elsewhere are in a context from arch_ap_new. */
+int arch_ap_runners(void); /* processors that can take a thread; 0: none */
+uint32_t arch_ap_new(void);
+void arch_ap_free(uint32_t ctx);
+/* from the tick or notify hook, program code interrupted: with a free processor, the interrupted registers go into ctx
+   and the thread goes on in park(ctx) on stack_top instead, which calls arch_ap_start */
+bool arch_ap_take(uint32_t ctx, uint32_t park, uint32_t stack_top);
+void arch_ap_start(uint32_t ctx);
+bool arch_ap_done(uint32_t ctx); /* it is back */
+void arch_ap_recall(uint32_t ctx);
+NORETURN void arch_ap_continue(uint32_t ctx); /* once done: the thread goes on here with its registers */
+void arch_ap_recall_all(void);
+void arch_ap_wait(uint32_t ms); /* halts until a thread comes back or ms pass */
+/* called on the first processor when a thread comes back, program code interrupted or not (eip as the tick hook's) */
+void arch_set_ap_hook(void (*fn)(uint32_t eip));
 /* 64-bit kernel: calls into 32-bit program code (compatibility mode) and back. The program's stack is the current
    one unless stack is given; ebp and ecx are what funclets and thiscall methods expect. Returns edx:eax. */
 uint64_t arch_w32_enter(uint32_t fn, int argc, const uint32_t *args, uint32_t stack, uint32_t ebp, uint32_t ecx);

@@ -13,6 +13,7 @@ SYNTH_TABLE_DECLARE(synth_win64, struct w64_module);
 #define ONEXIT_MAX 128
 #define SIGNALS 32
 #define TEB64_SIZE 8192
+#define TEB64_TEB32 0x1f00 /* past what Windows keeps there: the 32-bit TEB, for the fast functions (w64.asm) */
 #define TLS_SLOTS 64
 #define FILES 64
 
@@ -256,6 +257,26 @@ static uint32_t int_args(const void *fn)
 #endif
 }
 
+#ifdef __x86_64__
+/* The ones that have code of their own running wherever the thread runs (w64.asm): their stubs go there, not to the
+   gate, which that code falls back to. */
+static uint32_t fast_code(const void *target)
+{
+    extern char w64_fast_get_last_error[], w64_fast_set_last_error[], w64_fast_thread_id[], w64_fast_tls_get[],
+        w64_fast_tls_set[], w64_fast_enter_cs[], w64_fast_try_enter_cs[], w64_fast_leave_cs[];
+    static const struct {
+        const char *name, *code;
+    } fast[] = {{"GetLastError", w64_fast_get_last_error},       {"SetLastError", w64_fast_set_last_error},
+                {"GetCurrentThreadId", w64_fast_thread_id},      {"TlsGetValue", w64_fast_tls_get},
+                {"TlsSetValue", w64_fast_tls_set},               {"EnterCriticalSection", w64_fast_enter_cs},
+                {"TryEnterCriticalSection", w64_fast_try_enter_cs}, {"LeaveCriticalSection", w64_fast_leave_cs}};
+    for (size_t i = 0; target && i < ARRAY_SIZE(fast); i++)
+        if (w32_builtin_lookup("kernel32.dll", fast[i].name) == target)
+            return U(fast[i].code);
+    return 0;
+}
+#endif
+
 static struct w64_stub *new_stub(const char *module, const char *name, const struct w64_export *e, void *target)
 {
     struct w64_stub *s = heap_alloc_aligned(&w32->heap, sizeof(*s), 16);
@@ -263,6 +284,10 @@ static struct w64_stub *new_stub(const char *module, const char *name, const str
         return NULL;
     memset(s, 0, sizeof(*s));
     uint32_t self = U(s), gate = U(w64_gate);
+#ifdef __x86_64__
+    if (!e && fast_code(target))
+        gate = fast_code(target);
+#endif
     s->code[0] = 0x41;
     s->code[1] = 0xbb;
     memcpy(s->code + 2, &self, 4);
@@ -513,7 +538,7 @@ void w64_tls_attach(uint32_t base)
             tls_run(&S->tls[i], 1);
 }
 
-uint8_t *w64_make_teb(uint32_t stack, uint32_t size, uint32_t tid)
+uint8_t *w64_make_teb(uint32_t stack, uint32_t size, uint32_t tid, uint32_t teb32)
 {
     uint8_t *teb = heap_alloc_aligned(&w32->heap, TEB64_SIZE, 4096);
     if (!teb)
@@ -525,6 +550,7 @@ uint8_t *w64_make_teb(uint32_t stack, uint32_t size, uint32_t tid)
     put64(teb + 0x40, 0x100);
     put64(teb + 0x48, tid);
     put64(teb + 0x60, U(w32->peb64));
+    put64(teb + TEB64_TEB32, teb32);
     tls_block(teb);
     return teb;
 }
@@ -552,7 +578,7 @@ static bool build_peb64(void)
         return false;
     put32(lock + 8, 0xffffffffu);
     put64(peb + 0x110, U(lock));
-    put32(peb + 0xb8, 1);
+    put32(peb + 0xb8, w32_cpus());
     put32(peb + 0x118, 10);
     put16(peb + 0x120, 19045);
     put32(peb + 0x124, 2);
@@ -596,7 +622,7 @@ bool w64_setup(void)
     memset(st->lconv.values, 127, sizeof(st->lconv.values));
     if (!build_peb64())
         return false;
-    w32->teb64 = w64_make_teb(U(w32->stack), w32->stack_size, w32_thread_id());
+    w32->teb64 = w64_make_teb(U(w32->stack), w32->stack_size, w32_thread_id(), U(w32->teb));
     if (!w32->teb64)
         return false;
     w32->threads->teb64 = w32->teb64;
@@ -694,11 +720,14 @@ static uint64_t h_iocp_get_ex(uint64_t *a, const uint64_t *f, void *t)
 static uint64_t h_logical_processors(uint64_t *a, const uint64_t *f, void *t)
 {
     uint8_t *out = P(a[0]);
-    uint32_t *len = P(a[1]), tmp[6 * 16], n = sizeof(tmp);
-    if (!len || !T32(t, U(tmp), U(&n)))
+    uint32_t *len = P(a[1]), n = 6 * 4 * (4 * w32_cpus() + 3), *tmp = w32_alloc(n);
+    if (!tmp || !len || !T32(t, U(tmp), U(&n))) {
+        w32_free(tmp);
         return T32(t, 0, U(len));
+    }
     uint32_t count = n / 24, need = count * 32;
     if (!out || *len < need) {
+        w32_free(tmp);
         *len = need;
         w32_set_error(ERROR_INSUFFICIENT_BUFFER);
         return 0;
@@ -710,6 +739,7 @@ static uint64_t h_logical_processors(uint64_t *a, const uint64_t *f, void *t)
         put32(o + 8, tmp[i * 6 + 1]);
         memcpy(o + 16, tmp + i * 6 + 2, 16);
     }
+    w32_free(tmp);
     *len = need;
     return 1;
 }
@@ -722,8 +752,8 @@ static uint64_t h_get_system_info(uint64_t *a, const uint64_t *f, void *t)
     put32(o + 4, 4096);
     put64(o + 8, 0x10000);
     put64(o + 16, 0x7ffffffeffffull);
-    put64(o + 24, 1);
-    put32(o + 32, 1);
+    put64(o + 24, w32_cpu_mask());
+    put32(o + 32, w32_cpus());
     put32(o + 36, 8664);
     put32(o + 40, 0x10000);
     put16(o + 44, 6);
