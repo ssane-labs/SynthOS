@@ -79,9 +79,24 @@ DWORD w32_error_from_vfs(int err)
 }
 
 #define FRESH_ZERO (64u * 1024)
+#define BIG_ALLOC (1024u * 1024) /* from this size on, the memory behind a block is checked first */
+#define KERNEL_RESERVE (4u * 1024 * 1024)
+
+/* The process heap is address space whose pages arrive on first touch, so it hands out far more than there is
+   memory for, and the program then faults in the middle of its own memset. A big request that cannot be backed
+   fails instead, as malloc and HeapAlloc do on Windows. */
+static bool memory_for(size_t size)
+{
+    if (size < BIG_ALLOC)
+        return true;
+    uint64_t have = (uint64_t)heap_free_bytes() + (uint64_t)vmm_high_pages() * 4096u;
+    return have > KERNEL_RESERVE && size <= have - KERNEL_RESERVE;
+}
 
 void *w32_alloc(size_t size)
 {
+    if (!memory_for(size))
+        return NULL;
     void *p = heap_alloc(&w32->heap, size);
     if (p && size >= FRESH_ZERO)
         memset(p, 0, size);
@@ -97,6 +112,8 @@ bool w32_heap_owns(const void *p, size_t size)
 
 void *w32_zalloc(size_t size)
 {
+    if (!memory_for(size))
+        return NULL;
     void *p = heap_alloc(&w32->heap, size);
     if (p)
         memset(p, 0, size);
@@ -105,6 +122,9 @@ void *w32_zalloc(size_t size)
 
 void *w32_realloc(void *ptr, size_t size)
 {
+    /* the whole new size: a block that cannot grow where it is gets copied into fresh pages */
+    if (size > (ptr ? heap_size_of(&w32->heap, ptr) : 0) && !memory_for(size))
+        return NULL;
     return heap_realloc(&w32->heap, ptr, size);
 }
 

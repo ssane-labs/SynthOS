@@ -316,6 +316,7 @@ struct page_chunk {
 static struct page_chunk *pool_chunks[POOL_MAX_CHUNKS];
 static int pool_count;
 static struct page_chunk *pool_partial;
+static struct page_chunk *pool_spare; /* the one empty chunk kept for the next allocation */
 
 static int pool_find(const void *ptr)
 {
@@ -393,13 +394,19 @@ static void page_free(int index, void *ptr)
         c->next_partial = pool_partial;
         pool_partial = c;
     }
-    if (c->free_count == POOL_CHUNK_PAGES && pool_partial != c) {
-        partial_remove(c);
-        memmove(&pool_chunks[index], &pool_chunks[index + 1], (size_t)(pool_count - index - 1) * sizeof(c));
-        pool_count--;
-        heap_free_aligned(&kernel_heap, c->base);
-        heap_free(&kernel_heap, c);
+    if (c->free_count < POOL_CHUNK_PAGES)
+        return;
+    /* one empty chunk stays for the next allocation; any further one goes back to the heap, where big blocks
+       can use it (a chunk is usually at the head of the partial list when its last page comes back) */
+    if (!pool_spare || pool_spare == c || pool_spare->free_count < POOL_CHUNK_PAGES) {
+        pool_spare = c;
+        return;
     }
+    partial_remove(c);
+    memmove(&pool_chunks[index], &pool_chunks[index + 1], (size_t)(pool_count - index - 1) * sizeof(c));
+    pool_count--;
+    heap_free_aligned(&kernel_heap, c->base);
+    heap_free(&kernel_heap, c);
 }
 
 void *kmalloc_pages(size_t size)

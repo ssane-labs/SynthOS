@@ -789,8 +789,8 @@ passwd -p topsecret bob
 password for bob updated
 userdel bob
 user bob deleted
-winmem | grep -c verified
-1
+winmem
+blocks, verified
 mem | grep Paging
 Paging  PAE
 winthread | head -n 1
