@@ -136,6 +136,58 @@ static DWORD WINAPI calling(void *p)
     return 0;
 }
 
+/* more of what busy programs call all the time: the clocks, fiber-local slots, reader-writer locks, the heap */
+static SRWLOCK srw;
+static DWORD fls;
+static volatile long long written;
+
+static DWORD WINAPI reading(void *p)
+{
+    unsigned me = (unsigned)(INT_PTR)p;
+    HANDLE heap = GetProcessHeap();
+    ULONGLONG last = 0;
+    FlsSetValue(fls, p);
+    for (int i = 0; i < 2000; i++) {
+        unsigned h = me;
+        for (volatile int spin = 0; spin < 5000; spin++)
+            h = h * 31 + (unsigned)spin;
+        LARGE_INTEGER q;
+        QueryPerformanceCounter(&q);
+        ULONGLONG ms = GetTickCount64();
+        if (ms < last || q.QuadPart / 1000 > (LONGLONG)ms || FlsGetValue(fls) != p)
+            InterlockedIncrement(&wrong);
+        last = ms;
+        if (i % 4) {
+            AcquireSRWLockShared(&srw);
+            long long seen = written;
+            for (volatile int spin = 0; spin < 1000; spin++) {
+            }
+            if (seen != written)
+                InterlockedIncrement(&wrong);
+            ReleaseSRWLockShared(&srw);
+        } else {
+            AcquireSRWLockExclusive(&srw);
+            written++;
+            ReleaseSRWLockExclusive(&srw);
+        }
+        if (i % 20 == 0) {
+            unsigned *m = HeapAlloc(heap, 0, 256);
+            if (!m) {
+                InterlockedIncrement(&wrong);
+                continue;
+            }
+            m[0] = me;
+            m[63] = (unsigned)i;
+            for (volatile int spin = 0; spin < 5000; spin++) {
+            }
+            if (m[0] != me || m[63] != (unsigned)i)
+                InterlockedIncrement(&wrong);
+            HeapFree(heap, 0, m);
+        }
+    }
+    return 0;
+}
+
 /* more threads than processors: every one of them gets its turns */
 #define CROWD 24
 static volatile unsigned long long turns[CROWD];
@@ -226,6 +278,16 @@ int main(int argc, char **argv)
     WaitForMultipleObjects(CALLERS, t, TRUE, INFINITE);
     QueryPerformanceCounter(&b);
     printf(NAME " locked=%lld tls, ids and last errors %s (%.0f ms)\n", called, wrong ? "wrong" : "right",
+           (double)(b.QuadPart - a.QuadPart) * 1000 / freq.QuadPart);
+
+    wrong = 0;
+    fls = FlsAlloc(NULL);
+    QueryPerformanceCounter(&a);
+    for (int i = 0; i < CALLERS; i++)
+        t[i] = CreateThread(NULL, 0, reading, (void *)(INT_PTR)(i + 100), 0, NULL);
+    WaitForMultipleObjects(CALLERS, t, TRUE, INFINITE);
+    QueryPerformanceCounter(&b);
+    printf(NAME " written=%lld clocks, fls, shared locks and heap %s (%.0f ms)\n", written, wrong ? "wrong" : "right",
            (double)(b.QuadPart - a.QuadPart) * 1000 / freq.QuadPart);
 
     HANDLE all[CROWD];

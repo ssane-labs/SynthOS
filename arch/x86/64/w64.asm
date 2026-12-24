@@ -478,6 +478,11 @@ w64_strlen:
 extern w32_trace
 extern w32_precise_waits
 extern w32_word_waiters
+extern hal_tick_count
+extern hal_tick_rate
+
+%define SPINS 1000  ; looks at a held lock before asking the kernel to wait: its holder is likely on another processor
+%define FLS 0xfb4   ; in the 32-bit TEB: the thread's fiber-local slots (kernel/win32/thread.c)
 
 %define TEB32 0x1f00 ; in TEB64 (w64_make_teb): where the thread's 32-bit TEB is, which keeps last error and TLS slots
 
@@ -526,9 +531,18 @@ FAST w64_fast_enter_cs
     mov edx, [gs:0x48]
     cmp [rcx + 12], edx
     je .mine
+    mov r10d, SPINS
+.again:
     xor eax, eax
     lock cmpxchg [rcx + 12], edx
-    jne w64_gate                ; held by another: the gate waits for it
+    je .mine
+.held:
+    dec r10d
+    jz w64_gate                 ; held by another for long: the gate waits for it
+    pause
+    cmp dword [rcx + 12], 0
+    jne .held
+    jmp .again
 .mine:
     inc dword [rcx + 8]
     lock inc dword [rcx + 4]
@@ -565,6 +579,110 @@ FAST w64_fast_leave_cs
     jnz .done
     xor eax, eax
     xchg [rcx + 12], eax
+.done:
+    ret
+
+FAST w64_fast_tick_count
+    cmp dword [hal_tick_rate], 1000
+    jne w64_gate
+    mov rax, [hal_tick_count]
+    ret
+
+FAST w64_fast_performance_counter
+    cmp dword [hal_tick_rate], 1000
+    jne w64_gate
+    imul rax, [hal_tick_count], 1000
+    mov [rcx], rax
+    mov eax, 1
+    ret
+
+FAST w64_fast_fls_get
+    cmp ecx, 64
+    jae w64_gate
+    mov rax, [gs:TEB32]
+    mov eax, [rax + FLS]
+    test eax, eax
+    jz w64_gate
+    mov ecx, ecx
+    mov eax, [rax + rcx * 4]
+    ret
+
+; SRW locks: bit 0 held exclusively, the rest counts shared holders in steps of 2 (kernel/win32/thread.c)
+FAST w64_fast_srw_acquire
+    mov r10d, SPINS
+    mov edx, 1
+.again:
+    xor eax, eax
+    lock cmpxchg [rcx], edx
+    je .done
+.held:
+    dec r10d
+    jz w64_gate
+    pause
+    cmp dword [rcx], 0
+    jne .held
+    jmp .again
+.done:
+    ret
+
+FAST w64_fast_srw_try
+    mov edx, 1
+    xor eax, eax
+    lock cmpxchg [rcx], edx
+    sete al
+    movzx eax, al
+    ret
+
+FAST w64_fast_srw_release
+    cmp byte [w32_precise_waits], 0
+    je w64_gate
+    cmp dword [w32_word_waiters], 0
+    jne w64_gate
+    mov dword [rcx], 0
+    ret
+
+FAST w64_fast_srw_acquire_shared
+    mov r10d, SPINS
+.again:
+    mov eax, [rcx]
+    test eax, 1
+    jnz .held
+    lea edx, [rax + 2]
+    lock cmpxchg [rcx], edx
+    jne .again
+    ret
+.held:
+    dec r10d
+    jz w64_gate
+    pause
+    jmp .again
+
+FAST w64_fast_srw_try_shared
+.again:
+    mov eax, [rcx]
+    test eax, 1
+    jnz .no
+    lea edx, [rax + 2]
+    lock cmpxchg [rcx], edx
+    jne .again
+    mov eax, 1
+    ret
+.no:
+    xor eax, eax
+    ret
+
+FAST w64_fast_srw_release_shared
+    cmp byte [w32_precise_waits], 0
+    je w64_gate
+    cmp dword [w32_word_waiters], 0
+    jne w64_gate
+.again:
+    mov eax, [rcx]
+    cmp eax, 2
+    jb .done
+    lea edx, [rax - 2]
+    lock cmpxchg [rcx], edx
+    jne .again
 .done:
     ret
 

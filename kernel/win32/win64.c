@@ -263,15 +263,34 @@ static uint32_t int_args(const void *fn)
 static uint32_t fast_code(const void *target)
 {
     extern char w64_fast_get_last_error[], w64_fast_set_last_error[], w64_fast_thread_id[], w64_fast_tls_get[],
-        w64_fast_tls_set[], w64_fast_enter_cs[], w64_fast_try_enter_cs[], w64_fast_leave_cs[];
+        w64_fast_tls_set[], w64_fast_enter_cs[], w64_fast_try_enter_cs[], w64_fast_leave_cs[], w64_fast_tick_count[],
+        w64_fast_performance_counter[], w64_fast_fls_get[], w64_fast_srw_acquire[], w64_fast_srw_try[],
+        w64_fast_srw_release[], w64_fast_srw_acquire_shared[], w64_fast_srw_try_shared[],
+        w64_fast_srw_release_shared[];
     static const struct {
-        const char *name, *code;
-    } fast[] = {{"GetLastError", w64_fast_get_last_error},       {"SetLastError", w64_fast_set_last_error},
-                {"GetCurrentThreadId", w64_fast_thread_id},      {"TlsGetValue", w64_fast_tls_get},
-                {"TlsSetValue", w64_fast_tls_set},               {"EnterCriticalSection", w64_fast_enter_cs},
-                {"TryEnterCriticalSection", w64_fast_try_enter_cs}, {"LeaveCriticalSection", w64_fast_leave_cs}};
+        const char *dll, *name, *code;
+    } fast[] = {
+        {"kernel32.dll", "GetLastError", w64_fast_get_last_error},
+        {"kernel32.dll", "SetLastError", w64_fast_set_last_error},
+        {"kernel32.dll", "GetCurrentThreadId", w64_fast_thread_id},
+        {"kernel32.dll", "TlsGetValue", w64_fast_tls_get},
+        {"kernel32.dll", "TlsSetValue", w64_fast_tls_set},
+        {"kernel32.dll", "FlsGetValue", w64_fast_fls_get},
+        {"kernel32.dll", "EnterCriticalSection", w64_fast_enter_cs},
+        {"kernel32.dll", "TryEnterCriticalSection", w64_fast_try_enter_cs},
+        {"kernel32.dll", "LeaveCriticalSection", w64_fast_leave_cs},
+        {"kernel32.dll", "GetTickCount", w64_fast_tick_count},
+        {"kernel32.dll", "GetTickCount64", w64_fast_tick_count},
+        {"winmm.dll", "timeGetTime", w64_fast_tick_count},
+        {"kernel32.dll", "QueryPerformanceCounter", w64_fast_performance_counter},
+        {"kernel32.dll", "AcquireSRWLockExclusive", w64_fast_srw_acquire},
+        {"kernel32.dll", "TryAcquireSRWLockExclusive", w64_fast_srw_try},
+        {"kernel32.dll", "ReleaseSRWLockExclusive", w64_fast_srw_release},
+        {"kernel32.dll", "AcquireSRWLockShared", w64_fast_srw_acquire_shared},
+        {"kernel32.dll", "TryAcquireSRWLockShared", w64_fast_srw_try_shared},
+        {"kernel32.dll", "ReleaseSRWLockShared", w64_fast_srw_release_shared}};
     for (size_t i = 0; target && i < ARRAY_SIZE(fast); i++)
-        if (w32_builtin_lookup("kernel32.dll", fast[i].name) == target)
+        if (w32_builtin_lookup(fast[i].dll, fast[i].name) == target)
             return U(fast[i].code);
     return 0;
 }
@@ -285,7 +304,7 @@ static struct w64_stub *new_stub(const char *module, const char *name, const str
     memset(s, 0, sizeof(*s));
     uint32_t self = U(s), gate = U(w64_gate);
 #ifdef __x86_64__
-    if (!e && fast_code(target))
+    if ((!e || (!e->fn && e->flags == W64F_RET64)) && fast_code(target))
         gate = fast_code(target);
 #endif
     s->code[0] = 0x41;

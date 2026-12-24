@@ -107,7 +107,12 @@ void w32_gate_init(void)
         {"kernel32.dll", "TlsGetValue"},  {"kernel32.dll", "TlsSetValue"},   {"kernel32.dll", "EnterCriticalSection"},
         {"kernel32.dll", "LeaveCriticalSection"}, {"msvcrt.dll", "memmove"}, {"msvcrt.dll", "memset"},
         {"msvcrt.dll", "strlen"}, {"msvcrt.dll", "strcmp"}, {"msvcrt.dll", "memcpy"},
-        {"kernel32.dll", "TryEnterCriticalSection"}};
+        {"kernel32.dll", "TryEnterCriticalSection"}, {"kernel32.dll", "GetTickCount"},
+        {"kernel32.dll", "GetTickCount64"}, {"winmm.dll", "timeGetTime"}, {"kernel32.dll", "QueryPerformanceCounter"},
+        {"kernel32.dll", "FlsGetValue"}, {"kernel32.dll", "AcquireSRWLockExclusive"},
+        {"kernel32.dll", "TryAcquireSRWLockExclusive"}, {"kernel32.dll", "ReleaseSRWLockExclusive"},
+        {"kernel32.dll", "AcquireSRWLockShared"}, {"kernel32.dll", "TryAcquireSRWLockShared"},
+        {"kernel32.dll", "ReleaseSRWLockShared"}};
     extern uint32_t w32_fast_index[];
     extern const uint32_t w32_fast_code[];
     for (size_t k = 0; k < ARRAY_SIZE(fast); k++) {

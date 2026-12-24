@@ -1058,6 +1058,7 @@ static int run(struct exec_ctx *ctx)
     arch_set_tick_hook(on_tick);
 #ifdef __x86_64__
     arch_set_ap_hook(on_cpu_back);
+    arch_set_break_hook(w32_cpu_call_done);
 #endif
     /* CREATE_SUSPENDED: the image is mapped, nothing of it has run until the parent resumes the thread */
     if (w32->start_suspended && w32->current) {
@@ -1083,6 +1084,7 @@ static int run(struct exec_ctx *ctx)
     if (!w32->ring_next || w32->ring_next == w32) {
 #ifdef __x86_64__
         arch_set_ap_hook(NULL);
+        arch_set_break_hook(NULL);
 #endif
         arch_set_tick_hook(NULL);
         arch_set_fault_handler(NULL);
@@ -1552,6 +1554,7 @@ static int run_nested(struct exec_ctx *ctx)
     arch_set_tick_hook(on_tick);
 #ifdef __x86_64__
     arch_set_ap_hook(on_cpu_back);
+    arch_set_break_hook(w32_cpu_call_done);
 #endif
     return rc;
 }

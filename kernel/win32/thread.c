@@ -62,6 +62,14 @@ uint32_t w32_thread_id(void)
     return w32 && w32->current ? w32->current->id : 0x104;
 }
 
+/* where the fast FlsGetValue finds a thread's slots (arch/x86/64/w64.asm, win32.asm): the TEB's FlsData field */
+static void fls_in_teb(struct w32_thread *t, uint8_t *teb)
+{
+    uint32_t slots = (uint32_t)(uintptr_t)t->fls;
+    if (teb)
+        memcpy(teb + 0xfb4, &slots, 4);
+}
+
 bool w32_threads_start(void)
 {
     struct w32_thread *t = w32->threads;
@@ -82,6 +90,7 @@ bool w32_threads_start(void)
     }
     t->id = 0x104;
     t->teb = w32->teb;
+    fls_in_teb(t, t->teb);
     t->proc = w32;
     w32->next_tid = 0x108;
     return true;
@@ -528,6 +537,9 @@ static void switch_to(struct w32_thread *next)
     arch_switch(&cur->esp, next->esp);
     arch_fpu_restore(fpu_of(cur));
     arch_set_irq_depth(cur->irq_depth);
+#ifdef __x86_64__
+    arch_break_at(cur->cpu_back_at);
+#endif
     w32_reap();
     w32_kuser_update();
 }
@@ -751,6 +763,26 @@ static bool came_back(const struct w32_thread *t)
     return may_run(t) && t->waiting && t->wait.kind == W32_WAIT_CPU && !t->cpu_recalled && arch_ap_done(t->cpu_ctx);
 }
 
+/* where the program goes on once the call that brought its thread back is done; 0: it was something else */
+static uint64_t call_return(uint32_t ctx)
+{
+    extern char w32_gate32[], w64_syscall[];
+    uint64_t rip, sp, cx, ret = 0;
+    uint32_t cs;
+    if (!arch_ap_faulted(ctx, &rip, &sp, &cx, &cs) || (rip >= VMM_USER_START && rip < VMM_USER_END))
+        return 0; /* interrupted, or the program's own fault */
+    if (rip == (uintptr_t)w64_syscall)
+        ret = cx;
+    else if (!(sp >> 32) && w32_readable((const void *)(uintptr_t)sp, 8)) {
+        uint32_t low = (uint32_t)sp;
+        if (cs == 0x08) /* 32-bit code: the gate's caller, under the index the stub pushed */
+            memcpy(&ret, (const void *)(uintptr_t)(low + (rip == (uintptr_t)w32_gate32 ? 4 : 0)), 4);
+        else
+            memcpy(&ret, (const void *)(uintptr_t)low, 8);
+    }
+    return ret >= VMM_USER_START && ret < VMM_USER_END ? ret : 0;
+}
+
 /* the first processor's side of a thread whose code runs elsewhere (arch_ap_take sends it here) */
 static NORETURN void cpu_away(uint32_t ctx)
 {
@@ -763,13 +795,16 @@ static NORETURN void cpu_away(uint32_t ctx)
     while (!arch_ap_done(ctx) || t->suspended)
         w32_block();
     t->wait.kind = W32_WAIT_ANY;
-    /* one that calls into the system all the time stays here for a while */
-    uint64_t now = hal_ticks_ms();
-    if (now - t->cpu_since >= 2)
-        t->cpu_quick = 0;
-    else if (++t->cpu_quick >= 8) {
-        t->cpu_quick = 0;
-        t->cpu_hold = now + 20;
+    if (!t->cpu_recalled) {
+        /* one that calls into the system all the time stays here for a while */
+        if (arch_ap_paid(ctx))
+            t->cpu_quick = 0;
+        else if (++t->cpu_quick >= 8) {
+            t->cpu_quick = 0;
+            t->cpu_hold = hal_ticks_ms() + 20;
+        }
+        t->cpu_back_at = call_return(ctx);
+        arch_break_at(t->cpu_back_at);
     }
     arch_ap_continue(ctx);
 }
@@ -784,9 +819,9 @@ static bool is_away(const struct w32_thread *t)
     return !t->done && t->waiting && t->wait.kind == W32_WAIT_CPU && !arch_ap_done(t->cpu_ctx);
 }
 
-/* From the timer, the current thread's own code interrupted: give it to a free processor, if the first one has other
-   work. True: the interrupt now returns into cpu_away instead. */
-bool w32_cpu_offload(void)
+/* The current thread's own code interrupted: give it to a free processor, if the first one has other work, or, after
+   a call, if other threads are at work and will want the first one. True: the interrupt now returns into cpu_away. */
+static bool offload(bool after_call)
 {
     struct w32_thread *t = w32->current;
     if (!w32_smp_on() || !t || t->done || t->suspended || w32->exiting || w32->live_threads < 2 ||
@@ -795,7 +830,7 @@ bool w32_cpu_offload(void)
     uint64_t now = hal_ticks_ms();
     if (w32_host_thread() && (now - host_ran >= 30 || hal_input_pending()))
         return false; /* the desktop's turn is due: w32_preempt gives it */
-    if (!find_thread(ready_here) && !pick_stale(t))
+    if (!find_thread(ready_here) && !(after_call ? find_thread(is_away) != NULL : pick_stale(t) != NULL))
         return false;
     if (!t->cpu_ctx)
         t->cpu_ctx = arch_ap_new();
@@ -805,8 +840,25 @@ bool w32_cpu_offload(void)
         !arch_ap_take(t->cpu_ctx, (uint32_t)(uintptr_t)cpu_away, (uint32_t)(uintptr_t)(t->cpu_park + CPU_PARK)))
         return false;
     t->cpu_since = hal_ticks_ms();
+    t->cpu_back_at = 0;
+    arch_break_at(0);
     w32->turn_after = t;
     return true;
+}
+
+bool w32_cpu_offload(void)
+{
+    return offload(false);
+}
+
+/* the program goes on after a call that had brought its thread back: off it goes again */
+void w32_cpu_call_done(uint32_t eip)
+{
+    struct w32_thread *t = w32 && w32->jump.active ? w32->current : NULL;
+    if (t && t->cpu_back_at && eip == (uint32_t)t->cpu_back_at) {
+        t->cpu_back_at = 0;
+        offload(true);
+    }
 }
 
 /* More runnable threads than processors: the one that has had another processor longest comes back for its turn. */
@@ -1025,6 +1077,7 @@ HANDLE w32_create_thread(SIZE_T stack, void *start, void *param, DWORD flags, DW
         w32_set_error(ERROR_NOT_ENOUGH_MEMORY);
         return NULL;
     }
+    fls_in_teb(t, t->teb);
     t->start = start;
     t->param = param;
     t->suspended = (flags & CREATE_SUSPENDED) ? 1 : 0;

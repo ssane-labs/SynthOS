@@ -20,6 +20,12 @@ void arch_ap_free(uint32_t ctx);
 bool arch_ap_take(uint32_t ctx, uint32_t park, uint32_t stack_top);
 void arch_ap_start(uint32_t ctx);
 bool arch_ap_done(uint32_t ctx); /* it is back */
+bool arch_ap_paid(uint32_t ctx); /* it ran there long enough to make up for the trip */
+/* came back because of a fault (a call into the system is one): where it was, its stack, rcx and code segment */
+bool arch_ap_faulted(uint32_t ctx, uint64_t *rip, uint64_t *sp, uint64_t *cx, uint32_t *cs);
+/* one execution breakpoint on this processor (0: none); fn hears of it, its interrupt frame at hand */
+void arch_break_at(uint64_t address);
+void arch_set_break_hook(void (*fn)(uint32_t eip));
 void arch_ap_recall(uint32_t ctx);
 NORETURN void arch_ap_continue(uint32_t ctx); /* once done: the thread goes on here with its registers */
 void arch_ap_recall_all(void);

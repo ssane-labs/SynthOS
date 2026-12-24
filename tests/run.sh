@@ -2517,6 +2517,7 @@ if [ "$KERNEL64" = 1 ] && [ "$NO_WIN32" != 1 ]; then
         for p in $programs; do
             printf '%s\n' "$p processors=4 used=" "$p ran on several processors" "$p computed right" \
                 "$p shared locked=1800 atomic=5400 memory=right" "$p locked=8000 tls, ids and last errors right" \
+                "$p written=2000 clocks, fls, shared locks and heap right" \
                 "$p crowd of 24 ran=24" "$p thread stopped=1 resumed=1 ended=1 code=5" "$p leaving" \
                 "$p.exe: crashed: access violation"
         done

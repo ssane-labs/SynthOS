@@ -387,6 +387,46 @@ void arch_set_ap_hook(void (*fn)(uint32_t eip))
     ap_hook = fn;
 }
 
+/* One execution breakpoint of the first processor (DR0): the Windows subsystem sets it where a program goes on after
+   a call, to hear the moment it does. */
+static void (*break_hook)(uint32_t eip);
+
+void arch_set_break_hook(void (*fn)(uint32_t eip))
+{
+    break_hook = fn;
+    arch_break_at(0);
+}
+
+void arch_break_at(uint64_t address)
+{
+    static bool armed;
+    if (address) {
+        __asm__ volatile("mov %0, %%dr0" : : "r"(address));
+        __asm__ volatile("mov %0, %%dr7" : : "r"(0x401ull)); /* DR0, on execution */
+    } else if (armed) {
+        __asm__ volatile("mov %0, %%dr7" : : "r"(0x400ull));
+    }
+    armed = address != 0;
+}
+
+/* the #DB of that breakpoint; false: some other debug exception */
+static bool break_hit(struct regs *r)
+{
+    uint64_t dr6;
+    __asm__ volatile("mov %%dr6, %0" : "=r"(dr6));
+    if (!break_hook || !(dr6 & 1))
+        return false;
+    __asm__ volatile("mov %0, %%dr6" : : "r"(dr6 & ~0xfull));
+    arch_break_at(0);
+    r->rflags |= 1ull << 16; /* RF: the instruction runs now */
+    interrupt_depth++;
+    irq_frame = r;
+    break_hook(r->rip >> 32 ? VMM_USER_START : (uint32_t)r->rip);
+    irq_frame = NULL;
+    interrupt_depth--;
+    return true;
+}
+
 struct regs *cpu_irq_frame(void)
 {
     return irq_frame;
@@ -439,6 +479,8 @@ static bool stack_fixup(uint64_t rsp, uint64_t cr2)
 
 void x86_interrupt(struct regs *r)
 {
+    if (r->vector == 1 && break_hit(r))
+        return;
     if (r->vector < 32) {
         uint64_t cr2;
         __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));

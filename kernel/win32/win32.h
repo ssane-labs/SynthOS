@@ -268,6 +268,7 @@ struct w32_thread {
     uint32_t cpu_ctx;
     uint8_t *cpu_park;
     uint64_t cpu_since, cpu_hold;
+    uint64_t cpu_back_at; /* where its program goes on after the call that brought it back; 0: none */
     uint8_t cpu_quick;
     bool cpu_recalled; /* coming back for another's turn, not for itself */
 #endif
@@ -792,6 +793,7 @@ bool w32_smp_on(void); /* config w32smp, and processors to use */
 bool w32_cpu_offload(void);
 void w32_cpu_rotate(void);
 void w32_cpu_back(void);
+void w32_cpu_call_done(uint32_t eip);
 void w32_cpu_recall_process(struct w32_process *p);
 #endif
 void w32_input_boost(void);

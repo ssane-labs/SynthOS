@@ -118,6 +118,7 @@ void smp_eoi_local(void)
    stay below 256). */
 
 #define JOB_NONE 0xffffffffu
+#define SOON 600000 /* time stamp counter cycles, a fraction of a millisecond */
 #define MAX_PARTS 96
 
 struct job {
@@ -207,12 +208,21 @@ void ap_entry(int index)
     }
     __atomic_add_fetch(&helpers, 1, __ATOMIC_SEQ_CST);
     uint32_t seen = JOB_NONE;
+#ifdef __x86_64__
+    uint64_t ran = 0; /* when a program's thread last left this processor */
+#endif
     for (;;) {
         uint32_t g;
         for (int spin = 0; (g = __atomic_load_n(&job_gen, __ATOMIC_ACQUIRE)) == seen || g == JOB_NONE; spin++) {
 #ifdef __x86_64__
             if (ap_thread_poll(index)) { /* ran a program's thread for a while */
                 spin = 0;
+                ran = cpu_rdtsc();
+                continue;
+            }
+            /* a thread gone for a call is usually back at once: waking from hlt would take longer than that */
+            if (ran && cpu_rdtsc() - ran < SOON) {
+                __asm__ volatile("pause");
                 continue;
             }
 #endif

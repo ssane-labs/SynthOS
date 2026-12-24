@@ -58,6 +58,9 @@ struct ap_thread {
     uint64_t gdt[GDT_ENTRIES]; /* the thread's TEB segments are in it */
     struct vmm_space *space;
     uint16_t ds, es;
+    /* that processor's time stamp counter: when it got there, how long it ran there, when it left, and how long it
+       had been gone before getting there */
+    uint64_t entered, ran, left, gone;
     volatile int state;
     int runner;
 };
@@ -91,7 +94,12 @@ static uint32_t apic_ids[MAX_CPUS];
 static volatile uint8_t present[MAX_CPUS];
 static struct idt_entry ap_idt[256] __attribute__((aligned(16)));
 static uint32_t boot_apic, pause_gen, pause_depth;
-static volatile uint32_t backs; /* threads handed back so far */
+static volatile uint32_t backs;
+/* A stay elsewhere pays when it is so many times as long as the thread was gone to get there: a trip also costs the
+   first processor, which every call of every thread goes through. Gone longer than LONGEST_TRIP (time stamp counter
+   cycles) it was waiting, not travelling. */
+#define STAY_PER_TRIP 8
+#define LONGEST_TRIP 900000u /* threads handed back so far */
 static int taken; /* threads reserved or away (first processor's count of them) */
 
 static uint64_t rdmsr(uint32_t msr)
@@ -213,6 +221,8 @@ static void hand_back(struct runner *r, const struct regs *regs)
     struct ap_thread *t = r->thread;
     t->regs = *regs;
     arch_fpu_save(t->fpu);
+    t->left = cpu_rdtsc();
+    t->ran = r->running ? t->left - t->entered : 0;
     r->running = false;
     __atomic_store_n(&r->thread, NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&t->state, THREAD_BACK, __ATOMIC_RELEASE);
@@ -242,6 +252,8 @@ bool ap_thread_poll(int index)
     }
     r->entry = t->regs;
     r->running = true;
+    t->entered = cpu_rdtsc();
+    t->gone = t->left && t->entered > t->left ? t->entered - t->left : 0;
     ap_enter(&r->entry, view_root(r, t), &r->save_rsp);
     return true;
 }
@@ -361,6 +373,24 @@ bool arch_ap_done(uint32_t ctx)
     return __atomic_load_n(&thread_at(ctx)->state, __ATOMIC_ACQUIRE) != THREAD_AWAY;
 }
 
+bool arch_ap_paid(uint32_t ctx)
+{
+    const struct ap_thread *t = thread_at(ctx);
+    return t->ran >= (t->gone < LONGEST_TRIP / STAY_PER_TRIP ? STAY_PER_TRIP * t->gone : LONGEST_TRIP);
+}
+
+bool arch_ap_faulted(uint32_t ctx, uint64_t *rip, uint64_t *sp, uint64_t *cx, uint32_t *cs)
+{
+    const struct regs *r = &thread_at(ctx)->regs;
+    if (r->vector >= 32)
+        return false;
+    *rip = r->rip;
+    *sp = r->rsp;
+    *cx = r->rcx;
+    *cs = (uint32_t)r->cs;
+    return true;
+}
+
 /* waits for another processor to react; one that does not (it runs with interrupts off) gets an NMI */
 static void relax(uint32_t *spins, uint32_t apic_id)
 {
@@ -443,6 +473,12 @@ void arch_ap_wait(uint32_t ms)
 {
     uint32_t seen = __atomic_load_n(&backs, __ATOMIC_ACQUIRE);
     uint64_t end = hal_ticks_ms() + ms;
+    /* calls come back within microseconds while threads run elsewhere: look for a while before halting */
+    for (uint64_t start = cpu_rdtsc(); taken && cpu_rdtsc() - start < 600000;) {
+        if (__atomic_load_n(&backs, __ATOMIC_ACQUIRE) != seen)
+            return;
+        __asm__ volatile("pause");
+    }
     while (hal_ticks_ms() < end) {
         __asm__ volatile("cli");
         if (__atomic_load_n(&backs, __ATOMIC_ACQUIRE) != seen) {

@@ -7,8 +7,9 @@
 
 #define PIT_FREQUENCY 1193182u
 
-static volatile uint64_t ticks;
-static uint32_t tick_hz = 1000;
+/* read by the Windows programs' fast functions too (arch/x86/64/w64.asm, win32.asm) */
+volatile uint64_t hal_tick_count;
+uint32_t hal_tick_rate = 1000;
 
 static void (*hooks[6])(void);
 static int hook_count;
@@ -72,8 +73,8 @@ static void pit_tick(struct regs *r)
 {
     if (prof_buf && prof_len < prof_cap && (!prof_gate || hal_ticks_ms() - *prof_gate >= prof_gate_ms))
         prof_buf[prof_len++] = prof_callers ? caller_of(r) : (uint32_t)r->eip;
-    ticks++;
-    if (ticks * 1000u / tick_hz % 2 == 0)
+    hal_tick_count++;
+    if (hal_tick_count * 1000u / hal_tick_rate % 2 == 0)
         for (int i = 0; i < hook_count; i++)
             hooks[i]();
 }
@@ -87,36 +88,36 @@ static void pit_divisor(uint32_t divisor)
 
 void pit_init(uint32_t hz)
 {
-    tick_hz = hz;
+    hal_tick_rate = hz;
     pit_divisor(PIT_FREQUENCY / hz);
     irq_install(0, pit_tick);
 }
 
 void pit_resume(void)
 {
-    pit_divisor(PIT_FREQUENCY / tick_hz);
+    pit_divisor(PIT_FREQUENCY / hal_tick_rate);
 }
 
 void pit_bios_mode(bool bios)
 {
-    pit_divisor(bios ? 0 : PIT_FREQUENCY / tick_hz);
+    pit_divisor(bios ? 0 : PIT_FREQUENCY / hal_tick_rate);
 }
 
 void pit_advance_ms(uint32_t ms)
 {
-    ticks += (uint64_t)ms * tick_hz / 1000u;
+    hal_tick_count += (uint64_t)ms * hal_tick_rate / 1000u;
 }
 
 uint64_t hal_ticks_ms(void)
 {
-    const volatile uint32_t *half = (const volatile uint32_t *)&ticks;
+    const volatile uint32_t *half = (const volatile uint32_t *)&hal_tick_count;
     uint32_t hi, lo;
     do {
         hi = half[1];
         lo = half[0];
     } while (hi != half[1]);
     uint64_t t = (uint64_t)hi << 32 | lo;
-    return tick_hz == 1000 ? t : t * 1000u / tick_hz;
+    return hal_tick_rate == 1000 ? t : t * 1000u / hal_tick_rate;
 }
 
 void hal_sleep_ms(uint32_t ms)
@@ -217,7 +218,7 @@ uint16_t pit_counter(void)
 /* Busy wait on the PIT counter, which runs with interrupts off too (a panic inside an interrupt handler). */
 void hal_delay_ms(uint32_t ms)
 {
-    uint32_t reload = PIT_FREQUENCY / tick_hz, prev = pit_counter();
+    uint32_t reload = PIT_FREQUENCY / hal_tick_rate, prev = pit_counter();
     uint64_t want = (uint64_t)ms * PIT_FREQUENCY / 1000u, done = 0;
     while (done < want) {
         uint32_t now = pit_counter();
