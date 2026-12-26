@@ -75,6 +75,10 @@ bool hal_input_pending(void);
 uint32_t hal_irq_save(void);
 void hal_irq_restore(uint32_t flags);
 bool hal_graphics_enter(struct framebuffer *fb);
+#ifdef __x86_64__
+/* the screen the firmware set up (UEFI): where it is in physical memory, its size and bytes per line */
+bool hal_firmware_screen(uint64_t *phys, uint32_t *width, uint32_t *height, uint32_t *pitch);
+#endif
 void hal_graphics_leave(void);
 /* the built-in panel's backlight in percent; false when the kernel cannot drive it (dim in software then) */
 bool hal_backlight(int percent);

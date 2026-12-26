@@ -282,6 +282,8 @@ static bool world_init(void)
         r_;                                                                                                  \
     })
 
+static void follow(void); /* the log written out, when it is followed into a file */
+
 /* ---- strings */
 
 static void narrow(const struct ustr *u, char *out, size_t cap)
@@ -476,6 +478,7 @@ static MS uint32_t DbgPrint(const char *fmt, ...)
     while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
         buf[--n] = 0;
     klog("driver: %s", buf);
+    follow();
     return 0;
 }
 
@@ -490,6 +493,7 @@ static MS uint32_t DbgPrintEx(uint32_t component, uint32_t level, const char *fm
     ms_format(buf, sizeof(buf), fmt, ap, false);
     __builtin_ms_va_end(ap);
     klog("driver: %s", buf);
+    follow();
     return 0;
 }
 
@@ -499,6 +503,7 @@ static MS uint32_t vDbgPrintEx(uint32_t component, uint32_t level, const char *f
     char buf[256];
     ms_format(buf, sizeof(buf), fmt, ap, false);
     klog("driver: %s", buf);
+    follow();
     return 0;
 }
 
@@ -1462,6 +1467,25 @@ static MS void *MmMapIoSpaceEx(uint64_t phys, size_t size, uint32_t protect)
 {
     (void)protect;
     return MmMapIoSpace(phys, size, 0);
+}
+
+/* CM_PARTIAL_RESOURCE_DESCRIPTOR of a port or memory range: where it starts, and how long it is. A large range
+   keeps its length without the low bits its flags name. */
+static MS uint64_t RtlCmDecodeMemIoResource(const uint8_t *d, uint64_t *start)
+{
+    if (!d || (d[0] != 1 && d[0] != 3 && d[0] != 7))
+        return 0;
+    uint64_t at;
+    uint32_t length;
+    memcpy(&at, d + 4, 8);
+    memcpy(&length, d + 12, 4);
+    if (start)
+        *start = at;
+    if (d[0] != 7) /* CmResourceTypeMemoryLarge */
+        return length;
+    uint16_t flags;
+    memcpy(&flags, d + 2, 2);
+    return (uint64_t)length << (flags & 0x800 ? 32 : flags & 0x400 ? 16 : 8);
 }
 
 static MS uint64_t MmGetPhysicalAddress(void *va)
@@ -4313,6 +4337,7 @@ static const struct ntk_export ntk_exports[] = {
     E(ExFreePool),
     E(MmMapIoSpace),
     E(MmMapIoSpaceEx),
+    E(RtlCmDecodeMemIoResource),
     A("MmUnmapIoSpace", nothing),
     E(MmGetPhysicalAddress),
     E(MmIsAddressValid),
@@ -4345,6 +4370,7 @@ static const struct ntk_export ntk_exports[] = {
     E(KeReleaseMutex),
     E(KeInitializeSemaphore),
     E(KeReleaseSemaphore),
+    A("KeReadStateSemaphore", KeReadStateEvent), /* the same place in the object */
     E(KeWaitForSingleObject),
     E(KeWaitForMultipleObjects),
     A("KeWaitForMutexObject", KeWaitForSingleObject),
@@ -4374,6 +4400,9 @@ static const struct ntk_export ntk_exports[] = {
     A("ExAcquireResourceSharedLite", yes),
     A("ExReleaseResourceLite", nothing),
     A("ExReleaseResourceForThreadLite", nothing),
+    A("ExEnterCriticalRegionAndAcquireResourceExclusive", status_ok), /* returns no Win32 thread: NULL */
+    A("ExEnterCriticalRegionAndAcquireResourceShared", status_ok),
+    A("ExReleaseResourceAndLeaveCriticalRegion", nothing),
     A("KeEnterCriticalRegion", nothing),
     A("KeLeaveCriticalRegion", nothing),
     A("KeEnterGuardedRegion", nothing),
@@ -4407,6 +4436,7 @@ static const struct ntk_export ntk_exports[] = {
     E(KeBugCheckEx),
     E(KeBugCheck),
     E(KeInitializeDpc),
+    A("KeInitializeThreadedDpc", KeInitializeDpc), /* run as an ordinary one, as Windows does with them off */
     E(KeInsertQueueDpc),
     E(KeRemoveQueueDpc),
     E(HalGetInterruptVector),
@@ -4555,10 +4585,18 @@ static MS void *MmGetSystemRoutineAddress(const struct ustr *name)
     return lookup(n);
 }
 
+/* the log written out, if it is being followed into a file */
+static void follow(void)
+{
+    if (log_follow)
+        log_follow(false);
+}
+
 /* an import with nothing behind it: logs its name, returns STATUS_NOT_IMPLEMENTED */
 static MS NTSTATUS missing(const char *name)
 {
     klog("ntk: a driver called %s, which is not implemented", name);
+    follow();
     return STATUS_NOT_IMPLEMENTED;
 }
 
@@ -4701,9 +4739,11 @@ int ntk_load(const char *service, const char *path)
     str_copy(drivers[slot].name, service, sizeof(drivers[slot].name));
     klog("ntk: %s: %u KB at %p, %d imports not implemented; calling DriverEntry", service,
          pe.image_size >> 10, (void *)img, missing_count);
+    follow();
     typedef NTSTATUS(MS * entry_fn)(struct drv_obj *, struct ustr *);
     NTSTATUS s = DRIVER_CALL(((entry_fn)obj->init)(obj, reg));
     klog("ntk: %s: DriverEntry returned %x", service, (uint32_t)s);
+    follow();
     if (s < 0) {
         while (obj->device)
             IoDeleteDevice(obj->device);

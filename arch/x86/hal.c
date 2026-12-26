@@ -192,6 +192,19 @@ const struct framebuffer *uefi_framebuffer(void)
 #endif
 }
 
+#ifdef __x86_64__
+bool hal_firmware_screen(uint64_t *phys, uint32_t *width, uint32_t *height, uint32_t *pitch)
+{
+    if (!(bootinfo->flags & BOOT_UEFI) || !x86_fb_phys(bootinfo) || bootinfo->fb_bpp != 32)
+        return false;
+    *phys = x86_fb_phys(bootinfo);
+    *width = bootinfo->fb_width;
+    *height = bootinfo->fb_height;
+    *pitch = bootinfo->fb_pitch;
+    return true;
+}
+#endif
+
 /* the other monitors the firmware gave a framebuffer of their own (see more_framebuffers in the UEFI loader) */
 const struct framebuffer *uefi_more_framebuffer(int index)
 {

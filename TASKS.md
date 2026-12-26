@@ -937,7 +937,8 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
   - [x] 1. `nvlddmkm.sys` загружается, `DriverEntry` проходит и регистрирует свои функции в нашем
     `\Device\DxgKrnl` (`kernel/ntk/ntdxg.inc`). Проверено в QEMU без видеокарты с файлом версии 566.36.
     Тест без файлов NVIDIA: `kdxg64` + `synthdxg.sys`.
-  - [ ] 2. Видеокарта запускается (`DxgkDdiAddDevice`, `DxgkDdiStartDevice`) — нужен настоящий ПК с картой.
+  - [ ] 2. Видеокарта запускается (`DxgkDdiAddDevice`, `DxgkDdiStartDevice`). Наша часть и команда `gpudriver`
+    сделаны (тест: `synthdxg.sys`); на настоящей карте (GTX 1660 Ti) ещё не проверено — нужен журнал с ПК.
   - [ ] 3. Видеопамять и очередь команд (`VidMm`, `VidSch`).
   - [ ] 4. Direct3D 11 через библиотеку драйвера (`nvwgf2umx.dll`), вывод на монитор.
   - Драйверы, которые импортируют `dxgkrnl.sys` или `VIDEOPRT.SYS`, отклоняются с сообщением.

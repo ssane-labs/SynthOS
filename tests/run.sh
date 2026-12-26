@@ -1673,6 +1673,16 @@ kdxg64 > /tmp/kdxg.txt; grep "kdxg start" /tmp/kdxg.txt
 kdxg start 1 err 0
 grep "kdxg stop" /tmp/kdxg.txt
 kdxg stop 1
+mkdir -p /tmp/gpu/nv_test; cp /apps/synthdxg.sys /tmp/gpu/nv_test; gpudriver start /tmp/gpu/nv_test/synthdxg.sys /tmp/gpu.log | grep -c "done: the log"
+1
+grep -c "the card started: 1 picture sources, 1 outputs" /tmp/gpu.log
+1
+grep -c "DxgkCbGetHandleData, which is not implemented" /tmp/gpu.log
+1
+gpudriver stop
+the driver is stopped
+grep -c "DxgkDdiStopDevice returned 0" /tmp/gpu.log
+1
 EOF
     # a Windows kernel driver (synthtst.sys) in the driver host, through the service manager and DeviceIoControl
     [ "$NO_WIN32" != 1 ] && [ "$NO_WIN64" != 1 ] && cat >> "$work/cases" <<'EOF'
