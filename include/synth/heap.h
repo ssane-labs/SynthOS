@@ -30,11 +30,13 @@ void *heap_realloc(struct heap *h, void *ptr, size_t size);
 void heap_free(struct heap *h, void *ptr);
 size_t heap_size_of(struct heap *h, void *ptr);
 void *heap_alloc_aligned(struct heap *h, size_t size, size_t align);
+void *heap_alloc_freeable(struct heap *h, size_t size, size_t align); /* aligned; freed by heap_free */
 void heap_free_aligned(struct heap *h, void *ptr);
 void heap_stats_of(struct heap *h, struct heap_stats *out);
 
 void heap_init(void *base, size_t size);
 void *kmalloc(size_t size);
+void *kmalloc_page_aligned(size_t size); /* starts on a page; kfree takes it */
 void *kzalloc(size_t size);
 void *krealloc(void *ptr, size_t size);
 void kfree(void *ptr);

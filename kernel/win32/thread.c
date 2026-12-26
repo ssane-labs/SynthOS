@@ -42,9 +42,32 @@ static uint8_t *fpu_of(struct w32_thread *t)
     return (uint8_t *)(((uintptr_t)t->fpu_area + 63) & ~(uintptr_t)63);
 }
 
+uint32_t w32_cpus(void)
+{
+#ifdef __x86_64__
+    if (w32_smp_on()) /* a 32-bit program's affinity masks have 32 bits */
+        return MIN((uint32_t)arch_ap_runners() + 1, w32 && w32->win64 ? 64u : 32u);
+#endif
+    return 1;
+}
+
+uint64_t w32_cpu_mask(void)
+{
+    uint32_t n = w32_cpus();
+    return n >= 64 ? ~0ull : (1ull << n) - 1;
+}
+
 uint32_t w32_thread_id(void)
 {
     return w32 && w32->current ? w32->current->id : 0x104;
+}
+
+/* where the fast FlsGetValue finds a thread's slots (arch/x86/64/w64.asm, win32.asm): the TEB's FlsData field */
+static void fls_in_teb(struct w32_thread *t, uint8_t *teb)
+{
+    uint32_t slots = (uint32_t)(uintptr_t)t->fls;
+    if (teb)
+        memcpy(teb + 0xfb4, &slots, 4);
 }
 
 bool w32_threads_start(void)
@@ -67,6 +90,7 @@ bool w32_threads_start(void)
     }
     t->id = 0x104;
     t->teb = w32->teb;
+    fls_in_teb(t, t->teb);
     t->proc = w32;
     w32->next_tid = 0x108;
     return true;
@@ -97,6 +121,10 @@ static bool object_ready(struct w32_object *o, const struct w32_thread *t);
 static bool urgent_wait_over(const struct w32_thread *t)
 {
     const struct w32_wait *w = &t->wait;
+#ifdef __x86_64__
+    if (w->kind == W32_WAIT_CPU)
+        return arch_ap_done(t->cpu_ctx);
+#endif
     if (w->deadline && hal_ticks_ms() >= w->deadline)
         return true;
     if (w->kind != W32_WAIT_OBJECTS)
@@ -136,6 +164,12 @@ void w32_threads_end(void)
     if (t) {
         do {
             struct w32_thread *next = t->next;
+#ifdef __x86_64__
+            arch_ap_free(t->cpu_ctx);
+            kfree_pages(t->cpu_park);
+            t->cpu_ctx = 0;
+            t->cpu_park = NULL;
+#endif
             if (!t->boot) {
                 if (t->stack != w32->stack)
                     kfree_pages(t->stack - STACK_GUARD);
@@ -144,7 +178,7 @@ void w32_threads_end(void)
             t = next;
         } while (t != w32->threads);
     }
-    w32->threads = w32->current = NULL;
+    w32->threads = w32->current = w32->turn_after = NULL;
     w32->live_threads = 0;
     arch_set_irq_depth(0);
 }
@@ -183,10 +217,26 @@ void w32_idle(int ms)
         return;
     if (input_poll() || ms <= 0)
         return;
+#ifdef __x86_64__
+    if (arch_ap_runners())
+        arch_ap_wait((uint32_t)ms); /* or until a thread comes back from another processor */
+    else
+#endif
     hal_sleep_ms((uint32_t)ms);
 #ifdef __x86_64__
     ntk_service();
 #endif
+}
+
+/* Waits for a turn and for nothing else: not waiting at all, or called back from another processor so that another
+   thread can have it. */
+static bool busy(const struct w32_thread *t)
+{
+#ifdef __x86_64__
+    if (t->waiting && t->wait.kind == W32_WAIT_CPU && t->cpu_recalled)
+        return arch_ap_done(t->cpu_ctx);
+#endif
+    return !t->waiting;
 }
 
 static struct w32_thread *pick(struct w32_thread *cur, bool active_only)
@@ -194,7 +244,7 @@ static struct w32_thread *pick(struct w32_thread *cur, bool active_only)
     for (struct w32_thread *t = cur->next; t != cur; t = t->next) {
         if (t->done || t->suspended)
             continue;
-        if (active_only && t->waiting)
+        if (active_only && !busy(t))
             continue;
         return t;
     }
@@ -288,6 +338,10 @@ static bool object_ready(struct w32_object *o, const struct w32_thread *t)
 static bool wait_over(const struct w32_thread *t)
 {
     const struct w32_wait *w = &t->wait;
+#ifdef __x86_64__
+    if (w->kind == W32_WAIT_CPU)
+        return arch_ap_done(t->cpu_ctx);
+#endif
     if (!precise_waits)
         return t->seen != signal_gen;
     if (w->deadline && hal_ticks_ms() >= w->deadline)
@@ -325,7 +379,7 @@ static bool wait_over(const struct w32_thread *t)
 
 static bool stale(const struct w32_thread *t)
 {
-    return !t->done && !t->suspended && t->waiting && wait_over(t);
+    return !t->done && !t->suspended && t->waiting && !busy(t) && wait_over(t);
 }
 
 bool w32_thread_ready(const struct w32_thread *t)
@@ -381,6 +435,20 @@ static struct w32_thread *sweep_next(struct w32_thread *cur)
     return t;
 }
 
+/* The next busy thread of this process in turn. The turns go round from the thread that last gave way, not from the
+   caller: a waiting thread that wakes on every tick would otherwise send each one to the first busy thread after
+   itself, and the others would never run. */
+static struct w32_thread *pick_turn(struct w32_thread *cur)
+{
+    struct w32_thread *after = w32->turn_after ? w32->turn_after : cur;
+    struct w32_thread *next = pick(after, true);
+    if (next == cur) /* the caller is waiting: go past it */
+        next = pick(cur, true);
+    if (!next && after != cur && !after->done && !after->suspended && busy(after))
+        next = after;
+    return next;
+}
+
 static struct w32_thread *pick_other(bool active_only)
 {
     for (struct w32_process *p = w32_ring_next(w32); p && p != w32; p = w32_ring_next(p)) {
@@ -388,7 +456,7 @@ static struct w32_thread *pick_other(bool active_only)
             continue;
         struct w32_thread *t = p->current;
         do {
-            if (!t->done && !t->suspended && (!active_only || !t->waiting))
+            if (!t->done && !t->suspended && (!active_only || busy(t)))
                 return t;
             t = t->next;
         } while (t != p->current);
@@ -469,6 +537,9 @@ static void switch_to(struct w32_thread *next)
     arch_switch(&cur->esp, next->esp);
     arch_fpu_restore(fpu_of(cur));
     arch_set_irq_depth(cur->irq_depth);
+#ifdef __x86_64__
+    arch_break_at(cur->cpu_back_at);
+#endif
     w32_reap();
     w32_kuser_update();
 }
@@ -577,7 +648,7 @@ void w32_block(void)
         if (!next && precise_waits)
             next = pick_stale(cur);
         if (!next && w32->live_threads > 1)
-            next = pick(cur, true);
+            next = pick_turn(cur);
         if (!next)
             next = pick_other(true);
         if (!next)
@@ -632,6 +703,7 @@ void w32_preempt(void)
     if (!w32 || !w32->current)
         return;
     sweep_left = 64;
+    w32->turn_after = w32->current;
     struct w32_thread *next = urgent_count ? urgent_ready() : NULL;
     if (!next)
         next = sweep_next(w32->current);
@@ -652,6 +724,187 @@ void w32_preempt(void)
     if (next)
         switch_to(next);
 }
+
+#ifdef __x86_64__
+/* Program threads on the other processors (arch/x86/64/apthread.c). The kernel stays on the first one: a thread's own
+   code moves to a free processor, and it comes back the moment it wants anything from the system. Meanwhile the
+   thread waits here like any other, and the first processor runs the next one. */
+
+#define CPU_PARK (32u * 1024) /* the stack the waiting side of a thread that is away runs on */
+#define CPU_SLICE_MS 20       /* more threads than processors: how long one keeps a processor */
+
+static bool may_run(const struct w32_thread *t)
+{
+    return !t->done && !t->suspended && !t->proc->dead && !t->proc->frozen;
+}
+
+/* a thread of any process for which fn is true, this process's first, after the current one */
+static struct w32_thread *find_thread(bool (*fn)(const struct w32_thread *))
+{
+    struct w32_thread *cur = w32->current;
+    for (struct w32_thread *t = cur->next; t != cur; t = t->next)
+        if (fn(t))
+            return t;
+    for (struct w32_process *p = w32_ring_next(w32); p && p != w32; p = w32_ring_next(p)) {
+        if (p->dead || p->frozen || !p->current || w32_is_host(p))
+            continue;
+        struct w32_thread *t = p->current;
+        do
+            if (fn(t))
+                return t;
+        while ((t = t->next) != p->current);
+    }
+    return NULL;
+}
+
+/* back because it called into the system or faulted, not because its turn ended */
+static bool came_back(const struct w32_thread *t)
+{
+    return may_run(t) && t->waiting && t->wait.kind == W32_WAIT_CPU && !t->cpu_recalled && arch_ap_done(t->cpu_ctx);
+}
+
+/* where the program goes on once the call that brought its thread back is done; 0: it was something else */
+static uint64_t call_return(uint32_t ctx)
+{
+    extern char w32_gate32[], w64_syscall[];
+    uint64_t rip, sp, cx, ret = 0;
+    uint32_t cs;
+    if (!arch_ap_faulted(ctx, &rip, &sp, &cx, &cs) || (rip >= VMM_USER_START && rip < VMM_USER_END))
+        return 0; /* interrupted, or the program's own fault */
+    if (rip == (uintptr_t)w64_syscall)
+        ret = cx;
+    else if (!(sp >> 32) && w32_readable((const void *)(uintptr_t)sp, 8)) {
+        uint32_t low = (uint32_t)sp;
+        if (cs == 0x08) /* 32-bit code: the gate's caller, under the index the stub pushed */
+            memcpy(&ret, (const void *)(uintptr_t)(low + (rip == (uintptr_t)w32_gate32 ? 4 : 0)), 4);
+        else
+            memcpy(&ret, (const void *)(uintptr_t)low, 8);
+    }
+    return ret >= VMM_USER_START && ret < VMM_USER_END ? ret : 0;
+}
+
+/* the first processor's side of a thread whose code runs elsewhere (arch_ap_take sends it here) */
+static NORETURN void cpu_away(uint32_t ctx)
+{
+    struct w32_thread *t = w32->current;
+    t->cpu_recalled = false;
+    arch_ap_start(ctx);
+    t->wait.kind = W32_WAIT_CPU;
+    t->wait.count = 0;
+    t->wait.deadline = 0;
+    while (!arch_ap_done(ctx) || t->suspended)
+        w32_block();
+    t->wait.kind = W32_WAIT_ANY;
+    if (!t->cpu_recalled) {
+        /* one that calls into the system all the time stays here for a while */
+        if (arch_ap_paid(ctx))
+            t->cpu_quick = 0;
+        else if (++t->cpu_quick >= 8) {
+            t->cpu_quick = 0;
+            t->cpu_hold = hal_ticks_ms() + 20;
+        }
+        t->cpu_back_at = call_return(ctx);
+        arch_break_at(t->cpu_back_at);
+    }
+    arch_ap_continue(ctx);
+}
+
+static bool ready_here(const struct w32_thread *t)
+{
+    return may_run(t) && busy(t);
+}
+
+static bool is_away(const struct w32_thread *t)
+{
+    return !t->done && t->waiting && t->wait.kind == W32_WAIT_CPU && !arch_ap_done(t->cpu_ctx);
+}
+
+/* The current thread's own code interrupted: give it to a free processor, if the first one has other work, or, after
+   a call, if other threads are at work and will want the first one. True: the interrupt now returns into cpu_away. */
+static bool offload(bool after_call)
+{
+    struct w32_thread *t = w32->current;
+    if (!w32_smp_on() || !t || t->done || t->suspended || w32->exiting || w32->live_threads < 2 ||
+        hal_ticks_ms() < t->cpu_hold)
+        return false;
+    uint64_t now = hal_ticks_ms();
+    if (w32_host_thread() && (now - host_ran >= 30 || hal_input_pending()))
+        return false; /* the desktop's turn is due: w32_preempt gives it */
+    if (!find_thread(ready_here) && !(after_call ? find_thread(is_away) != NULL : pick_stale(t) != NULL))
+        return false;
+    if (!t->cpu_ctx)
+        t->cpu_ctx = arch_ap_new();
+    if (!t->cpu_park)
+        t->cpu_park = kmalloc_pages_uninit(CPU_PARK);
+    if (!t->cpu_ctx || !t->cpu_park ||
+        !arch_ap_take(t->cpu_ctx, (uint32_t)(uintptr_t)cpu_away, (uint32_t)(uintptr_t)(t->cpu_park + CPU_PARK)))
+        return false;
+    t->cpu_since = hal_ticks_ms();
+    t->cpu_back_at = 0;
+    arch_break_at(0);
+    w32->turn_after = t;
+    return true;
+}
+
+bool w32_cpu_offload(void)
+{
+    return offload(false);
+}
+
+/* the program goes on after a call that had brought its thread back: off it goes again */
+void w32_cpu_call_done(uint32_t eip)
+{
+    struct w32_thread *t = w32 && w32->jump.active ? w32->current : NULL;
+    if (t && t->cpu_back_at && eip == (uint32_t)t->cpu_back_at) {
+        t->cpu_back_at = 0;
+        offload(true);
+    }
+}
+
+/* More runnable threads than processors: the one that has had another processor longest comes back for its turn. */
+void w32_cpu_rotate(void)
+{
+    if (!w32->current || !arch_ap_runners() || !find_thread(ready_here))
+        return;
+    struct w32_thread *cur = w32->current, *oldest = NULL, *t = cur;
+    int away = 0;
+    do {
+        if (is_away(t)) {
+            away++;
+            if (!oldest || t->cpu_since < oldest->cpu_since)
+                oldest = t;
+        }
+    } while ((t = t->next) != cur);
+    if (oldest && away >= arch_ap_runners() && hal_ticks_ms() - oldest->cpu_since >= CPU_SLICE_MS) {
+        oldest->cpu_recalled = true;
+        arch_ap_recall(oldest->cpu_ctx);
+    }
+}
+
+/* a thread came back while the first processor was running program code: its turn is now */
+void w32_cpu_back(void)
+{
+    struct w32_thread *t = w32->current && arch_ap_runners() ? find_thread(came_back) : NULL;
+    if (t)
+        switch_to(t);
+}
+
+/* before a thread is stopped, ended or looked at: it must not run anywhere */
+static void cpu_recall(struct w32_thread *t)
+{
+    arch_ap_recall(t->cpu_ctx);
+}
+
+/* every thread of a process, before it is torn down or set aside */
+void w32_cpu_recall_process(struct w32_process *p)
+{
+    struct w32_thread *t = p->threads;
+    if (t)
+        do
+            cpu_recall(t);
+        while ((t = t->next) != p->threads);
+}
+#endif
 
 static bool tls_attach(uint8_t *teb, int index)
 {
@@ -820,10 +1073,11 @@ HANDLE w32_create_thread(SIZE_T stack, void *start, void *param, DWORD flags, DW
     t->proc = w32;
     t->id = w32->next_tid;
     w32->next_tid += 4;
-    if (!t->stack || !(t->teb = make_teb(t)) || (w32->win64 && !(t->teb64 = w64_make_teb((uint32_t)t->stack, t->stack_size, t->id)))) {
+    if (!t->stack || !(t->teb = make_teb(t)) || (w32->win64 && !(t->teb64 = w64_make_teb((uint32_t)t->stack, t->stack_size, t->id, (uint32_t)t->teb)))) {
         w32_set_error(ERROR_NOT_ENOUGH_MEMORY);
         return NULL;
     }
+    fls_in_teb(t, t->teb);
     t->start = start;
     t->param = param;
     t->suspended = (flags & CREATE_SUSPENDED) ? 1 : 0;
@@ -862,6 +1116,9 @@ static BOOL WINAPI TerminateThread(HANDLE h, DWORD code)
         return FALSE;
     if (t == w32->current)
         finish(code);
+#ifdef __x86_64__
+    cpu_recall(t);
+#endif
     if (!t->done) {
         t->done = true;
         t->exit_code = code;
@@ -887,6 +1144,9 @@ static DWORD WINAPI SuspendThread(HANDLE h)
     if (!t)
         return 0xffffffffu;
     DWORD previous = (DWORD)t->suspended++;
+#ifdef __x86_64__
+    cpu_recall(t);
+#endif
     if (t == w32->current)
         w32_block();
     return previous;
@@ -914,6 +1174,9 @@ static DWORD WINAPI NtSuspendProcess(HANDLE h)
         if (t && !t->done)
             t->suspended++;
     while (t && (t = t->next) != p->threads);
+#ifdef __x86_64__
+    w32_cpu_recall_process(p);
+#endif
     if (p == w32 && w32->current)
         w32_block();
     return 0;

@@ -263,6 +263,9 @@ w64_longjmp:
     movdqu xmm15, [rcx + 240]
     jmp [rcx + 80]
 
+; These four touch nothing but the program's own memory: they run on whichever processor the thread is on (.aptext,
+; arch/x86/64/apthread.c), so a copy does not bring a thread back to the first one.
+section .aptext
 w64_memcpy:
     mov rax, rcx
     mov r9, rdi
@@ -314,6 +317,8 @@ w64_memset:
     mov rdi, r9
     mov rax, r10
     ret
+
+section .text
 
 ; CONTEXT (x64): ContextFlags 0x30, MxCsr 0x34, SegCs 0x38, SegSs 0x42, EFlags 0x44, Rax 0x78 .. R15 0xf0,
 ; Rip 0xf8, Xmm0 0x1a0. RtlCaptureContext describes its caller.
@@ -454,6 +459,7 @@ w64_unwind_ex:
     add rsp, 0x518
     ret
 
+section .aptext
 w64_strlen:
     mov rax, rcx
 .scan:
@@ -463,6 +469,221 @@ w64_strlen:
     jmp .scan
 .done:
     sub rax, rcx
+    ret
+
+; The most frequent tiny functions of kernel32 (kernel/win32/win64.c binds their import stubs here): no mode switches,
+; and a thread on another processor stays there through them (arch/x86/64/apthread.c). r11 holds the stub's
+; descriptor; with API tracing on, or when the kernel is needed, the call goes on through the gate with it.
+; CRITICAL_SECTION is used as kernel/win32/thread.c lays it out: +4 lock count, +8 recursion, +12 owner thread.
+extern w32_trace
+extern w32_precise_waits
+extern w32_word_waiters
+extern hal_tick_count
+extern hal_tick_rate
+
+%define SPINS 1000  ; looks at a held lock before asking the kernel to wait: its holder is likely on another processor
+%define FLS 0xfb4   ; in the 32-bit TEB: the thread's fiber-local slots (kernel/win32/thread.c)
+
+%define TEB32 0x1f00 ; in TEB64 (w64_make_teb): where the thread's 32-bit TEB is, which keeps last error and TLS slots
+
+%macro FAST 1
+global %1
+%1:
+    cmp byte [w32_trace], 0
+    jne w64_gate
+%endmacro
+
+FAST w64_fast_get_last_error
+    mov rax, [gs:TEB32]
+    mov eax, [rax + 0x34]
+    ret
+
+FAST w64_fast_set_last_error
+    mov rax, [gs:TEB32]
+    mov [rax + 0x34], ecx
+    mov [gs:0x68], ecx
+    ret
+
+FAST w64_fast_thread_id
+    mov eax, [gs:0x48]
+    ret
+
+FAST w64_fast_tls_get
+    cmp ecx, 64
+    jae w64_gate
+    mov ecx, ecx
+    mov rax, [gs:TEB32]
+    mov dword [rax + 0x34], 0
+    mov dword [gs:0x68], 0
+    mov eax, [rax + 0xe10 + rcx * 4]
+    ret
+
+FAST w64_fast_tls_set
+    cmp ecx, 64
+    jae w64_gate
+    mov ecx, ecx
+    mov rax, [gs:TEB32]
+    mov [rax + 0xe10 + rcx * 4], edx
+    mov eax, 1
+    ret
+
+FAST w64_fast_enter_cs
+    mov edx, [gs:0x48]
+    cmp [rcx + 12], edx
+    je .mine
+    mov r10d, SPINS
+.again:
+    xor eax, eax
+    lock cmpxchg [rcx + 12], edx
+    je .mine
+.held:
+    dec r10d
+    jz w64_gate                 ; held by another for long: the gate waits for it
+    pause
+    cmp dword [rcx + 12], 0
+    jne .held
+    jmp .again
+.mine:
+    inc dword [rcx + 8]
+    lock inc dword [rcx + 4]
+    ret
+
+FAST w64_fast_try_enter_cs
+    mov edx, [gs:0x48]
+    cmp [rcx + 12], edx
+    je .mine
+    xor eax, eax
+    lock cmpxchg [rcx + 12], edx
+    jne .held
+.mine:
+    inc dword [rcx + 8]
+    lock inc dword [rcx + 4]
+    mov eax, 1
+    ret
+.held:
+    xor eax, eax
+    ret
+
+FAST w64_fast_leave_cs
+    cmp byte [w32_precise_waits], 0
+    je w64_gate
+    cmp dword [w32_word_waiters], 0
+    jne w64_gate                ; a thread may be waiting for this one: the kernel tells it
+    mov edx, [gs:0x48]
+    cmp [rcx + 12], edx
+    jne .done
+    cmp dword [rcx + 8], 0
+    jle .done
+    lock dec dword [rcx + 4]
+    dec dword [rcx + 8]
+    jnz .done
+    xor eax, eax
+    xchg [rcx + 12], eax
+.done:
+    ret
+
+FAST w64_fast_tick_count
+    cmp dword [hal_tick_rate], 1000
+    jne w64_gate
+    mov rax, [hal_tick_count]
+    ret
+
+FAST w64_fast_performance_counter
+    cmp dword [hal_tick_rate], 1000
+    jne w64_gate
+    imul rax, [hal_tick_count], 1000
+    mov [rcx], rax
+    mov eax, 1
+    ret
+
+FAST w64_fast_fls_get
+    cmp ecx, 64
+    jae w64_gate
+    mov rax, [gs:TEB32]
+    mov eax, [rax + FLS]
+    test eax, eax
+    jz w64_gate
+    mov ecx, ecx
+    mov eax, [rax + rcx * 4]
+    ret
+
+; SRW locks: bit 0 held exclusively, the rest counts shared holders in steps of 2 (kernel/win32/thread.c)
+FAST w64_fast_srw_acquire
+    mov r10d, SPINS
+    mov edx, 1
+.again:
+    xor eax, eax
+    lock cmpxchg [rcx], edx
+    je .done
+.held:
+    dec r10d
+    jz w64_gate
+    pause
+    cmp dword [rcx], 0
+    jne .held
+    jmp .again
+.done:
+    ret
+
+FAST w64_fast_srw_try
+    mov edx, 1
+    xor eax, eax
+    lock cmpxchg [rcx], edx
+    sete al
+    movzx eax, al
+    ret
+
+FAST w64_fast_srw_release
+    cmp byte [w32_precise_waits], 0
+    je w64_gate
+    cmp dword [w32_word_waiters], 0
+    jne w64_gate
+    mov dword [rcx], 0
+    ret
+
+FAST w64_fast_srw_acquire_shared
+    mov r10d, SPINS
+.again:
+    mov eax, [rcx]
+    test eax, 1
+    jnz .held
+    lea edx, [rax + 2]
+    lock cmpxchg [rcx], edx
+    jne .again
+    ret
+.held:
+    dec r10d
+    jz w64_gate
+    pause
+    jmp .again
+
+FAST w64_fast_srw_try_shared
+.again:
+    mov eax, [rcx]
+    test eax, 1
+    jnz .no
+    lea edx, [rax + 2]
+    lock cmpxchg [rcx], edx
+    jne .again
+    mov eax, 1
+    ret
+.no:
+    xor eax, eax
+    ret
+
+FAST w64_fast_srw_release_shared
+    cmp byte [w32_precise_waits], 0
+    je w64_gate
+    cmp dword [w32_word_waiters], 0
+    jne w64_gate
+.again:
+    mov eax, [rcx]
+    cmp eax, 2
+    jb .done
+    lea edx, [rax - 2]
+    lock cmpxchg [rcx], edx
+    jne .again
+.done:
     ret
 
 section .data

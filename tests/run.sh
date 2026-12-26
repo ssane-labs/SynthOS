@@ -789,8 +789,8 @@ passwd -p topsecret bob
 password for bob updated
 userdel bob
 user bob deleted
-winmem | grep -c verified
-1
+winmem
+blocks, verified
 mem | grep Paging
 Paging  PAE
 winthread | head -n 1
@@ -1145,6 +1145,8 @@ spawn64
 spawn64 held=ping child=7010 map=pong dll32=0/193 overlapped=1 3 678
 sock6
 sock6 ok=1 family=23 len=28 port=1 recv=hi6 peer=::1 afd=AFD
+sock6 | grep acceptex
+sock6 acceptex pending=1 completed=1 data=ping named=1 back=pong owner=1
 cat '/mnt/hdb/Long Name Note.txt'
 hello from fat
 mkdir '/mnt/hdb/My Folder'; echo saved > '/mnt/hdb/My Folder/Mixed Case.txt'; cat '/mnt/hdb/my folder/mixed case.txt'
@@ -1626,6 +1628,14 @@ if [ "$KERNEL64" = 1 ]; then
     sed -i -e 's/^Paging  PAE$/Paging  4-level/' -e 's/ afd=AFD$/ afd=1/' "$work/cases"
     # NVIDIA cards: none in QEMU; a video BIOS laid out like a GTX 1660 Ti's from a file (tests/nvrom.py)
     cat >> "$work/cases" <<'EOF'
+mf64 | grep attributes
+mf64 attributes u=7 q=1 d=2.5 guid=1 text=name blob=abcd missing=c00d36e6 copied=6 same=1
+mf64 | grep stream
+mf64 stream id=3 types=1 type=1 video=1
+mf64 | grep sample
+mf64 sample max=16 total=6 joined=onetwo untimed=c00d36c8 time=1234
+mf64 | grep released
+mf64 queue=c00d3e80 released=1
 gpu
 no NVIDIA graphics card
 gpu /mnt/hdb/gtx.rom | grep "video BIOS"
@@ -1656,6 +1666,23 @@ grep "monitor64 target" /tmp/mon.txt
 monitor64 target 0 "QEMU Monitor" edid 1 maker RHT product 1234, source 0 \\.\DISPLAY1, 60/1 Hz
 grep "monitor64 query" /tmp/mon.txt
 monitor64 query 0 1 paths 2 modes
+EOF
+    # a stand-in display miniport: it registers with \Device\DxgKrnl the way a Windows graphics driver does
+    [ "$NO_WIN32" != 1 ] && [ "$NO_WIN64" != 1 ] && cat >> "$work/cases" <<'EOF'
+kdxg64 > /tmp/kdxg.txt; grep "kdxg start" /tmp/kdxg.txt
+kdxg start 1 err 0
+grep "kdxg stop" /tmp/kdxg.txt
+kdxg stop 1
+mkdir -p /tmp/gpu/nv_test; cp /apps/synthdxg.sys /tmp/gpu/nv_test; gpudriver start /tmp/gpu/nv_test/synthdxg.sys /tmp/gpu.log | grep -c "done: the log"
+1
+grep -c "the card started: 1 picture sources, 1 outputs" /tmp/gpu.log
+1
+grep -c "DxgkCbGetHandleData, which is not implemented" /tmp/gpu.log
+1
+gpudriver stop
+the driver is stopped
+grep -c "DxgkDdiStopDevice returned 0" /tmp/gpu.log
+1
 EOF
     # a Windows kernel driver (synthtst.sys) in the driver host, through the service manager and DeviceIoControl
     [ "$NO_WIN32" != 1 ] && [ "$NO_WIN64" != 1 ] && cat >> "$work/cases" <<'EOF'
@@ -2417,12 +2444,12 @@ left-0-0
 EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|xinput64|monitor64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|mf64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kdxg64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|xinput64|monitor64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
         "$work/cases" | sed -e 's|^1  /tmp/auto.txt$|  /tmp/auto.txt|' > "$work/cases.native" &&
         mv "$work/cases.native" "$work/cases"
 elif [ "$NO_WIN64" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|xinput64|monitor64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|mf64|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kdxg64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|xinput64|monitor64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
         "$work/cases" > "$work/cases.native" && mv "$work/cases.native" "$work/cases"
 fi
 
@@ -2503,6 +2530,37 @@ fi
 if [ -n "$foreign" ] && grep -q inside "$work/spare.img"; then
     fail=$((fail + 1))
     echo "  FAIL  plain text on the encrypted drive"
+fi
+
+# program threads on several processors (arch/x86/64/apthread.c): a boot of its own, with four of them
+if [ "$KERNEL64" = 1 ] && [ "$NO_WIN32" != 1 ]; then
+    programs="smp32"
+    [ "$NO_WIN64" != 1 ] && programs="smp64 smp32"
+    cp "$image" "$work/smp.img"
+    { for p in $programs; do printf '%s\n%s crash\n' "$p" "$p"; done; printf 'config w32smp off\nsmp32\nshutdown\n'; } |
+        timeout 300 "$qemu" -drive format=raw,file="$work/smp.img" -m 256 -smp 4 -display none -serial stdio \
+            > "$work/smp.out" 2>&1
+    {
+        for p in $programs; do
+            printf '%s\n' "$p processors=4 used=" "$p ran on several processors" "$p computed right" \
+                "$p shared locked=1800 atomic=5400 memory=right" "$p locked=8000 tls, ids and last errors right" \
+                "$p written=2000 clocks, fls, shared locks and heap right" \
+                "$p crowd of 24 ran=24" "$p thread stopped=1 resumed=1 ended=1 code=5" "$p leaving" \
+                "$p.exe: crashed: access violation"
+        done
+        echo "smp32 processors=1 used=1"
+    } > "$work/smp.expect"
+    missing=0
+    while IFS= read -r expected; do
+        if grep -qF -- "$expected" "$work/smp.out"; then
+            pass=$((pass + 1))
+        else
+            fail=$((fail + 1))
+            missing=1
+            printf '  FAIL  with 4 processors\n        expected: %s\n' "$expected"
+        fi
+    done < "$work/smp.expect"
+    [ "$missing" = 1 ] && cat "$work/smp.out"
 fi
 
 if [ "$fail" -ne 0 ]; then

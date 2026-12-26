@@ -94,7 +94,7 @@ KERNEL_SRC := $(filter-out kernel/gui/optional/%,$(KERNEL_SRC))
 MOD_BIN    := $(MOD_SRC:kernel/gui/optional/%.c=$(OUT)/modules/system/apps/%.sxm)
 KERNEL_ASM := arch/x86/entry.asm arch/x86/isr.asm arch/x86/win32.asm arch/x86/long.asm
 ifneq ($(X64),)
-KERNEL_ASM := arch/x86/64/entry.asm arch/x86/64/isr.asm $(if $(filter 1,$(W32)),arch/x86/64/win32.asm arch/x86/64/w64.asm)
+KERNEL_ASM := arch/x86/64/entry.asm arch/x86/64/isr.asm arch/x86/64/apthunk.asm $(if $(filter 1,$(W32)),arch/x86/64/win32.asm arch/x86/64/w64.asm)
 endif
 NASM_OBJ   := $(if $(X64),elf64,elf32)
 KERNEL_OBJ := $(KERNEL_SRC:%.c=$(OUT)/obj/%.o) $(KERNEL_ASM:%.asm=$(OUT)/obj/%.o) $(OUT)/obj/biosblob.o \
@@ -424,6 +424,8 @@ else
 	@cp programs/win32/prebuilt/$(@F) $@
 endif
 
+$(BUILD)/rootfs/apps/smp32.exe: programs/win64/smp64.c # the 32-bit build of the same source
+
 # Programs built the way Microsoft's compiler builds them (MSVC C++ exceptions), with clang and lld-link.
 $(BUILD)/rootfs/apps/%.exe: programs/win32/msvc/%.cpp programs/win32/msvc/msvcrt.def
 	@mkdir -p $(@D)
@@ -455,6 +457,7 @@ $(BUILD)/rootfs/apps/dll64.exe: $(BUILD)/rootfs/apps/tls64.dll
 $(BUILD)/rootfs/apps/kdrv64.exe: $(BUILD)/rootfs/apps/synthtst.sys
 $(BUILD)/rootfs/apps/kdrvhw64.exe: $(BUILD)/rootfs/apps/synthhw.sys
 $(BUILD)/rootfs/apps/kpnp64.exe: $(BUILD)/rootfs/apps/synthpnp.sys
+$(BUILD)/rootfs/apps/kdxg64.exe: $(BUILD)/rootfs/apps/synthdxg.sys
 $(BUILD)/rootfs/apps/kmdf64.exe: $(BUILD)/rootfs/apps/synthkmdf.sys
 $(BUILD)/rootfs/apps/ksys64.exe: $(BUILD)/rootfs/apps/synthsys.sys
 $(BUILD)/rootfs/apps/kflt64.exe: $(BUILD)/rootfs/apps/synthflt.sys
@@ -466,7 +469,7 @@ $(BUILD)/rootfs/apps/kusb64.exe: $(BUILD)/rootfs/apps/synthusb.sys
 $(BUILD)/rootfs/apps/khid64.exe: $(BUILD)/rootfs/apps/synthhid.sys
 
 # Windows kernel drivers for the driver host (kernel/ntk)
-$(BUILD)/rootfs/apps/synthtst.sys $(BUILD)/rootfs/apps/synthhw.sys $(BUILD)/rootfs/apps/synthpnp.sys $(BUILD)/rootfs/apps/synthsys.sys: $(BUILD)/rootfs/apps/%.sys: programs/win64/drv/%.c
+$(BUILD)/rootfs/apps/synthtst.sys $(BUILD)/rootfs/apps/synthhw.sys $(BUILD)/rootfs/apps/synthpnp.sys $(BUILD)/rootfs/apps/synthsys.sys $(BUILD)/rootfs/apps/synthdxg.sys: $(BUILD)/rootfs/apps/%.sys: programs/win64/drv/%.c
 	@mkdir -p $(@D)
 ifneq ($(W64CC),)
 	@echo "  W64CC   $< (driver)"

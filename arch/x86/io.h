@@ -209,6 +209,12 @@ struct cpu_info {
 
 void cpu_ap_init(int index);
 void cpu_set_gate(int vector, uintptr_t handler);
+
+/* inter-processor interrupts */
+#define AP_WAKE_VECTOR 0xf0    /* work for a sleeping processor (smp.c) */
+#define AP_NOTIFY_VECTOR 0xf1  /* to the first: a program thread came back (apthread.c) */
+#define AP_CONTROL_VECTOR 0xf2 /* to a processor running a thread: stop or give it back */
+#define AP_SPURIOUS_VECTOR 0xff
 void *vmm_map_uncached(uint64_t phys, size_t size);
 
 void cpu_init(void);
@@ -317,6 +323,28 @@ void resume_register(const char *name, bool (*fn)(void));
 /* the start-up code (smpboot.asm) in its page below 1 MB: processors take stacks[first..max) and call entry */
 uint32_t smp_trampoline(void (*entry)(int), void **stacks, int first, int max);
 void smp_resume(void);
+
+#ifdef __x86_64__
+/* smp.c */
+uint32_t smp_apic_id(void);
+void smp_ipi(uint32_t apic_id, uint32_t vector);
+void smp_nmi(uint32_t apic_id);
+void smp_eoi_local(void);
+/* apthread.c: program threads on the other processors */
+void ap_thread_hello(int index);
+bool ap_thread_poll(int index);
+void ap_threads_setup(void);
+void ap_threads_reset(void);
+void arch_ap_pause(void); /* around page table changes; they nest */
+void arch_ap_unpause(void);
+/* cpu.c: the frame of the interrupt the first processor is in, NULL outside one */
+struct regs *cpu_irq_frame(void);
+/* paging.c: the page tables a processor running a program sees */
+struct vmm_space;
+bool vmm_ap_init(void);
+uint64_t vmm_ap_view(const struct vmm_space *s, uint64_t *pml4, uint64_t *pdpt, uint64_t *pd);
+uint64_t vmm_kernel_root(void);
+#endif
 void cpu_resume(void);
 void pit_resume(void);
 bool acpi_s3_ready(char *why, size_t cap);

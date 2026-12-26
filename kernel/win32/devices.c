@@ -588,7 +588,7 @@ static const struct w32_export probe_winmm[] = {
 };
 
 /* The connection tables: MIB rows of the kernel's IPv4 sockets (addresses and ports in network order). Table classes
-   up to 2 are the basic rows, the others add the owning process, which is the system's. */
+   up to 2 are the basic rows, the others add the owning process (Steam lets only its own web helper connect). */
 static DWORD socket_table(void *table, DWORD *size, bool tcp, bool owner)
 {
     struct net_socket_info list[NET_MAX_SOCKETS];
@@ -611,7 +611,7 @@ static DWORD socket_table(void *table, DWORD *size, bool tcp, bool owner)
                     row[c++] = net_htons(list[i].remote_port);
                 }
                 if (owner)
-                    row[c++] = 4;
+                    row[c++] = list[i].owner ? list[i].owner : 4;
                 memcpy((uint8_t *)table + 4 + k * cols * 4, row, cols * 4);
             }
             k++;

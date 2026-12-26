@@ -285,6 +285,11 @@ def main():
         out = m.run("dmesg | grep sleep")
         expect("processors after sleep", "2 processors after sleep", out)
         expect("time after sleep", "sleep: awake after", out)
+        # program threads go to the other processor again after the sleep (64-bit kernel, built with Windows programs)
+        if "serial32" not in sys.argv[1]:
+            out = m.run("smp32", 120)
+            if "command not found" not in out:
+                expect("program threads on both processors after sleep", "smp32 ran on several processors", out)
         # the fixed power button: the shell shuts down
         with m.lock:
             start = len(m.out)

@@ -26,6 +26,7 @@
 #define P_OWNED 0x200ull
 #define P_COW 0x400ull
 #define P_ADDR 0x000ffffffffff000ull
+#define P_NX (1ull << 63)
 #define LARGE (2ull << 20)
 #define DIRECT 0xffff800000000000ull
 #define HEAP_VIRT 0xc0000000ull
@@ -112,6 +113,16 @@ static void flush_range(uint64_t va, uint64_t size)
     for (uint64_t off = 0; off < size; off += 4096)
         invlpg(va + off);
 }
+
+/* Processors running program threads stop while a mapping goes away or changes, and load the tables anew after:
+   AP_STOPPED at the top of the function that does it. */
+static void ap_go(int *unused)
+{
+    UNUSED(unused);
+    arch_ap_unpause();
+}
+
+#define AP_STOPPED int ap_stopped __attribute__((cleanup(ap_go), unused)) = (arch_ap_pause(), 0)
 
 static bool user_low(uint64_t va)
 {
@@ -297,6 +308,7 @@ void *vmm_map_framebuffer(uint64_t phys, size_t size)
 
 int vmm_map(uintptr_t vaddr, void *memory, size_t size)
 {
+    AP_STOPPED;
     if (!enabled || (vaddr & 4095) || ((uintptr_t)memory & 4095))
         return -1;
     for (size_t off = 0; off < size; off += 4096) {
@@ -313,6 +325,7 @@ int vmm_map(uintptr_t vaddr, void *memory, size_t size)
 
 void vmm_unmap(uintptr_t vaddr, size_t size)
 {
+    AP_STOPPED;
     for (size_t off = 0; off < size; off += 4096) {
         uint64_t *e = pte(vaddr + off, false);
         if (e)
@@ -499,6 +512,7 @@ void vmm_big_free(void *ptr, size_t size)
 
 int vmm_map_frames(uintptr_t vaddr, const uint32_t *pfns, size_t n)
 {
+    AP_STOPPED;
     if (!enabled || (vaddr & 4095))
         return -1;
     for (size_t i = 0; i < n; i++) {
@@ -517,6 +531,7 @@ int vmm_map_frames(uintptr_t vaddr, const uint32_t *pfns, size_t n)
    pages): user pages the space does not own, so tearing the space down leaves the frames alone */
 int vmm_map_user_phys(uintptr_t vaddr, uint64_t phys, uint32_t uncached)
 {
+    AP_STOPPED;
     if (!enabled || (vaddr & 4095) || (phys & 4095))
         return -1;
     uint64_t *e = pte(vaddr, true);
@@ -525,6 +540,45 @@ int vmm_map_user_phys(uintptr_t vaddr, uint64_t phys, uint32_t uncached)
     *e = (phys & P_ADDR) | P_PRESENT | P_WRITE | P_USER | (uncached ? P_PWT | P_PCD : 0);
     flush_range(vaddr, 4096);
     return 0;
+}
+
+/* ---- processors running program threads (apthread.c) ----
+
+   Such a processor runs on a view of the thread's space: the same page tables below, but its own top level, directory
+   pointers and the directory that holds the kernel, with everything of the kernel no-execute except .aptext. */
+
+extern const uint8_t __aptext_start[], __aptext_end[];
+static uint64_t ap_pt[512] __attribute__((aligned(4096))); /* the 2 MiB page with .aptext, in 4 KiB pages */
+
+bool vmm_ap_init(void)
+{
+    uint64_t start = (uintptr_t)__aptext_start & ~(LARGE - 1);
+    for (int i = 0; i < 512; i++) {
+        uint64_t va = start + (uint64_t)i * 4096;
+        bool code = va >= (uintptr_t)__aptext_start && va < (uintptr_t)__aptext_end;
+        ap_pt[i] = (va - KERNEL_OFFSET) | P_PRESENT | P_WRITE | (code ? 0 : P_NX);
+    }
+    return enabled;
+}
+
+uint64_t vmm_kernel_root(void)
+{
+    return vmm_phys(boot_pml4);
+}
+
+uint64_t vmm_ap_view(const struct vmm_space *s, uint64_t *pml4, uint64_t *pdpt, uint64_t *pd)
+{
+    for (int i = 0; i < 512; i++) {
+        pml4[i] = i >= 256 && (s->pml4[i] & P_PRESENT) ? s->pml4[i] | P_NX : s->pml4[i];
+        pdpt[i] = s->pdpt[i];
+        pd[i] = i >= (int)((KERNEL_OFFSET >> 21) & 511) && (s->dirs[2][i] & P_PRESENT) ? s->dirs[2][i] | P_NX
+                                                                                     : s->dirs[2][i];
+    }
+    pd[((uintptr_t)__aptext_start >> 21) & 511] = vmm_phys(ap_pt) | P_PRESENT | P_WRITE;
+    pdpt[2] = vmm_phys(pd) | P_PRESENT | P_WRITE | P_USER;
+    pdpt[3] |= P_NX; /* the kernel heap: stubs, and the stacks, whose code the first processor runs */
+    pml4[0] = vmm_phys(pdpt) | P_PRESENT | P_WRITE | P_USER;
+    return vmm_phys(pml4);
 }
 
 uint32_t vmm_long_mode_root(void)
@@ -578,6 +632,7 @@ bool vmm_high_fault(uint64_t address)
 
 int vmm_high_alias(uint64_t vaddr, uintptr_t low)
 {
+    AP_STOPPED;
     uint64_t e = pte_value(low & ~4095ull);
     uint64_t *p = (e & P_PRESENT) ? high_pte(vaddr, true) : NULL;
     if (!p)
@@ -590,6 +645,7 @@ int vmm_high_alias(uint64_t vaddr, uintptr_t low)
    it needs goes into every existing space as well as the boot one new spaces copy */
 int vmm_kernel_alias(uint64_t vaddr, uintptr_t low)
 {
+    AP_STOPPED;
     uint64_t e = pte_value(low & ~4095ull);
     unsigned slot = (unsigned)((vaddr >> 39) & 511);
     if (!(e & P_PRESENT) || slot < 257 || vaddr >> 48 != 0xffff)
@@ -611,6 +667,7 @@ int vmm_kernel_alias(uint64_t vaddr, uintptr_t low)
 
 void vmm_high_unmap(uint64_t vaddr, uint64_t size)
 {
+    AP_STOPPED;
     bool any = false;
     for (uint64_t v = vaddr & ~4095ull; v < vaddr + size;) {
         uint64_t *p = high_pte(v, false);
@@ -767,12 +824,14 @@ void vmm_space_set_commit(uintptr_t start, size_t size)
 
 void vmm_release(uintptr_t start, size_t size)
 {
+    AP_STOPPED;
     release_range(current_space, start, start + size, false);
     flush_range(start, size);
 }
 
 int vmm_map_pages(uintptr_t vaddr, void *const *pages, size_t count, bool cow)
 {
+    AP_STOPPED;
     if (!enabled || (vaddr & 4095))
         return -1;
     for (size_t i = 0; i < count; i++) {
@@ -789,6 +848,7 @@ int vmm_map_pages(uintptr_t vaddr, void *const *pages, size_t count, bool cow)
 
 void vmm_make_cow(uintptr_t vaddr, size_t size)
 {
+    AP_STOPPED;
     for (uintptr_t v = vaddr & ~4095ull; v < vaddr + size; v += 4096) {
         uint64_t *e = pte(v, false);
         if (e && (*e & P_PRESENT) && !(*e & P_OWNED))
@@ -799,6 +859,7 @@ void vmm_make_cow(uintptr_t vaddr, size_t size)
 
 size_t vmm_take_dirty(uintptr_t vaddr, size_t count, uint8_t *dirty)
 {
+    AP_STOPPED;
     size_t n = 0;
     uint64_t va = vaddr & ~4095ull;
     for (size_t i = 0; i < count;) {
@@ -823,6 +884,7 @@ bool vmm_cow_fault(uintptr_t address)
     uint64_t *e = enabled ? pte(v, false) : NULL;
     if (!e || !(*e & P_PRESENT) || !(*e & P_COW))
         return false;
+    AP_STOPPED;
     void *page = kmalloc_pages_uninit(4096);
     if (!page)
         return false;

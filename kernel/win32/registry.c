@@ -548,6 +548,8 @@ static void seed_machine(struct reg_key *m)
     walk(m, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths", true, NULL);
     seed_processors(m);
     seed_interfaces(m);
+    walk(m, "SYSTEM\\CurrentControlSet\\Control\\Class", true, NULL); /* drivers expect both to be there */
+    walk(m, "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", true, NULL);
     struct reg_key *po = walk(m, "SYSTEM\\CurrentControlSet\\Control\\ProductOptions", true, NULL);
     if (po)
         set_string(po, "ProductType", REG_SZ, "WinNT", true);

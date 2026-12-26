@@ -300,6 +300,20 @@ int net_accept(int id, uint32_t *ip, uint16_t *port)
     return child;
 }
 
+/* Puts a connection that net_accept handed out into a socket the program made before (Windows AcceptEx). */
+int net_move(int from, int to)
+{
+    struct sock *c = get(from), *s = get(to);
+    if (!c || !s || c == s)
+        return E_BADF;
+    if (s->type != NET_TCP || s->state != TCP_CLOSED)
+        return E_INVAL;
+    tcp_release(s);
+    *s = *c;
+    memset(c, 0, sizeof(*c));
+    return 0;
+}
+
 long net_send(int id, const void *buf, size_t n)
 {
     struct sock *s = get(id);

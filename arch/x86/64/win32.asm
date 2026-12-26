@@ -93,11 +93,19 @@ crt_eh_prolog:
     ret
 
 ; The most frequent tiny functions run here in the program's own mode, without the two mode switches of the gate.
+; They are in .aptext, so a thread on another processor stays there through them (arch/x86/64/apthread.c).
 ; Each falls back to the gate (its index in w32_fast_index, set by w32_gate_init) when API tracing is on or the case
 ; needs the kernel.
 extern w32_trace
 extern w32_precise_waits
 extern w32_word_waiters
+extern hal_tick_count
+extern hal_tick_rate
+
+%define SPINS 1000  ; looks at a held lock before asking the kernel to wait: its holder is likely on another processor
+%define FLS 0xfb4   ; in the TEB: the thread's fiber-local slots (kernel/win32/thread.c)
+
+section .aptext exec progbits alloc nowrite align=16
 
 %macro SLOW 1
     push dword [w32_fast_index + %1 * 4]
@@ -162,9 +170,24 @@ fast_enter_cs:
     mov edx, [fs:0x24]
     cmp [ecx + 12], edx
     je .mine
+    push ebx
+    mov ebx, SPINS
+.again:
     xor eax, eax
     lock cmpxchg [ecx + 12], edx
-    jne .slow
+    je .got
+.held:
+    dec ebx
+    jz .wait
+    pause
+    cmp dword [ecx + 12], 0
+    jne .held
+    jmp .again
+.wait:
+    pop ebx
+    jmp .slow
+.got:
+    pop ebx
 .mine:
     inc dword [ecx + 8]
     lock inc dword [ecx + 4]
@@ -194,6 +217,27 @@ fast_leave_cs:
     ret 4
 .slow:
     SLOW 6
+
+fast_try_enter_cs:
+    cmp byte [w32_trace], 0
+    jne .slow
+    mov ecx, [esp + 4]
+    mov edx, [fs:0x24]
+    cmp [ecx + 12], edx
+    je .mine
+    xor eax, eax
+    lock cmpxchg [ecx + 12], edx
+    jne .held
+.mine:
+    inc dword [ecx + 8]
+    lock inc dword [ecx + 4]
+    mov eax, 1
+    ret 4
+.held:
+    xor eax, eax
+    ret 4
+.slow:
+    SLOW 12
 
 ; msvcrt (cdecl): the caller pops the arguments
 fast_memmove:
@@ -290,17 +334,206 @@ fast_strcmp:
 .slow:
     SLOW 10
 
+fast_tick_count:
+    cmp byte [w32_trace], 0
+    jne .slow
+    cmp dword [hal_tick_rate], 1000
+    jne .slow
+    mov eax, [hal_tick_count]
+    ret
+.slow:
+    SLOW 13
+
+fast_tick_count64:
+    cmp byte [w32_trace], 0
+    jne .slow
+    cmp dword [hal_tick_rate], 1000
+    jne .slow
+.again:
+    mov edx, [hal_tick_count + 4]
+    mov eax, [hal_tick_count]
+    cmp edx, [hal_tick_count + 4]
+    jne .again
+    ret
+.slow:
+    SLOW 14
+
+fast_time_get_time:
+    cmp byte [w32_trace], 0
+    jne .slow
+    cmp dword [hal_tick_rate], 1000
+    jne .slow
+    mov eax, [hal_tick_count]
+    ret
+.slow:
+    SLOW 15
+
+fast_performance_counter:
+    cmp byte [w32_trace], 0
+    jne .slow
+    cmp dword [hal_tick_rate], 1000
+    jne .slow
+.again:
+    mov ecx, [hal_tick_count + 4]
+    mov eax, [hal_tick_count]
+    cmp ecx, [hal_tick_count + 4]
+    jne .again
+    mov edx, 1000
+    mul edx
+    imul ecx, ecx, 1000
+    add edx, ecx
+    mov ecx, [esp + 4]
+    mov [ecx], eax
+    mov [ecx + 4], edx
+    mov eax, 1
+    ret 4
+.slow:
+    SLOW 16
+
+fast_fls_get:
+    cmp byte [w32_trace], 0
+    jne .slow
+    mov ecx, [esp + 4]
+    cmp ecx, 64
+    jae .slow
+    mov eax, [fs:FLS]
+    test eax, eax
+    jz .slow
+    mov eax, [eax + ecx * 4]
+    ret 4
+.slow:
+    SLOW 17
+
+; SRW locks: bit 0 held exclusively, the rest counts shared holders in steps of 2 (kernel/win32/thread.c)
+fast_srw_acquire:
+    cmp byte [w32_trace], 0
+    jne .slow
+    mov ecx, [esp + 4]
+    push ebx
+    mov ebx, SPINS
+    mov edx, 1
+.again:
+    xor eax, eax
+    lock cmpxchg [ecx], edx
+    je .got
+.held:
+    dec ebx
+    jz .wait
+    pause
+    cmp dword [ecx], 0
+    jne .held
+    jmp .again
+.got:
+    pop ebx
+    ret 4
+.wait:
+    pop ebx
+.slow:
+    SLOW 18
+
+fast_srw_try:
+    cmp byte [w32_trace], 0
+    jne .slow
+    mov ecx, [esp + 4]
+    mov edx, 1
+    xor eax, eax
+    lock cmpxchg [ecx], edx
+    sete al
+    movzx eax, al
+    ret 4
+.slow:
+    SLOW 19
+
+fast_srw_release:
+    cmp byte [w32_trace], 0
+    jne .slow
+    cmp byte [w32_precise_waits], 0
+    je .slow
+    cmp dword [w32_word_waiters], 0
+    jne .slow
+    mov ecx, [esp + 4]
+    mov dword [ecx], 0
+    ret 4
+.slow:
+    SLOW 20
+
+fast_srw_acquire_shared:
+    cmp byte [w32_trace], 0
+    jne .slow
+    mov ecx, [esp + 4]
+    push ebx
+    mov ebx, SPINS
+.again:
+    mov eax, [ecx]
+    test eax, 1
+    jnz .held
+    lea edx, [eax + 2]
+    lock cmpxchg [ecx], edx
+    jne .again
+    pop ebx
+    ret 4
+.held:
+    dec ebx
+    jz .wait
+    pause
+    jmp .again
+.wait:
+    pop ebx
+.slow:
+    SLOW 21
+
+fast_srw_try_shared:
+    cmp byte [w32_trace], 0
+    jne .slow
+    mov ecx, [esp + 4]
+.again:
+    mov eax, [ecx]
+    test eax, 1
+    jnz .no
+    lea edx, [eax + 2]
+    lock cmpxchg [ecx], edx
+    jne .again
+    mov eax, 1
+    ret 4
+.no:
+    xor eax, eax
+    ret 4
+.slow:
+    SLOW 22
+
+fast_srw_release_shared:
+    cmp byte [w32_trace], 0
+    jne .slow
+    cmp byte [w32_precise_waits], 0
+    je .slow
+    cmp dword [w32_word_waiters], 0
+    jne .slow
+    mov ecx, [esp + 4]
+.again:
+    mov eax, [ecx]
+    cmp eax, 2
+    jb .done
+    lea edx, [eax - 2]
+    lock cmpxchg [ecx], edx
+    jne .again
+.done:
+    ret 4
+.slow:
+    SLOW 23
+
 section .rodata
 global w32_fast_code
 w32_fast_code:
     dd fast_get_last_error, fast_set_last_error, fast_thread_id, fast_tls_get, fast_tls_set, fast_enter_cs
     dd fast_leave_cs, fast_memmove, fast_memset, fast_strlen, fast_strcmp
-    dd fast_memmove
+    dd fast_memmove, fast_try_enter_cs, fast_tick_count, fast_tick_count64, fast_time_get_time
+    dd fast_performance_counter, fast_fls_get, fast_srw_acquire, fast_srw_try, fast_srw_release
+    dd fast_srw_acquire_shared, fast_srw_try_shared, fast_srw_release_shared
 
 section .data
 global w32_fast_index
 w32_fast_index:
-    times 12 dd 0
+    times 24 dd 0
 
 section .text
 

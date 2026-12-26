@@ -11,6 +11,10 @@
 static char ring[CONFIG_LOG_SIZE];
 static size_t ring_len;
 static bool to_serial;
+#ifdef __x86_64__
+static uint64_t ring_total; /* every byte ever appended: where a follower of the log has got to */
+void (*log_follow)(bool panicking);
+#endif
 
 static void ring_append(const char *s, size_t n)
 {
@@ -28,7 +32,23 @@ static void ring_append(const char *s, size_t n)
     }
     memcpy(ring + ring_len, s, n);
     ring_len += n;
+#ifdef __x86_64__
+    ring_total += n;
+#endif
 }
+
+#ifdef __x86_64__
+size_t log_since(uint64_t *from, char *buf, size_t cap)
+{
+    uint64_t first = ring_total - ring_len;
+    if (*from < first)
+        *from = first; /* lines the ring has dropped by now */
+    size_t n = MIN((size_t)(ring_total - *from), cap);
+    memcpy(buf, ring + (size_t)(*from - first), n);
+    *from += n;
+    return n;
+}
+#endif
 
 void klog(const char *fmt, ...)
 {
@@ -85,6 +105,10 @@ void panic(const char *fmt, ...)
     kvsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
     klog("PANIC: %s", msg);
+#ifdef __x86_64__
+    if (log_follow && !twice)
+        log_follow(true);
+#endif
     /* the desktop shows a stop page, as Windows does: what happened, a countdown to the restart, Enter to
        restart at once and Esc to hold the countdown (to read or photograph the page) */
     if (panic_page && !twice) {

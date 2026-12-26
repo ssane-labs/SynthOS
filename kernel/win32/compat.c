@@ -339,8 +339,8 @@ static DWORD WINAPI NtQuerySystemInformation(int cls, void *out, ULONG len, ULON
     case 5: /* SystemProcessInformation */
         need = process_list(NULL, 0, pe64);
         break;
-    case 8: /* SystemProcessorPerformanceInformation, one processor */
-        need = 48;
+    case 8: /* SystemProcessorPerformanceInformation */
+        need = 48 * w32_cpus();
         break;
     case 23: /* SystemInterruptInformation: no interrupt counts kept */
         need = 24;
@@ -385,13 +385,13 @@ static DWORD WINAPI NtQuerySystemInformation(int cls, void *out, ULONG len, ULON
         put32(buf + 24, 0x10000);
         put_ptr(buf + (pe64 ? 32 : 28), 0x10000, pe64);
         put_ptr(buf + (pe64 ? 40 : 32), pe64 ? 0x7ffffffeffffull : 0x7ffeffffu, pe64);
-        put_ptr(buf + (pe64 ? 48 : 36), 1, pe64);
-        buf[pe64 ? 56 : 40] = 1;
+        put_ptr(buf + (pe64 ? 48 : 36), w32_cpu_mask(), pe64);
+        buf[pe64 ? 56 : 40] = (uint8_t)w32_cpus();
         break;
     case 1:
         buf[0] = pe64 ? 9 : 0;
         buf[2] = 6;
-        buf[6] = 1;
+        buf[6] = (uint8_t)w32_cpus();
         break;
     case 2:
         put32(buf + 44, (uint32_t)(hs.free / 4096));
@@ -407,7 +407,8 @@ static DWORD WINAPI NtQuerySystemInformation(int cls, void *out, ULONG len, ULON
         process_list(buf, len, pe64);
         break;
     case 8:
-        memcpy(buf + 8, &up, 8);
+        for (uint32_t i = 0; i < w32_cpus(); i++)
+            memcpy(buf + i * 48 + 8, &up, 8);
         break;
     default:
         break;

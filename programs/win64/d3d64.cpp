@@ -329,6 +329,14 @@ int main(int argc, char **argv)
         !d9.TextureCubeFaceRenderTargetWithNonCubeDepthStencilSupported || !th.DriverConcurrentCreates ||
         dbl.DoublePrecisionFloatShaderOps)
         newer = 0;
+    /* unordered access: R32_UINT reads, stores and does every unsigned atomic, R32_FLOAT reads and stores */
+    D3D11_FEATURE_DATA_FORMAT_SUPPORT2 u32 = {DXGI_FORMAT_R32_UINT}, f32 = {DXGI_FORMAT_R32_FLOAT},
+                                       rgba = {DXGI_FORMAT_R8G8B8A8_UNORM};
+    if (FAILED(dev->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &u32, sizeof(u32))) ||
+        FAILED(dev->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &f32, sizeof(f32))) ||
+        FAILED(dev->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &rgba, sizeof(rgba))) ||
+        u32.OutFormatSupport2 != 0xef || f32.OutFormatSupport2 != 0xc0 || rgba.OutFormatSupport2 != 0x80)
+        newer = 0;
     IDXGIOutput6 *out6 = NULL;
     IDXGIFactory7 *factory7 = NULL;
     DXGI_OUTPUT_DESC1 od = {};

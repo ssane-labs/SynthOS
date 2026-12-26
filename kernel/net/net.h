@@ -25,6 +25,7 @@ struct sock {
     uint32_t lip, rip;
     uint16_t lport, rport;
     bool bound, broadcast, orphan;
+    uint32_t owner; /* the Windows process that made it */
 
     struct dgram *queue[16];
     int queue_head, queue_count;

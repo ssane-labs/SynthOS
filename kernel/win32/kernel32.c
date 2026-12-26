@@ -334,8 +334,8 @@ static void WINAPI GetSystemInfo(uint8_t *info)
     memcpy(info + 4, &(DWORD){4096}, 4);
     memcpy(info + 8, &(DWORD){0x10000}, 4);
     memcpy(info + 12, &(DWORD){0x7ffeffff}, 4);
-    memcpy(info + 16, &(DWORD){1}, 4);
-    memcpy(info + 20, &(DWORD){1}, 4);
+    memcpy(info + 16, &(DWORD){(DWORD)w32_cpu_mask()}, 4);
+    memcpy(info + 20, &(DWORD){w32_cpus()}, 4);
     memcpy(info + 24, &(DWORD){586}, 4);
     memcpy(info + 28, &(DWORD){0x10000}, 4);
     memcpy(info + 32, &(WORD){6}, 2);
@@ -1119,36 +1119,31 @@ static BOOL WINAPI DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *out
 }
 
 
+/* atomic for real: a program's other threads may be at the same word on other processors */
 static LONG WINAPI InterlockedIncrement(volatile LONG *v)
 {
-    return ++*v;
+    return __atomic_add_fetch(v, 1, __ATOMIC_SEQ_CST);
 }
 
 static LONG WINAPI InterlockedDecrement(volatile LONG *v)
 {
-    return --*v;
+    return __atomic_sub_fetch(v, 1, __ATOMIC_SEQ_CST);
 }
 
 static LONG WINAPI InterlockedExchange(volatile LONG *v, LONG value)
 {
-    LONG old = *v;
-    *v = value;
-    return old;
+    return __atomic_exchange_n(v, value, __ATOMIC_SEQ_CST);
 }
 
 static LONG WINAPI InterlockedExchangeAdd(volatile LONG *v, LONG value)
 {
-    LONG old = *v;
-    *v += value;
-    return old;
+    return __atomic_fetch_add(v, value, __ATOMIC_SEQ_CST);
 }
 
 static LONG WINAPI InterlockedCompareExchange(volatile LONG *v, LONG value, LONG comparand)
 {
-    LONG old = *v;
-    if (old == comparand)
-        *v = value;
-    return old;
+    __atomic_compare_exchange_n(v, &comparand, value, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return comparand;
 }
 
 static void WINAPI InitializeSListHead(void *head)
@@ -1169,7 +1164,10 @@ static BOOL WINAPI SetConsoleCtrlHandler(void *handler, BOOL add)
 static BOOL WINAPI GetProcessAffinityMask(HANDLE h, DWORD *process, DWORD *system)
 {
     UNUSED(h);
-    *process = *system = 1;
+    if (w32->win64)
+        *(uint64_t *)process = *(uint64_t *)system = w32_cpu_mask();
+    else
+        *process = *system = (DWORD)w32_cpu_mask();
     return TRUE;
 }
 

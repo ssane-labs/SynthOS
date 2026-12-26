@@ -1660,6 +1660,19 @@ static uint64_t m_counter_info(struct cobj *dev, uint64_t *a, const uint64_t *f)
     return 0;
 }
 
+/* D3D11_FORMAT_SUPPORT2: what an unordered access view of this format can do. Every typed view stores; feature level
+   11_0 also reads R32 back and does atomics on the two integer ones. */
+static uint32_t uav_support(uint32_t format)
+{
+    enum { ADD = 1, BITS = 2, COMPARE = 4, EXCHANGE = 8, SIGNED = 0x10, UNSIGNED = 0x20, LOAD = 0x40, STORE = 0x80 };
+    struct gd_format fm;
+    if (!gd_format(format, &fm) || !(fm.support & GD_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW))
+        return 0;
+    if (format == GD_R32_UINT || format == GD_R32_SINT)
+        return ADD | BITS | COMPARE | EXCHANGE | (format == GD_R32_UINT ? UNSIGNED : SIGNED) | LOAD | STORE;
+    return format == GD_R32_FLOAT ? LOAD | STORE : STORE;
+}
+
 /* CheckFeatureSupport(feature, data, size) */
 static uint64_t m_feature_support(struct cobj *dev, uint64_t *a, const uint64_t *f)
 {
@@ -1680,7 +1693,7 @@ static uint64_t m_feature_support(struct cobj *dev, uint64_t *a, const uint64_t 
         if (size < 8)
             return E_INVALIDARG;
         d[0] = keep;
-        d[1] = feature == 2 && gd_format(keep, &fm) ? fm.support : 0;
+        d[1] = feature == 3 ? uav_support(keep) : gd_format(keep, &fm) ? fm.support : 0;
         break;
     }
     case 5: /* D3D11 options: discards, partial constant buffer updates, no-overwrite maps */

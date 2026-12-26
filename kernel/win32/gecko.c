@@ -192,20 +192,25 @@ STUB(CreateMemoryResourceNotification, 1, 0, ERROR_CALL_NOT_IMPLEMENTED)
 STUB(GetApplicationRestartSettings, 4, E_FAIL, 0)
 STUB(RegisterApplicationRestart, 2, 0, 0)
 STUB0(UnregisterApplicationRestart, 0)
-/* one CPU set, like the one processor GetSystemInfo reports */
+/* a CPU set for each processor GetSystemInfo reports */
 static BOOL WINAPI GetSystemCpuSetInformation(uint8_t *info, ULONG len, ULONG *ret, HANDLE process, ULONG flags)
 {
     UNUSED(process);
     UNUSED(flags);
+    uint32_t n = w32_cpus(), need = 32 * n;
     if (ret)
-        *ret = 32;
-    if (!info || len < 32) {
+        *ret = need;
+    if (!info || len < need) {
         w32_set_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    memset(info, 0, 32);
-    info[0] = 32;
-    memcpy(info + 8, &(DWORD){0x100}, 4);
+    memset(info, 0, need);
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t *set = info + i * 32;
+        set[0] = 32;
+        memcpy(set + 8, &(DWORD){0x100 + i}, 4);
+        set[14] = set[15] = (uint8_t)i;
+    }
     return TRUE;
 }
 STUB(K32QueryWorkingSet, 3, 0, ERROR_CALL_NOT_IMPLEMENTED)

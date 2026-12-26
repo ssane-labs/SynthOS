@@ -73,8 +73,7 @@ static BOOL WINAPI GetFirmwareType(DWORD *type)
 static DWORD WINAPI GetMaximumProcessorCount(DWORD group_arg)
 {
     WORD group = (WORD)group_arg;
-    UNUSED(group);
-    return 1;
+    return group == 0 || group == 0xffff ? w32_cpus() : 0;
 }
 
 static WORD WINAPI GetMaximumProcessorGroupCount(void)

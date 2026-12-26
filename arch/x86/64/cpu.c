@@ -96,6 +96,8 @@ static struct table_ptr idt_ptr;
 static arch_fault_fn fault_handler;
 static bool (*kernel_fault_hook)(uint64_t *regs, uint64_t cr2);
 static void (*tick_hook)(uint32_t eip);
+static void (*ap_hook)(uint32_t eip);
+static struct regs *irq_frame;
 static bool sse;
 static struct cpu_info info;
 static uint64_t xcr0;            /* the register state XSAVE keeps; 0 without AVX (then FXSAVE) */
@@ -380,6 +382,56 @@ void arch_set_tick_hook(void (*fn)(uint32_t eip))
     tick_hook = fn;
 }
 
+void arch_set_ap_hook(void (*fn)(uint32_t eip))
+{
+    ap_hook = fn;
+}
+
+/* One execution breakpoint of the first processor (DR0): the Windows subsystem sets it where a program goes on after
+   a call, to hear the moment it does. */
+static void (*break_hook)(uint32_t eip);
+
+void arch_set_break_hook(void (*fn)(uint32_t eip))
+{
+    break_hook = fn;
+    arch_break_at(0);
+}
+
+void arch_break_at(uint64_t address)
+{
+    static bool armed;
+    if (address) {
+        __asm__ volatile("mov %0, %%dr0" : : "r"(address));
+        __asm__ volatile("mov %0, %%dr7" : : "r"(0x401ull)); /* DR0, on execution */
+    } else if (armed) {
+        __asm__ volatile("mov %0, %%dr7" : : "r"(0x400ull));
+    }
+    armed = address != 0;
+}
+
+/* the #DB of that breakpoint; false: some other debug exception */
+static bool break_hit(struct regs *r)
+{
+    uint64_t dr6;
+    __asm__ volatile("mov %%dr6, %0" : "=r"(dr6));
+    if (!break_hook || !(dr6 & 1))
+        return false;
+    __asm__ volatile("mov %0, %%dr6" : : "r"(dr6 & ~0xfull));
+    arch_break_at(0);
+    r->rflags |= 1ull << 16; /* RF: the instruction runs now */
+    interrupt_depth++;
+    irq_frame = r;
+    break_hook(r->rip >> 32 ? VMM_USER_START : (uint32_t)r->rip);
+    irq_frame = NULL;
+    interrupt_depth--;
+    return true;
+}
+
+struct regs *cpu_irq_frame(void)
+{
+    return irq_frame;
+}
+
 uint32_t arch_fault_rip_high(void)
 {
     return fault_regs ? (uint32_t)(fault_regs->rip >> 32) : 0;
@@ -427,6 +479,8 @@ static bool stack_fixup(uint64_t rsp, uint64_t cr2)
 
 void x86_interrupt(struct regs *r)
 {
+    if (r->vector == 1 && break_hit(r))
+        return;
     if (r->vector < 32) {
         uint64_t cr2;
         __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
@@ -465,8 +519,20 @@ void x86_interrupt(struct regs *r)
         outb(0x20, 0x20);
         if (irq == 0 && r->cs == 0x30 && arch_guard_tick((uintptr_t)r->rip))
             r->rip = arch_guard_redirect((uintptr_t)r->rip);
-        if (irq == 0 && tick_hook)
+        if (irq == 0 && tick_hook) {
+            irq_frame = r;
             tick_hook(r->rip >> 32 ? VMM_USER_START : (uint32_t)r->rip);
+            irq_frame = NULL;
+        }
+        interrupt_depth--;
+    } else if (r->vector == AP_NOTIFY_VECTOR) {
+        smp_eoi_local();
+        interrupt_depth++;
+        if (ap_hook) {
+            irq_frame = r;
+            ap_hook(r->rip >> 32 ? VMM_USER_START : (uint32_t)r->rip);
+            irq_frame = NULL;
+        }
         interrupt_depth--;
     }
 }

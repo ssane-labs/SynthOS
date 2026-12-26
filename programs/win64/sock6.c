@@ -1,8 +1,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <initguid.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mswsock.h>
+#include <iphlpapi.h>
 #include <winternl.h>
 
 typedef NTSTATUS(NTAPI *create_fn)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG,
@@ -42,6 +45,78 @@ static int afd_poll(SOCKET s)
     return st == 0x103 && got && key == 7 && ov == (OVERLAPPED *)&pio && (info.h[0].events & 1) ? 1 : 2;
 }
 
+/* Steam's client accepts its interface's connections with AcceptEx on a port, then looks up in the TCP table which
+   process is at the other end, and lets only its own web helper in */
+static void accept_ex(void)
+{
+    SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP), conn = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    SOCKET c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in a = {0}, mine = {0};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int len = sizeof(a);
+    bind(srv, (struct sockaddr *)&a, sizeof(a));
+    listen(srv, 4);
+    getsockname(srv, (struct sockaddr *)&a, &len);
+    HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    CreateIoCompletionPort((HANDLE)srv, port, 5, 0);
+
+    LPFN_ACCEPTEX accept_fn = NULL;
+    LPFN_GETACCEPTEXSOCKADDRS addresses = NULL;
+    GUID accept_id = WSAID_ACCEPTEX, addresses_id = WSAID_GETACCEPTEXSOCKADDRS;
+    DWORD n = 0;
+    WSAIoctl(srv, SIO_GET_EXTENSION_FUNCTION_POINTER, &accept_id, sizeof(accept_id), &accept_fn, sizeof(accept_fn),
+             &n, NULL, NULL);
+    WSAIoctl(srv, SIO_GET_EXTENSION_FUNCTION_POINTER, &addresses_id, sizeof(addresses_id), &addresses,
+             sizeof(addresses), &n, NULL, NULL);
+    if (!accept_fn || !addresses) {
+        printf("sock6 acceptex missing\n");
+        return;
+    }
+    static char buf[4 + 2 * (sizeof(struct sockaddr_in) + 16)];
+    static OVERLAPPED ov;
+    DWORD got = 0, room = sizeof(struct sockaddr_in) + 16;
+    BOOL now = accept_fn(srv, conn, buf, 4, room, room, &got, &ov);
+    int pending = !now && WSAGetLastError() == WSA_IO_PENDING;
+
+    connect(c, (struct sockaddr *)&a, sizeof(a));
+    send(c, "ping", 4, 0);
+    ULONG_PTR key = 0;
+    OVERLAPPED *done = NULL;
+    DWORD bytes = 0;
+    int completed = GetQueuedCompletionStatus(port, &bytes, &key, &done, 3000) && key == 5 && done == &ov;
+
+    struct sockaddr_in *local = NULL, *remote = NULL;
+    int local_len = 0, remote_len = 0;
+    addresses(buf, 4, room, room, (struct sockaddr **)&local, &local_len, (struct sockaddr **)&remote, &remote_len);
+    len = sizeof(mine);
+    getsockname(c, (struct sockaddr *)&mine, &len);
+    int named = remote && local && remote->sin_port == mine.sin_port && local->sin_port == a.sin_port;
+
+    char back[8] = "";
+    send(conn, "pong", 4, 0);
+    int back_n = recv(c, back, 4, 0);
+
+    typedef DWORD(WINAPI * table_fn)(PVOID, PDWORD, BOOL, ULONG, TCP_TABLE_CLASS, ULONG);
+    table_fn table = (table_fn)(void *)GetProcAddress(LoadLibraryA("iphlpapi.dll"), "GetExtendedTcpTable");
+    static DWORD rows[1024];
+    DWORD size = sizeof(rows);
+    int owned = 0;
+    if (table && !table(rows, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0)) {
+        const MIB_TCPTABLE_OWNER_PID *t = (const MIB_TCPTABLE_OWNER_PID *)rows;
+        for (DWORD i = 0; i < t->dwNumEntries; i++)
+            if ((USHORT)t->table[i].dwLocalPort == mine.sin_port &&
+                (USHORT)t->table[i].dwRemotePort == a.sin_port)
+                owned = t->table[i].dwOwningPid == GetCurrentProcessId();
+    }
+    printf("sock6 acceptex pending=%d completed=%d data=%.*s named=%d back=%.*s owner=%d\n", pending, completed,
+           (int)bytes, buf, named, back_n > 0 ? back_n : 0, back, owned);
+    closesocket(conn);
+    closesocket(c);
+    closesocket(srv);
+    CloseHandle(port);
+}
+
 /* Steam's interface talks to its client over an IPv6 loopback socket */
 int main(void)
 {
@@ -71,5 +146,6 @@ int main(void)
     closesocket(s);
     closesocket(c);
     closesocket(srv);
+    accept_ex();
     return 0;
 }
