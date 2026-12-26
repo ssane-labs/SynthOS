@@ -60,7 +60,7 @@ static void drain_cards(void)
         return;
     for (int i = 0; i < iface_count; i++) {
         struct netdev *dev = ifaces[i].dev;
-        if (dev->wireless)
+        if (!dev || dev->wireless) /* none yet: the timer can come while a device is being registered */
             continue;
         while (backlog_head - backlog_tail < BACKLOG) {
             struct backlog_frame *f = &backlog[backlog_head % BACKLOG];
