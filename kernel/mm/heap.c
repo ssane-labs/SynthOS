@@ -200,6 +200,54 @@ void *heap_realloc(struct heap *h, void *ptr, size_t size)
     return fresh;
 }
 
+/* A block that starts on an `align` boundary and, unlike heap_alloc_aligned's, is an ordinary block: heap_free
+   takes it. The space before and after it goes back to the free lists. */
+void *heap_alloc_freeable(struct heap *h, size_t size, size_t align)
+{
+    size = ALIGN_UP(size ? size : 1, HEAP_ALIGN);
+    size_t least = HEADER_SIZE + HEAP_ALIGN; /* room for the free block in front */
+    if (size > (size_t)(h->end - h->start))
+        return NULL;
+    uint8_t *raw = heap_alloc(h, size + align + least);
+    if (!raw)
+        return NULL;
+    struct block *b = (struct block *)(raw - HEADER_SIZE);
+    uint8_t *at = (uint8_t *)ALIGN_UP((uintptr_t)raw, (uintptr_t)align);
+    if (at != raw) {
+        while ((size_t)(at - raw) < least)
+            at += align;
+        struct block *n = (struct block *)(at - HEADER_SIZE), *after = next_phys(h, b);
+        n->size = b->size - (size_t)(at - raw);
+        n->prev_phys = b;
+        n->magic = HEAP_MAGIC;
+        n->used = 1;
+        if (after)
+            after->prev_phys = n;
+        b->size = (size_t)(at - raw) - HEADER_SIZE;
+        h->blocks++;
+        heap_free(h, raw);
+        b = n;
+    }
+    if (b->size >= size + MIN_SPLIT) {
+        struct block *rest = (struct block *)(at + size), *after = next_phys(h, b);
+        rest->size = b->size - size - HEADER_SIZE;
+        rest->prev_phys = b;
+        rest->magic = HEAP_MAGIC;
+        rest->used = 1;
+        if (after)
+            after->prev_phys = rest;
+        b->size = size;
+        h->blocks++;
+        heap_free(h, at + size + HEADER_SIZE);
+    }
+    return at;
+}
+
+void *kmalloc_page_aligned(size_t size)
+{
+    return heap_alloc_freeable(&kernel_heap, size, 4096);
+}
+
 static void *alloc_aligned(struct heap *h, size_t size, size_t align, bool zero)
 {
     uint8_t *raw = heap_alloc(h, size + align + sizeof(void *));

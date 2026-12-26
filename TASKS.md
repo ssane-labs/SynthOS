@@ -932,9 +932,15 @@ SynthOS — агентная ОС. Пункты 25–32 — одна больш�
   `synthtst.sys`.
 - [x] KMDF (64 бита): то, что дают драйверу WDFLDR.SYS и Wdf01000.sys (`kernel/ntk/wdf.inc`). Тест: `kmdf64` +
   `synthkmdf.sys`.
-- [ ] Не поддерживаются и отклоняются с понятным сообщением: видеодрайверы WDDM
-  (`dxgkrnl`, `VIDEOPRT`) — то есть официальные драйверы видеокарт NVIDIA/AMD/Intel работать не будут; им нужен
-  весь графический стек Windows.
+- [ ] Видеодрайверы WDDM (официальные драйверы NVIDIA/AMD/Intel). Выбран путь: драйвер NVIDIA для Windows.
+  Этапы и что уже сделано — `docs/GPU.md`, «Драйвер NVIDIA для Windows».
+  - [x] 1. `nvlddmkm.sys` загружается, `DriverEntry` проходит и регистрирует свои функции в нашем
+    `\Device\DxgKrnl` (`kernel/ntk/ntdxg.inc`). Проверено в QEMU без видеокарты с файлом версии 566.36.
+    Тест без файлов NVIDIA: `kdxg64` + `synthdxg.sys`.
+  - [ ] 2. Видеокарта запускается (`DxgkDdiAddDevice`, `DxgkDdiStartDevice`) — нужен настоящий ПК с картой.
+  - [ ] 3. Видеопамять и очередь команд (`VidMm`, `VidSch`).
+  - [ ] 4. Direct3D 11 через библиотеку драйвера (`nvwgf2umx.dll`), вывод на монитор.
+  - Драйверы, которые импортируют `dxgkrnl.sys` или `VIDEOPRT.SYS`, отклоняются с сообщением.
 - [x] Таймеры Ke с DPC (срабатывают из ожиданий ядра), NtLoadDriver/NtUnloadDriver.
 - [x] Реестр для драйверов: Zw*Key (открыть/создать/прочитать/перечислить/записать), RtlQueryRegistryValues
   (DIRECT, обратные вызовы, SUBKEY, значения по умолчанию), RtlWriteRegistryValue — тот же реестр, что у программ.

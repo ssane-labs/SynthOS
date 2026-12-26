@@ -1149,31 +1149,83 @@ static MS void KeQueryNodeActiveAffinity(uint16_t node, uint64_t *affinity, uint
         *count = v_processors;
 }
 
-/* SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, RelationProcessorCore (0) and RelationAll (0xffff): one core
-   record per processor */
+/* One SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX record at out (NULL: only its size). Each processor is taken as a core of
+   its own with 32 KB instruction and data caches and 512 KB of its own, all sharing one package, node and group with
+   an 8 MB last-level cache. */
+static uint32_t cpu_info_record(uint8_t *out, uint32_t relation, uint64_t mask, uint8_t level, uint32_t size_kb,
+                                uint32_t type)
+{
+    uint32_t size = relation == 2 ? 56 : relation == 4 ? 80 : 48;
+    if (!out)
+        return size;
+    memset(out, 0, size);
+    memcpy(out, &relation, 4);
+    memcpy(out + 4, &size, 4);
+    if (relation == 4) {
+        out[8] = out[10] = 1; /* one group */
+        out[32] = out[33] = v_processors;
+        memcpy(out + 72, &mask, 8);
+        return size;
+    }
+    if (relation == 2) {
+        out[8] = level, out[9] = 8;
+        *(uint16_t *)(out + 10) = 64;
+        uint32_t bytes = size_kb << 10;
+        memcpy(out + 12, &bytes, 4);
+        memcpy(out + 16, &type, 4);
+    }
+    uint32_t at = relation == 2 ? 38 : 30; /* GroupCount, then GROUP_AFFINITY.Mask */
+    out[at] = 1;
+    memcpy(out + at + 2, &mask, 8);
+    return size;
+}
+
+/* KeQueryLogicalProcessorRelationship: cores (0), the NUMA node (1), caches (2), the package (3), the group (4) or all
+   of them (0xffff) */
 static MS NTSTATUS KeQueryLogicalProcessorRelationship(const void *number, int relation, uint8_t *out,
                                                        uint32_t *len)
 {
     (void)number;
-    if (relation != 0 && relation != 0xffff)
-        return STATUS_NOT_SUPPORTED;
-    uint32_t one = 0x30, need = one * v_processors;
     if (!len)
         return STATUS_INVALID_PARAMETER;
-    if (*len < need || !out) {
-        *len = need;
-        return STATUS_INFO_LENGTH_MISMATCH;
-    }
-    memset(out, 0, need);
-    for (uint32_t i = 0; i < v_processors; i++) {
-        uint8_t *r = out + i * one;
-        *(uint32_t *)r = 0, *(uint32_t *)(r + 4) = one;
-        r[8] = 0;                                /* Flags */
-        *(uint16_t *)(r + 0x1e) = 1;             /* GroupCount */
-        *(uint64_t *)(r + 0x20) = 1ull << i;     /* GroupMask[0].Mask */
+    uint64_t all = v_processors >= 64 ? ~0ull : (1ull << v_processors) - 1;
+    uint32_t need = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t at = 0;
+#define RECORD(rel, mask, level, kb, type)                                                                   \
+    do {                                                                                                     \
+        if (relation == (rel) || relation == 0xffff)                                                         \
+            at += cpu_info_record(pass ? out + at : NULL, rel, mask, level, kb, type);                       \
+    } while (0)
+        for (uint32_t i = 0; i < v_processors; i++) {
+            RECORD(0, 1ull << i, 0, 0, 0);
+            RECORD(2, 1ull << i, 1, 32, 2); /* data */
+            RECORD(2, 1ull << i, 1, 32, 1); /* instructions */
+            RECORD(2, 1ull << i, 2, 512, 0);
+        }
+        RECORD(2, all, 3, 8192, 0);
+        RECORD(1, all, 0, 0, 0);
+        RECORD(3, all, 0, 0, 0);
+        RECORD(4, all, 0, 0, 0);
+#undef RECORD
+        need = at;
+        if (!pass && (!out || *len < need)) {
+            *len = need;
+            return need ? STATUS_INFO_LENGTH_MISMATCH : STATUS_INVALID_PARAMETER;
+        }
     }
     *len = need;
     return STATUS_SUCCESS;
+}
+
+static MS uint16_t KeQueryActiveGroupCount(void)
+{
+    return 1;
+}
+
+static MS uint64_t KeQueryGroupAffinity(uint16_t group)
+{
+    return group ? 0 : v_processors >= 64 ? ~0ull : (1ull << v_processors) - 1;
 }
 
 static MS NTSTATUS KeRegisterNmiCallback(void *fn, void *ctx)
@@ -1981,7 +2033,7 @@ static void extra_init(void)
     E(IoThreadToProcess), E(IoGetRequestorProcessId), E(PsIsThreadTerminating), E(PsGetProcessSessionId),         \
     E(PsGetCurrentProcessSessionId), E(PsLookupThreadByThreadId), E(IoIsSystemThread), E(IoGetRemainingStackSize), \
     E(IoGetTopLevelIrp), E(IoSetTopLevelIrp), E(KeAreAllApcsDisabled), E(KeInitializeApc), E(KeInsertQueueApc),    \
-    E(KeGetCurrentNodeNumber), E(KeQueryNodeActiveAffinity), E(KeQueryLogicalProcessorRelationship),              \
+    E(KeGetCurrentNodeNumber), E(KeQueryNodeActiveAffinity), E(KeQueryLogicalProcessorRelationship), E(KeQueryActiveGroupCount), E(KeQueryGroupAffinity),              \
     E(KeRegisterNmiCallback), A("KeDeregisterNmiCallback", status_ok), E(MmIsNonPagedSystemAddressValid),         \
     E(MmCopyMemory), E(MmProtectMdlSystemAddress), E(RtlCaptureStackBackTrace),                                    \
     A("RtlWalkFrameChain", status_ok), A("MmBadPointer", &v_bad_pointer),                                         \

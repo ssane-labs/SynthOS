@@ -9,10 +9,10 @@
 
    A driver's own system threads and work items take turns with each other on stacks of their own (below).
 
-   What it is not: the Plug and Play manager, interrupts and DMA for hardware drivers, KMDF (WdfLdr) and the
-   display driver model (dxgkrnl): a graphics card's driver from its maker's site needs all of these and the
-   card itself; such a driver is refused with a message naming what it imports. Every import with no
-   implementation here is bound to a stub that logs its name and returns STATUS_NOT_IMPLEMENTED. */
+   Graphics: a WDDM display miniport loads and registers its entry points with \\Device\\DxgKrnl (ntdxg.inc),
+   but nothing calls them yet, so it starts no card. A driver that imports dxgkrnl.sys or VIDEOPRT.SYS is refused
+   with a message naming what it imports. Every import with no implementation here is bound to a stub that logs
+   its name and returns STATUS_NOT_IMPLEMENTED. */
 #ifdef __x86_64__
 #include <synth/arch_win32.h>
 #include <synth/fmt.h>
@@ -830,6 +830,11 @@ static MS uint8_t RtlEqualUnicodeString(const struct ustr *a, const struct ustr 
     return a->len == b->len && !RtlCompareUnicodeString(a, b, nocase);
 }
 
+static MS uint16_t RtlAnsiCharToUnicodeChar(const uint8_t **from)
+{
+    return *(*from)++;
+}
+
 static MS NTSTATUS RtlAnsiStringToUnicodeString(struct ustr *d, const struct astr *s, uint8_t alloc)
 {
     size_t n = s->len;
@@ -926,6 +931,12 @@ static MS size_t RtlCompareMemory(const void *a, const void *b, size_t n)
 static MS NTSTATUS RtlGetVersion(uint32_t *info)
 {
     info[1] = 10, info[2] = 0, info[3] = 19045, info[4] = 2; /* major, minor, build, VER_PLATFORM_WIN32_NT */
+    if (info[0] == 284) { /* RTL_OSVERSIONINFOEXW: no service pack, then the suite mask and product type */
+        uint8_t *ex = (uint8_t *)info + 276;
+        memset(ex, 0, 8);
+        ex[5] = 1; /* VER_SUITE_SINGLEUSERTS, 0x100 */
+        ex[6] = 1; /* VER_NT_WORKSTATION */
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1388,11 +1399,16 @@ static MS uint8_t no(void)
     return 0;
 }
 
-/* pools: the kernel heap */
+/* pools: the kernel heap. Windows promises drivers that a block of a page or more starts on a page. */
+static void *pool_block(size_t size)
+{
+    return size >= 4096 ? kmalloc_page_aligned(size) : kmalloc(size ? size : 1);
+}
+
 static MS void *ExAllocatePoolWithTag(uint32_t type, size_t size, uint32_t tag)
 {
     (void)type, (void)tag;
-    return kmalloc(size ? size : 1);
+    return pool_block(size);
 }
 
 static MS void *ExAllocatePool(uint32_t type, size_t size)
@@ -1408,7 +1424,7 @@ static MS void *ExAllocatePoolWithQuotaTag(uint32_t type, size_t size, uint32_t 
 static MS void *ExAllocatePool2(uint64_t flags, size_t size, uint32_t tag)
 {
     (void)tag;
-    void *p = kmalloc(size ? size : 1);
+    void *p = pool_block(size);
     if (p && !(flags & 1)) /* POOL_FLAG_UNINITIALIZED */
         memset(p, 0, size);
     return p;
@@ -2597,6 +2613,12 @@ static MS int32_t KeSetPriorityThread(void *thread, int32_t priority)
     return 8;
 }
 
+static MS int32_t KeQueryPriorityThread(void *thread)
+{
+    (void)thread;
+    return 8; /* drivers' threads are not scheduled by priority */
+}
+
 static MS uint8_t PsIsSystemThread(void *thread)
 {
     return thread_of_object(thread) != NULL;
@@ -3258,7 +3280,7 @@ static MS uint32_t PoSetPowerState(struct dev_obj *dev, int type, uint32_t state
 #define IRP_MN_REMOVE_DEVICE 0x02
 #define IRP_MN_QUERY_DEVICE_RELATIONS 0x07
 #define IRP_MN_QUERY_CAPABILITIES 0x09
-#define MAX_PNP 8
+#define MAX_PNP 32 /* devices with a driver, and those a display miniport looks up */
 #define SPDRP_SERVICE 4u
 #define SPDRP_BUSNUMBER 0x15u
 #define SPDRP_ADDRESS 0x1cu
@@ -3277,6 +3299,7 @@ static struct pnp_dev {
     bool started;
     bool root; /* a root-enumerated device (ROOT\\...): no bus, no resources */
     bool is_usb;            /* a USB device (usbk.inc): URBs, no resources */
+    bool named; /* a driver looked it up by name: the object stays when no driver is on it */
     bool usb_gone;          /* unplugged, its stack to be removed */
     struct usb_device *usb; /* while plugged in */
     void *pipes;
@@ -3820,6 +3843,85 @@ static MS NTSTATUS IoCreateDevice(struct drv_obj *drv, uint32_t ext_size, const 
                                   struct dev_obj **out);
 static MS void IoDeleteDevice(struct dev_obj *d);
 
+/* The device object of entry i of devtree.c's list, made if there is none yet; a PCI device's carries its bus
+   address and interrupt line. NULL if there is no such device or no room. */
+static struct pnp_dev *pdo_make(int i)
+{
+    for (int k = 0; k < MAX_PNP; k++)
+        if (pnp[k].pdo && pnp[k].index == i)
+            return &pnp[k];
+    struct pnp_dev *p = NULL;
+    for (int k = 0; k < MAX_PNP && !p; k++)
+        if (!pnp[k].pdo)
+            p = &pnp[k];
+    if (!p || !bus_init())
+        return NULL;
+    char text[64];
+    struct usb_device *usb = (struct usb_device *)(uintptr_t)w32_dev_usb(i);
+    bool root = !usb && !w32_dev_property(i, SPDRP_BUSNUMBER, text, sizeof(text));
+    int bus = root || usb ? 0 : parse_uint(text), address = 0;
+    if (!root && !usb) {
+        if (!w32_dev_property(i, SPDRP_ADDRESS, text, sizeof(text)))
+            return NULL;
+        address = parse_uint(text);
+    }
+    *p = (struct pnp_dev){.index = i, .root = root, .is_usb = usb != NULL, .usb = usb};
+    char name[48];
+    pdo_name(p, name, sizeof(name));
+    struct ustr *uname = widen(name);
+    struct dev_obj *pdo = NULL;
+    NTSTATUS st = uname ? IoCreateDevice(bus_driver, 0, uname, 0x22, 0x100 /* FILE_AUTOGENERATED_DEVICE_NAME */, 0, &pdo)
+                        : STATUS_INSUFFICIENT_RESOURCES;
+    kfree(uname);
+    if (st < 0) {
+        memset(p, 0, sizeof(*p));
+        return NULL;
+    }
+    pdo->flags &= ~0x80u;
+    p->pdo = pdo;
+    if (!root && !usb) {
+        p->pci = (struct pci_device){.bus = (uint8_t)bus, .dev = (uint8_t)(address >> 16), .fn = (uint8_t)address};
+        uint8_t line = (uint8_t)pci_read(&p->pci, 0x3c);
+        p->line = line > 0 && line < 16 ? line : 0;
+    }
+    return p;
+}
+
+/* a device object no driver is on any more: kept if it was looked up by name */
+static void pdo_release(struct pnp_dev *p)
+{
+    if (p->named) {
+        p->driver = NULL, p->started = false;
+        return;
+    }
+    IoDeleteDevice(p->pdo);
+    memset(p, 0, sizeof(*p));
+}
+
+/* Windows names the PCI bus's device objects \Device\NTPNP_PCInnnn, and display miniports look the bus's devices
+   up by those names */
+static struct dev_obj *pci_pdo_named(const char *name)
+{
+    static const char prefix[] = "\\Device\\NTPNP_PCI";
+    size_t n = sizeof(prefix) - 1;
+    if (str_ncasecmp(name, prefix, n) || strlen(name) != n + 4 || !world_init())
+        return NULL;
+    int i = 0;
+    for (size_t k = n; k < n + 4; k++) {
+        if (name[k] < '0' || name[k] > '9')
+            return NULL;
+        i = i * 10 + name[k] - '0';
+    }
+    char text[16];
+    if (i >= w32_dev_count() || w32_dev_usb(i) || !w32_dev_property(i, SPDRP_BUSNUMBER, text, sizeof(text)))
+        return NULL;
+    struct pnp_dev *p = pdo_make(i);
+    if (!p)
+        return NULL;
+    p->named = true;
+    return p->pdo;
+}
+
 /* each device installed for the service that has no driver yet: a physical device object, AddDevice, then start.
    A PCI device brings its bus address, memory, ports and line; a root-enumerated one (a virtual adapter, a
    software device) has none of them and starts with no resources. */
@@ -3835,48 +3937,21 @@ void ntk_pnp_add(const char *service)
         char text[64];
         if (!w32_dev_property(i, SPDRP_SERVICE, text, sizeof(text)) || str_casecmp(text, service))
             continue;
-        bool known = false;
+        bool taken = false;
         for (int k = 0; k < MAX_PNP; k++)
-            known |= pnp[k].pdo && pnp[k].index == i;
-        struct pnp_dev *p = NULL;
-        for (int k = 0; k < MAX_PNP && !p && !known; k++)
-            if (!pnp[k].pdo)
-                p = &pnp[k];
+            taken |= pnp[k].pdo && pnp[k].index == i && pnp[k].driver;
+        struct pnp_dev *p = taken ? NULL : pdo_make(i);
         if (!p)
             continue;
-        struct usb_device *usb = (struct usb_device *)(uintptr_t)w32_dev_usb(i);
-        bool root = !usb && !w32_dev_property(i, SPDRP_BUSNUMBER, text, sizeof(text));
-        int bus = root || usb ? 0 : parse_uint(text), address = 0;
-        if (!root && !usb) {
-            if (!w32_dev_property(i, SPDRP_ADDRESS, text, sizeof(text)))
-                continue;
-            address = parse_uint(text);
-        }
-        *p = (struct pnp_dev){.driver = obj, .index = i, .root = root, .is_usb = usb != NULL, .usb = usb};
+        p->driver = obj;
+        struct dev_obj *pdo = p->pdo;
+        bool root = p->root, usb = p->is_usb;
         char name[48];
         pdo_name(p, name, sizeof(name));
-        struct ustr *uname = widen(name);
-        struct dev_obj *pdo = NULL;
-        NTSTATUS st = uname ? IoCreateDevice(bus_driver, 0, uname, 0x22, 0x100 /* FILE_AUTOGENERATED_DEVICE_NAME */,
-                                             0, &pdo)
-                            : STATUS_INSUFFICIENT_RESOURCES;
-        kfree(uname);
-        if (st < 0) {
-            memset(p, 0, sizeof(*p));
-            continue;
-        }
-        pdo->flags &= ~0x80u;
-        p->pdo = pdo;
-        if (!root && !usb) {
-            p->pci = (struct pci_device){.bus = (uint8_t)bus, .dev = (uint8_t)(address >> 16), .fn = (uint8_t)address};
-            uint8_t line = (uint8_t)pci_read(&p->pci, 0x3c);
-            p->line = line > 0 && line < 16 ? line : 0;
-        }
-        st = DRIVER_CALL(add(obj, pdo));
+        NTSTATUS st = DRIVER_CALL(add(obj, pdo));
         if (st < 0 || !pdo->attached) {
             klog("ntk: %s: AddDevice for %s returned %x", service, name, (uint32_t)st);
-            IoDeleteDevice(pdo);
-            memset(p, 0, sizeof(*p));
+            pdo_release(p);
             continue;
         }
         bool pci = !root && !usb;
@@ -3892,8 +3967,7 @@ void ntk_pnp_add(const char *service)
                  (uint32_t)st);
         if (!p->started) {
             pnp_request(pdo, IRP_MN_REMOVE_DEVICE, 0, 0);
-            IoDeleteDevice(pdo);
-            memset(p, 0, sizeof(*p));
+            pdo_release(p);
         }
     }
 }
@@ -3906,8 +3980,7 @@ static void pnp_remove_one(struct pnp_dev *p)
     klog("ntk: device %s removed: %x", name, (uint32_t)st);
     if (p->is_usb)
         usbk_release(p);
-    IoDeleteDevice(p->pdo);
-    memset(p, 0, sizeof(*p));
+    pdo_release(p);
 }
 
 /* a driver going away: its devices are removed first, the function driver taking its own device off each */
@@ -4066,11 +4139,8 @@ static MS uint8_t IoIs32bitProcess(struct irp *irp)
     return caller_32;
 }
 
-static MS NTSTATUS IoGetDeviceObjectPointer(const struct ustr *name, uint32_t access, void **file, void **dev)
-{
-    (void)name, (void)access, (void)file, (void)dev;
-    return STATUS_OBJECT_NAME_NOT_FOUND;
-}
+static MS NTSTATUS IoGetDeviceObjectPointer(const struct ustr *name, uint32_t access, void **file, void **dev);
+static MS NTSTATUS ZwLoadDriver(const struct ustr *service_key);
 
 static MS void chkstk(void)
 {
@@ -4083,6 +4153,40 @@ static uint32_t v_safe_boot, v_build = 0xf0004a65u /* 19045, free build */;
 static uint8_t v_kd_enabled, v_kd_not_present = 1, v_processors;
 static void *v_highest_user = (void *)0x7ffffffeffffull, *v_system_start = (void *)0xffff800000000000ull;
 static uint64_t v_probe = 0x7fffffff0000ull;
+
+/* A Windows display miniport checks its own pointers against these, and on Windows kernel memory is above every
+   program's. SynthOS's kernel memory starts where 32-bit programs' ends, so a miniport is told that. It takes no
+   pointer from a program itself: the graphics kernel between them copies what programs pass. */
+static void *v_miniport_highest_user = (void *)(VMM_USER_END - 0x10001ull);
+static void *v_miniport_system_start = (void *)(uint64_t)VMM_USER_END;
+static uint64_t v_miniport_probe = VMM_USER_END - 0x10000ull;
+
+static void *miniport_lookup(const char *sym)
+{
+    if (!strcmp(sym, "MmHighestUserAddress"))
+        return &v_miniport_highest_user;
+    if (!strcmp(sym, "MmSystemRangeStart"))
+        return &v_miniport_system_start;
+    if (!strcmp(sym, "MmUserProbeAddress"))
+        return &v_miniport_probe;
+    return NULL;
+}
+
+/* a display miniport is known by the device it registers with: its image names \Device\DxgKrnl */
+static bool is_miniport(const uint8_t *img, size_t size)
+{
+    static const char name[] = "\\device\\dxgkrnl";
+    size_t n = sizeof(name) - 1;
+    for (size_t at = 0; at + 2 * n <= size; at += 2) {
+        size_t i = 0;
+        while (i < n && !img[at + 2 * i + 1] && (img[at + 2 * i] | 0x20) == (name[i] | 0x20))
+            i++;
+        if (i == n)
+            return true;
+    }
+    return false;
+}
+
 static uint8_t v_object_type[0x100];
 static void *v_type_ptr = v_object_type;
 
@@ -4097,6 +4201,7 @@ struct ntk_export {
 #include "ntseh.inc"
 #include "ntextra.inc"
 #include "ntflt.inc"
+#include "ntdxg.inc"
 #include "ndis.inc"
 #include "ndishw.inc"
 #include "ndisflt.inc"
@@ -4176,7 +4281,7 @@ static const struct ntk_export ntk_exports[] = {
     E(RtlAppendUnicodeToString),
     E(RtlCompareUnicodeString),
     E(RtlEqualUnicodeString),
-    E(RtlAnsiStringToUnicodeString),
+    E(RtlAnsiStringToUnicodeString), E(RtlAnsiCharToUnicodeChar),
     E(RtlUnicodeStringToAnsiString),
     E(RtlFreeUnicodeString),
     E(RtlFreeAnsiString),
@@ -4324,6 +4429,7 @@ static const struct ntk_export ntk_exports[] = {
     E(PsCreateSystemThread),
     E(PsTerminateSystemThread),
     E(KeSetPriorityThread),
+    E(KeQueryPriorityThread),
     E(ZwYieldExecution),
     A("KeSetBasePriorityThread", KeSetPriorityThread),
     E(PsIsSystemThread),
@@ -4385,7 +4491,7 @@ static const struct ntk_export ntk_exports[] = {
     A("IoInvalidateDeviceState", nothing),
     A("IoCompleteRequest", IofCompleteRequest),
     E(IoIs32bitProcess),
-    E(IoGetDeviceObjectPointer),
+    E(IoGetDeviceObjectPointer), E(ZwLoadDriver),
     E(IoAllocateWorkItem),
     E(IoFreeWorkItem),
     E(IoQueueWorkItem),
@@ -4478,6 +4584,7 @@ static void *missing_stub(const char *name)
 static bool known_dll(const char *dll)
 {
     return !str_casecmp(dll, "ntoskrnl.exe") || !str_casecmp(dll, "hal.dll") ||
+           !str_casecmp(dll, "netio.sys") || !str_casecmp(dll, "ksecdd.sys") || /* kernel libraries */
            !str_casecmp(dll, "ntdll.dll") || !str_ncasecmp(dll, "ext-ms-win-", 11) ||
            !str_ncasecmp(dll, "api-ms-win-", 11) || !str_casecmp(dll, "wdfldr.sys") ||
            !str_casecmp(dll, "wpprecorder.sys") ||
@@ -4535,6 +4642,7 @@ int ntk_load(const char *service, const char *path)
     apply_relocations(&pe, img, (uint64_t)(uintptr_t)img - pe.image_base);
     /* imports: from the NT kernel interface here, anything else refused */
     struct pe_import imp = {0};
+    bool miniport = is_miniport(img, pe.image_size);
     int r, missing_count = 0;
     char foreign[64] = "";
     while ((r = pe_import_next(&pe, img, pe.image_size, &imp)) > 0) {
@@ -4545,6 +4653,8 @@ int ntk_load(const char *service, const char *path)
         uint32_t ord;
         for (uint32_t k = 0; (r = pe_thunk(img, pe.image_size, &imp, true, k, &sym, &ord)) > 0; k++) {
             void *fn = sym && ours ? lookup(sym) : NULL;
+            if (fn && miniport && miniport_lookup(sym))
+                fn = miniport_lookup(sym);
             if (!fn) {
                 char what[96];
                 ksnprintf(what, sizeof(what), "%s!%s", imp.dll, sym ? sym : "(ordinal)");

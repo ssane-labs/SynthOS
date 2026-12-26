@@ -1667,6 +1667,13 @@ monitor64 target 0 "QEMU Monitor" edid 1 maker RHT product 1234, source 0 \\.\DI
 grep "monitor64 query" /tmp/mon.txt
 monitor64 query 0 1 paths 2 modes
 EOF
+    # a stand-in display miniport: it registers with \Device\DxgKrnl the way a Windows graphics driver does
+    [ "$NO_WIN32" != 1 ] && [ "$NO_WIN64" != 1 ] && cat >> "$work/cases" <<'EOF'
+kdxg64 > /tmp/kdxg.txt; grep "kdxg start" /tmp/kdxg.txt
+kdxg start 1 err 0
+grep "kdxg stop" /tmp/kdxg.txt
+kdxg stop 1
+EOF
     # a Windows kernel driver (synthtst.sys) in the driver host, through the service manager and DeviceIoControl
     [ "$NO_WIN32" != 1 ] && [ "$NO_WIN64" != 1 ] && cat >> "$work/cases" <<'EOF'
 kdrv64 > /tmp/kdrv.txt; grep "kdrv start" /tmp/kdrv.txt
@@ -2427,12 +2434,12 @@ left-0-0
 EOF
 if [ "$NO_WIN32" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|mf64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|xinput64|monitor64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(win[a-z0-9]+|w32ps|hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|mf64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kdxg64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|xinput64|monitor64|tpio64|pty64|k32more64|msiexec|reg|start)( |$)|C:\/|config w32|autostart remove/ { print cmd; print }' \
         "$work/cases" | sed -e 's|^1  /tmp/auto.txt$|  /tmp/auto.txt|' > "$work/cases.native" &&
         mv "$work/cases.native" "$work/cases"
 elif [ "$NO_WIN64" = 1 ]; then
     awk 'NR % 2 == 1 { cmd = $0; next }
-         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|mf64|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|xinput64|monitor64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
+         cmd !~ /(^|[ ;|(])(hello64u?|cpp64|dll64|himem64|dwrite64|d3d64|audio64|spawn64|sock6|mf64|winnet64|menu64|time64|proc64|sys64|kdrv64|kdrvhw64|kpnp64|kdxg64|kmdf64|ksys64|kflt64|knet64|kwfp64|kvio64|kusb64|khid64|khidusb64|xinput64|monitor64|tpio64|pty64|k32more64)( |$)|wininst \| grep wow|w32wow64/ { print cmd; print }' \
         "$work/cases" > "$work/cases.native" && mv "$work/cases.native" "$work/cases"
 fi
 
